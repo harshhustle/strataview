@@ -1,0 +1,128 @@
+---
+name: strataview-extract
+description: Extract a repository's security architecture (services, endpoints, authn/authz, validation, outbound calls, data stores) and push it to a StrataView server over MCP. Use when asked to "scan this repo for StrataView", "update StrataView", "map this service's security posture", or to resolve StrataView gaps (unresolved calls, Unknown fields).
+---
+
+# StrataView extraction
+
+You are filling in a security model that a deterministic parser already started. The parser is fast and
+cites everything, but it cannot judge intent. Your job is the judgment, with evidence, in as few tokens as possible.
+
+## Ground rules
+
+1. **Evidence or nothing.** Every value you set needs a citation `{repo, commit_sha, file_path, line_start, line_end, snippet}`
+   where the snippet is ≤ 6 lines copied from the file. If you cannot cite it, leave the field `Unknown`.
+   Design documents count as evidence too (see *Design documents and diagrams* below), with the limits set there.
+2. **Never send secret values.** Record *that* a literal password/key exists (`has_literal_default: true`) and where,
+   never the value. Replace any secret in a snippet with `<redacted>`.
+3. **Mark your work.** Set `source: "llm"` on every `authn`, `authz`, `input_validation` and `auth` object you write.
+   The server never lets `llm` overwrite `human` and keeps human-locked fields.
+4. **Send deltas.** Use `mode: "partial"` and include only the entities you change. Natural keys:
+   service = `name`; endpoint = `service|METHOD|/path` (path params as `{name}`); outbound call = any stable string
+   you choose (reuse the parser's key when enriching one); datastore = `service|engine|instance`.
+5. **Dry-run first** when you change more than ~20 entities: `strataview_upsert {bundle, dry_run: true}`, check the
+   diff and `locked_skipped`, then send it for real.
+
+## Workflow
+
+1. Run the deterministic scan first if the server has nothing for this repo
+   (`npm run scan -- <repoDir> --out skeleton.json && npm run push -- skeleton.json --org <org>` from the StrataView checkout), or ask the user to.
+2. Skim the design documents and diagrams available for this repo (see below) to get the intended architecture
+   before reading code; they tell you where to look.
+3. `strataview_get_service {name}` for each service in this repo. Look at what is `Unknown`, `None` or missing.
+4. `strataview_list_unresolved_calls {service}`: outbound calls whose target could not be resolved. Read the call
+   site, work out the target host/path (config, env, service discovery, client wrapper), and send back the call with
+   `host: {kind: "literal"|"env"|"config"|"service_name", value}` and `path`.
+5. Judge what the parser cannot. Spend tokens here, in this order:
+   - **Ownership / IDOR** (`authz.ownership_check`): for endpoints taking an object id, does the code check that the
+     object belongs to the caller (e.g. `order.accountId.equals(principal.id)`, a `WHERE user_id = ?` from the token)?
+     `true` / `false` with a citation to the check or to the unguarded lookup.
+   - **Real authentication**: custom filters/middleware. Does the JWT filter verify signature + expiry, or only decode?
+     Put checks in `authn.token_validation_checks` (e.g. `["signature", "exp"]`) and weaknesses in `notes`.
+   - **Manual validation**: hand-written checks the parser marked `None` → `library: "Manual"` + `constraints_summary`.
+   - **Identity propagation** on outbound calls: `forwarded_user_token`, `service_credential`, `none`,
+     `token_exchange`, `mtls_identity`.
+   - **Response filtering**: if a handler masks fields before returning, say so in `response_filtering_notes`.
+   - **Sensitive fields** the dictionary missed: set `sensitivity` (`PII`, `PCI`, `Secret`, `Credentials`, …) on fields.
+   - **Missing execution steps**: if a handler does work the parser did not see (a client wrapper, a reflective call),
+     add `execution_steps` with citations.
+6. `strataview_upsert` the partial bundle. Then `strataview_list_findings {service}` and spot-check that the findings
+   now match what you saw in code. If a finding is wrong because the model is wrong, fix the model; do not argue
+   with the finding.
+
+## Design documents and diagrams
+
+You may use any design material you can read: architecture and design docs, data flow diagrams (DFDs), threat
+models, sequence and deployment diagrams, ADRs, API specs (OpenAPI, AsyncAPI, protobuf), runbooks, wiki pages and
+READMEs. Look for them in the repo (`docs/`, `design/`, `architecture/`, `adr/`, `*.md`, `*.drawio`, `*.puml`,
+`*.mmd`, `*.svg`, `*.pdf`, `openapi*.yaml`) and use any the user points you to outside it.
+
+- **What docs are good for:** resolving outbound call targets and protocols, external systems and third parties,
+  trust boundaries, which service owns which data store, data sensitivity (PII, PCI, secrets) on flows and fields,
+  consumer types, and tier/domain grouping. A DFD often answers "who talks to whom, carrying what" faster than code.
+- **Code wins.** Docs describe intent; code is what runs. When a doc and the code disagree, model the code and put the
+  difference in `notes` (e.g. "DFD shows mTLS to payment-service; client uses plain HTTP"). That gap is often a finding.
+- **Never mark a control present on a doc alone.** Do not set `ownership_check: true`, an `authn` mechanism, a
+  validation library or `tls: true` because a doc says so. Use the doc to know where to look, then cite the code.
+  If the code cannot be found, leave the field `Unknown` and record the doc's claim in `notes`.
+- **Doc-only entities are fine** when they have no code in scope (an external payment gateway, a managed queue, a
+  partner API): add them, cite the doc, and say in `notes` that they come from design material.
+- **Cite docs like code**, with an extra marker: `file_path` is the repo path or the doc's URL, `line_start` the line,
+  or the page or slide number for PDFs and diagrams, `snippet` the quoted text or the diagram label/edge
+  (e.g. `"Order Service -> Payment Gateway: card data (HTTPS)"`), and `"evidence": "design_doc"`.
+- **Check the date.** Prefer the newest doc; if a doc looks stale (names services that no longer exist), say so in
+  `notes` and lean on the code.
+
+## Grouping the estate (tiers and domains)
+
+The map groups services by **tier** (architecture layer) and **domain** (business capability). The server guesses both
+from names; the guess is weak for most real estates. Grouping is an **org-wide** decision, so do it in one pass over
+every service, not per repo.
+
+When: first onboarding of an org, or when `strataview_get_grouping_context {only: "unassigned"}` returns rows.
+
+1. `strataview_get_grouping_context` (page with `offset` if `next_offset` is set). Each row has path prefixes,
+   who it calls, who calls it and its data stores. That is usually enough; open a repo only for ambiguous services.
+2. Decide:
+   - **Tier**: `Frontend` (serves UI), `Gateway / BFF` (edge entry, backend-for-frontend), `Backend` (business
+     services), `Workers` (queue/schedule consumers, few HTTP callers), `Platform` (shared auth, config,
+     notification, audit). `Data` is reserved for data stores.
+   - **Domain**: the business capability the service serves (`Order`, `Payment`, `Identity`, `Catalog`), not the team,
+     repo or technology. Aim for 3-15 services per domain; fold one-off services into the closest capability.
+     Reuse names from `domains_in_use`. Title Case, singular.
+   - A service that mainly calls one domain and owns no data usually belongs to that domain.
+3. `strataview_set_grouping {assignments: [{service, tier, domain, rationale}], dry_run: true}`. Fix every warning
+   (near-duplicate names, too many singletons), then send it again without `dry_run`. Use `renames` to merge or
+   rename a whole domain. A field with src `H` is a human decision: leave it; the server keeps the human value and lists it in `kept_human`.
+4. Per-repo extraction may still set `domain_cluster` / `tier` on a service in a bundle; the org-wide grouping
+   overrides it, and a human choice overrides both.
+5. Optional: `depths` sets how far in each domain opens on the map (1 = normal, 2-4 = stays a collapsed block until the
+   user zooms further in). Use 2-3 for big or rarely inspected domains (shared platform libraries, admin, legacy) so the
+   overview stays readable; leave core business domains at 1. `domain_depth` in the context shows current values; a depth
+   a person set is kept and reported in `kept_human`.
+
+## Bundle shape (minimal example)
+
+```json
+{
+  "source": {"connector": "mcp", "agent_name": "claude-code", "repo": "org/repo", "commit_sha": "abc123"},
+  "mode": "partial",
+  "endpoints": [{
+    "key": "ts-order-service|GET|/api/v1/orderservice/order/{orderId}",
+    "service": "ts-order-service", "method": "GET", "path": "/api/v1/orderservice/order/{orderId}",
+    "authz": {"model": "None", "ownership_check": false, "source": "llm",
+              "notes": "Looks up the order by id without comparing order.accountId to the caller",
+              "citations": [{"repo": "org/repo", "commit_sha": "abc123", "file_path": "…/OrderServiceImpl.java",
+                             "line_start": 120, "line_end": 124, "snippet": "Order order = orderRepository.findById(id)…"}]}
+  }]
+}
+```
+
+`strataview://schema/ingest` has the full JSON schema; `strataview_get_org_schema` returns the org's taxonomy
+(trust boundaries, sensitivity tags, consumer types, tiers, domains in use). Unknown enum values are accepted, but prefer the listed ones.
+
+## Token budget
+
+- Do not re-extract what the parser already cited unless it is wrong.
+- Read handlers and their direct callees; stop at framework code.
+- One upsert per service is ideal; batch endpoints.

@@ -1,0 +1,162 @@
+@import "tailwindcss";
+
+/* ============================================================================
+   StrataView visual language: "survey instrument".
+   Bedrock: cool, slightly blue-tinted neutrals (every gray carries hue 250-260).
+   Ray: one cobalt accent with a single job: focus, links, selection.
+   Severity keeps its own warm scale, so the accent never competes with risk.
+   The zinc and sky scales are re-pointed here so every screen (and any new one
+   written with plain Tailwind zinc/sky classes) picks the palette up.
+   ========================================================================== */
+@theme {
+  --font-sans: "IBM Plex Sans", "Segoe UI Variable Text", "Segoe UI", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-mono: "IBM Plex Mono", "Cascadia Mono", "Cascadia Code", ui-monospace, "JetBrains Mono", Consolas, monospace;
+
+  /* Bedrock neutrals (replace Tailwind's zinc). */
+  --color-zinc-50:  oklch(0.982 0.003 250);
+  --color-zinc-100: oklch(0.962 0.005 250);
+  --color-zinc-200: oklch(0.918 0.008 250);
+  --color-zinc-300: oklch(0.866 0.011 252);
+  --color-zinc-400: oklch(0.70 0.016 254);
+  --color-zinc-500: oklch(0.55 0.018 255);
+  --color-zinc-600: oklch(0.445 0.02 256);
+  --color-zinc-700: oklch(0.37 0.021 257);
+  --color-zinc-800: oklch(0.28 0.021 258);
+  --color-zinc-900: oklch(0.215 0.02 260);
+  --color-zinc-950: oklch(0.155 0.016 262);
+
+  /* Ray: cobalt accent (also replaces sky, which the app used for links/selection). */
+  --color-ray-50:  oklch(0.972 0.016 262);
+  --color-ray-100: oklch(0.935 0.04 262);
+  --color-ray-200: oklch(0.88 0.075 262);
+  --color-ray-300: oklch(0.8 0.115 262);
+  --color-ray-400: oklch(0.68 0.165 262);
+  --color-ray-500: oklch(0.585 0.2 262);
+  --color-ray-600: oklch(0.52 0.2 263);
+  --color-ray-700: oklch(0.455 0.18 264);
+  --color-ray-800: oklch(0.39 0.15 265);
+  --color-ray-900: oklch(0.33 0.12 266);
+  --color-sky-50:  var(--color-ray-50);
+  --color-sky-100: var(--color-ray-100);
+  --color-sky-200: var(--color-ray-200);
+  --color-sky-300: var(--color-ray-300);
+  --color-sky-400: var(--color-ray-400);
+  --color-sky-500: var(--color-ray-500);
+  --color-sky-600: var(--color-ray-600);
+  --color-sky-700: var(--color-ray-700);
+  --color-sky-800: var(--color-ray-800);
+  --color-sky-900: var(--color-ray-900);
+
+  /* Surfaces. */
+  --color-paper: oklch(0.974 0.004 250);   /* page */
+  --color-surface: oklch(0.995 0.002 250); /* panels, tables */
+  --color-bedrock: oklch(0.2 0.022 260);   /* sidebar */
+  --color-bedrock-2: oklch(0.255 0.024 260);
+  --color-bedrock-3: oklch(0.32 0.026 260);
+
+  --ease-out-quart: cubic-bezier(0.25, 1, 0.5, 1);
+  --radius-panel: 10px;
+}
+
+:root { color-scheme: light; }
+html, body, #root { height: 100%; }
+body {
+  @apply bg-paper text-zinc-900 antialiased text-[13px];
+  text-rendering: optimizeLegibility;
+}
+.mono { font-family: var(--font-mono); font-feature-settings: "zero"; }
+h1, h2, h3 { text-wrap: balance; }
+p { text-wrap: pretty; }
+::selection { background: var(--color-ray-200); color: var(--color-zinc-950); }
+
+/* Controls: one consistent field, one focus ring (the ray). */
+:where(input:not([type="checkbox"]):not([type="radio"]), select, textarea) {
+  background-color: var(--color-surface);
+  border-color: var(--color-zinc-300);
+  border-radius: 6px;
+  transition: border-color 140ms var(--ease-out-quart), box-shadow 140ms var(--ease-out-quart);
+}
+:where(input, select, textarea):hover { border-color: var(--color-zinc-400); }
+:where(a, button, input, select, textarea, [tabindex]):focus-visible {
+  outline: 2px solid var(--color-ray-500);
+  outline-offset: 2px;
+}
+:where(input, select, textarea):focus-visible { outline-offset: 0; border-color: var(--color-ray-500); }
+:where(button, a) { transition: background-color 140ms var(--ease-out-quart), color 140ms var(--ease-out-quart), border-color 140ms var(--ease-out-quart); }
+input[type="checkbox"], input[type="radio"] { accent-color: var(--color-ray-600); }
+button:disabled { cursor: not-allowed; }
+
+/* Quiet scrollbars that still read as scrollbars. */
+* { scrollbar-width: thin; scrollbar-color: var(--color-zinc-300) transparent; }
+
+/* Small section label (replaces all-caps eyebrows). */
+.label { font-size: 11.5px; font-weight: 600; color: var(--color-zinc-500); letter-spacing: 0.01em; }
+
+/* Command palette: a short rise, no bounce. */
+@keyframes sv-rise { from { opacity: 0; transform: translateY(6px) scale(0.985); } to { opacity: 1; transform: none; } }
+@keyframes sv-fade { from { opacity: 0; } to { opacity: 1; } }
+.sv-rise { animation: sv-rise 160ms var(--ease-out-quart) both; }
+.sv-fade { animation: sv-fade 140ms ease-out both; }
+@media (prefers-reduced-motion: reduce) {
+  .sv-rise, .sv-fade { animation: sv-fade 1ms both; }
+  :where(button, a, input, select, textarea) { transition: none; }
+}
+
+[cmdk-item][data-selected="true"] { @apply bg-ray-50 text-ray-900; }
+.react-flow { color-scheme: light !important; --xy-background-color: var(--color-paper); }
+
+/* ---- Map semantic zoom: each layer's opacity (and counter-scaled label size) is a function of the live zoom --z. ---- */
+.atlas { --z: 0.05; }
+.atlas .react-flow__edge { cursor: pointer; }
+.atlas .f-band-label { font-size: min(max(calc(20px / var(--z)), 40px), calc(var(--bw) / 7.5)); }
+.atlas .f-dom-label  { font-size: min(max(calc(14px / var(--z)), 22px), 150px); opacity: clamp(0, calc((var(--z) - 0.025) / 0.02), 1); }
+.atlas .react-flow { --xy-background-color: oklch(0.988 0.002 250); }
+/* Tier bands (Frontend, Backend, ...): a cool gray plate a step darker than the canvas, with an outline that stays
+   ~1.5px on screen at every zoom, so the tiers read even fully zoomed out. Domains sit on them as white-based cards. */
+.atlas { --band-plate: oklch(0.942 0.011 252); }
+.atlas .f-band { background: var(--band-plate); border: max(2px, calc(1.5px / var(--z))) solid oklch(0.84 0.016 254); }
+.atlas .f-dom { border: 3px solid color-mix(in oklch, var(--hue) 80%, white); }
+.atlas .f-dom-data { border-style: dashed; }
+/* Group tint: a light mix of the domain colour. Fullest when zoomed out (one soft block per domain), fading as you zoom in so cards stay readable. */
+.atlas .f-dom-fill   { background: color-mix(in oklch, var(--hue) 24%, white); opacity: max(0.4, clamp(0, calc((0.16 - var(--z)) / 0.08), 1)); }
+/* Label sits on a plate of the band colour, so lines passing above a group never run through its name. */
+.atlas .f-dom-label  { color: color-mix(in oklch, var(--hue) 45%, var(--color-zinc-900)); background: var(--band-plate); }
+.atlas .f-dom-label-edit:hover { outline: calc(2px / var(--z)) solid color-mix(in oklch, var(--hue) 70%, white); }
+.atlas .f-svc-big    { opacity: min(clamp(0, calc((var(--z) - 0.07) / 0.05), 1), clamp(0, calc((0.6 - var(--z)) / 0.12), 1)); }
+.atlas .f-svc-name   { font-size: min(calc(13px / var(--z)), var(--fsmax)); }
+.atlas .f-svc-stats  { font-size: min(calc(10px / var(--z)), 22px); }
+.atlas .f-svc-head   { opacity: clamp(0, calc((var(--z) - 0.52) / 0.15), 1); }
+.atlas .react-flow__node.f-ep { opacity: clamp(0, calc((var(--z) - 0.52) / 0.15), 1); }
+.atlas .f-ep-detail  { opacity: clamp(0, calc((var(--z) - 1.4) / 0.5), 1); }
+.atlas .react-flow__edge.f-svc-edge { opacity: clamp(0, calc((var(--z) - 0.07) / 0.06), 1); }
+.atlas .react-flow__edge.f-dom-edge { opacity: max(0.35, clamp(0, calc((1 - var(--z)) / 0.4), 1)); }
+.atlas.has-sel .react-flow__edge.f-dom-edge, .atlas.has-sel .react-flow__edge.f-svc-edge { opacity: 0.15; }
+.atlas .react-flow__edge-path { vector-effect: non-scaling-stroke; }
+.atlas .f-arrow { transform: scale(calc(1 / var(--z))); }
+.atlas .f-edge-label { fill: var(--color-zinc-700); font-weight: 600; font-size: calc(12px / var(--z)); paint-order: stroke; stroke: oklch(0.988 0.002 250); stroke-width: calc(4px / var(--z)); }
+.atlas .f-edge-label.small { font-size: calc(10px / var(--z)); }
+.atlas .f-edge-label { opacity: clamp(0, calc((var(--z) - 0.09) / 0.04), 1); }
+/* Fully transparent layers stop painting and stop taking clicks. */
+.atlas[data-lod="0"] .react-flow__node.f-ep, .atlas[data-lod="1"] .react-flow__node.f-ep,
+.atlas[data-lod="0"] .f-svc-head, .atlas[data-lod="1"] .f-svc-head,
+.atlas[data-lod="3"] .f-svc-big,
+.atlas:not([data-lod="3"]) .f-ep-detail { visibility: hidden; }
+.atlas .lod-tag { transition: color .2s; }
+.atlas[data-lod="0"] .lod-0, .atlas[data-lod="1"] .lod-1, .atlas[data-lod="2"] .lod-2, .atlas[data-lod="3"] .lod-3 { color: #18181b; font-weight: 600; }
+/* Opening depth: a group of depth N stays a collapsed block until the zoom reaches its level (data-open has dN). */
+.atlas .f-dom-step { font-size: calc(12px / var(--z)); visibility: hidden; }
+.atlas .react-flow__node-domain:hover .f-dom-step, .atlas .f-dom-step-set { visibility: visible; }
+.atlas .f-dom-sum { display: none; font-size: min(calc(16px / var(--z)), 120px); }
+.atlas .react-flow__node.f-dz-2, .atlas .react-flow__node.f-dz-3, .atlas .react-flow__node.f-dz-4,
+.atlas .react-flow__edge.f-dz-2, .atlas .react-flow__edge.f-dz-3, .atlas .react-flow__edge.f-dz-4 { transition: opacity .3s; }
+.atlas:not([data-open~="d2"]) .f-dz-2, .atlas:not([data-open~="d3"]) .f-dz-3, .atlas:not([data-open~="d4"]) .f-dz-4 { opacity: 0 !important; pointer-events: none !important; }
+.atlas:not([data-open~="d2"]) .f-dzd-2 .f-dom-sum, .atlas:not([data-open~="d3"]) .f-dzd-3 .f-dom-sum, .atlas:not([data-open~="d4"]) .f-dzd-4 .f-dom-sum { display: flex; }
+.atlas:not([data-open~="d2"]) .f-dzd-2 .f-dom-fill, .atlas:not([data-open~="d3"]) .f-dzd-3 .f-dom-fill, .atlas:not([data-open~="d4"]) .f-dzd-4 .f-dom-fill { opacity: 1; }
+/* Lines stay easy to hit at any zoom: the invisible hit area is ~14px on screen. */
+.atlas .react-flow__edge-interaction { stroke-width: calc(14px / var(--z)) !important; }
+
+/* Map -> flow transition: the real flow cards and lines stay hidden while the map's cards glide in, then fade in. */
+.flow-canvas .react-flow__node, .flow-canvas .react-flow__edge { transition: opacity .12s ease-out; }
+.flow-landing .react-flow__node, .flow-landing .react-flow__edge { opacity: 0; }
+.atlas.flow-homing .react-flow__node, .atlas.flow-homing .react-flow__edge { opacity: 0 !important; }
+.atlas.flow-revealing .react-flow__node, .atlas.flow-revealing .react-flow__edge { transition: opacity .18s ease-out; }

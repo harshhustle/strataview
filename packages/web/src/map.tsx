@@ -1,0 +1,1055 @@
+/**
+ * Zoomable security map: one infinite canvas with semantic zoom and organized links.
+ *
+ *   Tiers     columns left to right: Frontend → Gateway / BFF → Backend → Data
+ *   Domains   groups inside a tier (Admin, Order, Station, Train …; data stores grouped by their owner's domain)
+ *   Services  cards inside a domain
+ *   Endpoints rows inside a service, then their controls and fields
+ *
+ * Links never fan out all at once. Between domains, calls are bundled into one line per domain pair and routed
+ * orthogonally by ELK. Inside a domain, service-to-service lines are routed by that domain's layout. Lines between
+ * services in different domains, and between endpoints, are drawn only for the service or endpoint you hover or
+ * click. Every line is clickable: it lists the calls it stands for, each opening its flow.
+ *
+ * Level of detail is pure CSS (a `--z` custom property updated on every viewport move), so zooming never
+ * re-renders React.
+ */
+import { homecomingView, landHome, openFlowFromMap } from './transition.ts';
+
+/** Last laid-out map, reused when the atlas has not changed (coming back from a flow redraws at once). */
+let atlasCache: { org: string; text: string; L: Layout } | null = null;
+import { createContext, memo, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { ReactFlow, ReactFlowProvider, Background, Controls, MiniMap, Handle, Position, BaseEdge, MarkerType, useReactFlow, useViewportStore, type Node, type Edge, type Viewport, type EdgeProps } from '@xyflow/react';
+import '@xyflow/react/dist/style.css';
+import ELK from 'elkjs/lib/elk.bundled.js';
+import { api, go, href, useApi } from './api.ts';
+import { cx, tone } from './ui.tsx';
+
+const elk = new ELK();
+const SW = 340; // service card width (world units)
+const HEAD = 76;
+const ROW = 46;
+const PAD = 12;
+const STW = 300; // store width
+const STH = 54;
+
+const svcHeight = (s: any) => Math.max(150, HEAD + s.endpoint_rows.length * ROW + PAD);
+const lodOf = (z: number) => (z < 0.12 ? 0 : z < 0.52 ? 1 : z < 1.4 ? 2 : 3);
+
+const KIND: Record<string, { stroke: string; dash?: string; label: string }> = {
+  call: { stroke: '#52525b', label: 'calls' },
+  async: { stroke: '#7c3aed', dash: '10 6', label: 'async' },
+  route: { stroke: '#0284c7', dash: '2 6', label: 'ingress routes' },
+  db: { stroke: '#c026d3', dash: '6 4', label: 'data access' },
+};
+const SENSITIVE = new Set(['PII', 'PCI', 'Secret', 'PHI']);
+const SEV_RING: Record<string, string> = { critical: 'border-red-500', high: 'border-orange-400', none: 'border-zinc-300' };
+/** Domain identity colours: even lightness and chroma, hues spread round the wheel. Red, orange and amber are left
+ * out because they mean severity, and cobalt because it is the UI accent. The border and swatch use these; the fill is
+ * a light tint mixed from them (see .f-dom-fill in index.css), so zoomed-out groups read as soft blocks, not heavy ones. */
+/** The 15 colours a person can pick for a group in Edit mode (keys match DOMAIN_COLORS in the schema). */
+export const DOMAIN_PALETTE: { key: string; label: string; color: string }[] = [
+  { key: 'sky', label: 'Sky', color: 'oklch(0.62 0.11 235)' },
+  { key: 'cyan', label: 'Cyan', color: 'oklch(0.66 0.1 205)' },
+  { key: 'teal', label: 'Teal', color: 'oklch(0.64 0.1 180)' },
+  { key: 'mint', label: 'Mint', color: 'oklch(0.72 0.1 160)' },
+  { key: 'green', label: 'Green', color: 'oklch(0.63 0.12 145)' },
+  { key: 'forest', label: 'Forest', color: 'oklch(0.5 0.1 150)' },
+  { key: 'lime', label: 'Lime', color: 'oklch(0.66 0.1 115)' },
+  { key: 'olive', label: 'Olive', color: 'oklch(0.68 0.1 88)' },
+  { key: 'brown', label: 'Brown', color: 'oklch(0.55 0.06 60)' },
+  { key: 'pink', label: 'Pink', color: 'oklch(0.63 0.12 345)' },
+  { key: 'magenta', label: 'Magenta', color: 'oklch(0.58 0.16 325)' },
+  { key: 'purple', label: 'Purple', color: 'oklch(0.55 0.14 310)' },
+  { key: 'violet', label: 'Violet', color: 'oklch(0.58 0.12 295)' },
+  { key: 'indigo', label: 'Indigo', color: 'oklch(0.52 0.13 275)' },
+  { key: 'slate', label: 'Slate', color: 'oklch(0.58 0.03 250)' },
+];
+const PALETTE_OF = new Map(DOMAIN_PALETTE.map((p) => [p.key, p.color] as const));
+/** Automatic colours: a spread subset of the palette. */
+const DOMAIN_HUES = ['sky', 'teal', 'green', 'olive', 'pink', 'violet', 'lime'].map((k) => PALETTE_OF.get(k)!);
+const dot = (t: string) => (t === 'good' ? 'bg-emerald-500' : t === 'warn' ? 'bg-amber-400' : t === 'bad' ? 'bg-red-500' : 'bg-zinc-300');
+const HIDDEN = '!h-1 !min-h-0 !w-1 !min-w-0 !border-0 !bg-transparent';
+
+/** Where a link's flow starts: the calling endpoint, or for an ingress route the exposed endpoint. */
+const flowKey = (l: any): string | null => (l.kind === 'route' ? l.to_ep : l.from_ep ?? l.to_ep);
+
+// ------------------------------------------------------------------ nodes
+
+const Handles = () => (
+  <>
+    <Handle type="target" position={Position.Left} className={HIDDEN} />
+    <Handle type="source" position={Position.Right} className={HIDDEN} />
+  </>
+);
+
+const BandNode = memo(({ data }: { data: any }) => (
+  <div className="relative h-full w-full f-band rounded-[60px]" style={{ ['--bw' as any]: `${data.w}px` }}>
+    <div className="f-band-label pointer-events-none absolute bottom-full left-[0.4em] whitespace-nowrap pb-[0.3em] font-bold leading-none tracking-tight text-zinc-700">
+      {data.label}
+      <div className="pt-[0.15em] text-[0.45em] font-normal text-zinc-400">{data.sub}</div>
+    </div>
+  </div>
+));
+
+/** Edit mode: long-press cards to regroup; groups show an opening-depth stepper, and their label opens the group editor. */
+const GroupMode = createContext<{ on: boolean; setDepth?: (domain: string, depth: number) => void; editGroup?: (domain: string, at: { x: number; y: number }) => void }>({ on: false });
+
+/** Zoom at which a group of each depth opens into its services (depth 1 = the normal service level). */
+export const DEPTH_Z = [0, 0, 0.2, 0.32, 0.45];
+
+const DomainNode = memo(({ data }: { data: any }) => {
+  const g = useContext(GroupMode);
+  const depth = data.depth ?? 1;
+  const step = (e: React.MouseEvent, d: number) => { e.stopPropagation(); g.setDepth?.(data.domain, Math.min(4, Math.max(1, d))); };
+  return (
+    <div className={cx('f-dom relative h-full w-full rounded-[28px] bg-white', data.data && 'f-dom-data')} style={{ ['--hue' as any]: data.color }}>
+      <Handles />
+      {/* tint: strong at far zoom so a domain reads as one coloured block, light up close so cards stay readable */}
+      <div className="f-dom-fill pointer-events-none absolute inset-0 rounded-[28px]" />
+      {/* collapsed (opening depth not reached yet): a summary instead of the cards */}
+      <div className="f-dom-sum pointer-events-none absolute inset-0 flex-col items-center justify-center text-center font-semibold text-zinc-900">
+        <div>{data.count} {data.data ? (data.count === 1 ? "store" : "stores") : data.count === 1 ? "service" : "services"}</div>
+        <div className="text-[0.7em] font-normal text-zinc-700">zoom in to open</div>
+      </div>
+      {/* opening-depth stepper (grouping mode): constant on-screen size, top-right of the group */}
+      {g.on && !data.data && (
+        <div className={cx('f-dom-step nopan absolute bottom-full right-[0.6em] mb-[0.25em] z-10 flex items-center rounded-[0.35em] border border-zinc-300 bg-white/95 text-zinc-700 shadow-sm', depth > 1 && 'f-dom-step-set')} title="Opening depth: how far you zoom in before this group shows its services (1 = normal)">
+          <button className="px-[0.5em] py-[0.1em] hover:bg-zinc-100 disabled:opacity-30" disabled={depth <= 1} onClick={(e) => step(e, depth - 1)}>−</button>
+          <span className="whitespace-nowrap px-[0.2em]">depth {depth}</span>
+          <button className="px-[0.5em] py-[0.1em] hover:bg-zinc-100 disabled:opacity-30" disabled={depth >= 4} onClick={(e) => step(e, depth + 1)}>+</button>
+        </div>
+      )}
+      <div
+        className={cx('f-dom-label absolute bottom-full left-1 mb-[0.1em] flex items-center gap-[0.25em] whitespace-nowrap rounded-[0.3em] px-[0.25em] py-[0.12em] font-semibold leading-none text-zinc-800', g.on && !data.data && 'f-dom-label-edit nopan cursor-pointer')}
+        title={g.on && !data.data ? 'Edit group name and colour' : undefined}
+        onClick={g.on && !data.data ? (e) => { e.stopPropagation(); g.editGroup?.(data.domain, { x: e.clientX, y: e.clientY }); } : undefined}
+      >
+        <span className="pointer-events-none inline-block h-[0.7em] w-[0.7em] rounded-[0.15em]" style={{ background: data.color }} />
+        <span className="pointer-events-none">{data.label}</span>
+        {data.crit > 0 && <span className="pointer-events-none ml-[0.3em] rounded bg-red-600 px-[0.25em] align-middle text-[0.6em] text-white">{data.crit}</span>}
+        {g.on && !data.data && <span className="pointer-events-none ml-[0.15em] text-[0.7em] font-normal text-zinc-500">✎</span>}
+      </div>
+    </div>
+  );
+});
+
+const ServiceNode = memo(({ data }: { data: any }) => {
+  const grouping = useContext(GroupMode).on;
+  const s = data.s;
+  const sev = s.findings.critical ? 'critical' : s.findings.high ? 'high' : 'none';
+  const fsMax = Math.min(56, (SW * 3) / s.name.length);
+  return (
+    <div className={cx('relative h-full w-full rounded-2xl border-2 bg-white shadow-sm', SEV_RING[sev], grouping && 'nopan cursor-grab')}>
+      <Handles />
+      <div className="f-svc-big pointer-events-none absolute inset-0 flex flex-col items-center justify-center px-4 text-center" style={{ ['--fsmax' as any]: `${fsMax}px` }}>
+        <div className="f-svc-name font-semibold leading-tight break-all">{s.name}</div>
+        <div className="f-svc-stats mt-2 text-zinc-500">{s.endpoints} endpoints · {s.public_endpoints} public</div>
+        {s.findings.total > 0 && <div className="f-svc-stats text-red-600">{s.findings.critical} critical · {s.findings.high} high</div>}
+      </div>
+      <div className="f-svc-head absolute inset-x-0 top-0 px-3 pt-2" style={{ height: HEAD }}>
+        <div className="truncate text-[15px] font-semibold">{s.name}</div>
+        <div className="truncate text-[10px] text-zinc-500">{s.language} · {s.framework} · {s.trust_boundary} · in {s.inbound} / out {s.outbound}</div>
+        <div className="text-[10px]">
+          {s.findings.total > 0 ? <span className="text-red-600">{s.findings.critical} critical · {s.findings.high} high · {s.findings.total} open</span> : <span className="text-emerald-700">no open findings</span>}
+          <a className="ml-2 text-sky-700 hover:underline" href={href(data.org, 'service', { name: s.name })} onClick={(e) => e.stopPropagation()}>open ↗</a>
+        </div>
+      </div>
+    </div>
+  );
+});
+
+const EndpointNode = memo(({ data }: { data: any }) => {
+  const grouping = useContext(GroupMode).on;
+  const e = data.e;
+  const own = String(e.ownership);
+  const fl = (fs: any[]) => (fs.length ? fs.map((f: any) => <span key={f.name} className={f.sensitivity ? 'font-semibold text-fuchsia-700' : ''}>{f.name}{f.sensitivity ? `[${f.sensitivity}]` : ''} </span>) : '—');
+  return (
+    <div className={cx('h-full w-full rounded-md border bg-white px-1.5 py-1', grouping && 'nopan', data.hl ? 'border-sky-500 ring-2 ring-sky-300' : e.worst === 'Critical' ? 'border-red-300' : 'border-zinc-200')}>
+      <Handles />
+      <div className="flex items-center gap-1 text-[10px] leading-tight">
+        <span className="mono w-9 shrink-0 font-semibold text-zinc-600">{e.method}</span>
+        <span className="mono truncate" title={e.path}>{e.path}</span>
+        <span className="ml-auto flex shrink-0 items-center gap-0.5">
+          {e.visibility === 'Public_Internet' && <span className="rounded bg-amber-100 px-0.5 text-[7px] text-amber-800">PUB</span>}
+          {[tone('authn', e.authn), tone('authz', e.authz), tone('validation', e.validation)].map((t, i) => <span key={i} className={cx('h-1.5 w-1.5 rounded-full', dot(t))} />)}
+          {e.worst && <span className={cx('rounded px-0.5 text-[7px] text-white', e.worst === 'Critical' ? 'bg-red-600' : e.worst === 'High' ? 'bg-orange-500' : 'bg-amber-400')}>{e.gaps}</span>}
+        </span>
+      </div>
+      <div className="f-ep-detail mt-0.5 text-[5.5px] leading-[1.35] text-zinc-600">
+        <div className="truncate">
+          authn <b className={tone('authn', e.authn) === 'bad' ? 'text-red-600' : ''}>{e.authn}</b> · authz <b className={tone('authz', e.authz) === 'bad' ? 'text-red-600' : ''}>{e.authz}</b> · validation <b>{e.validation}</b> · ownership <b className={own === 'false' ? 'text-red-600' : ''}>{own}</b>
+          {e.exposure && <> · {e.exposure}</>}
+        </div>
+        <div className="truncate">
+          in: {fl(e.request)} · out: {fl(e.response)} ·{' '}
+          <a className="text-sky-700 hover:underline" href={href(data.org, 'endpoint', { key: e.key })} onClick={(x) => x.stopPropagation()}>inspect ↗</a>{' '}
+          <a className="text-sky-700 hover:underline" href={href(data.org, 'flow', { key: e.key })} onClick={(x) => x.stopPropagation()}>flow ↗</a>
+        </div>
+      </div>
+    </div>
+  );
+});
+
+const StoreNode = memo(({ data }: { data: any }) => {
+  const d = data.d;
+  return (
+    <div className={cx('h-full w-full rounded-lg border-2 bg-white px-2 py-1.5', data.hl ? 'border-sky-500' : 'border-fuchsia-300')}>
+      <Handles />
+      <div className="flex items-center gap-1 text-[12px]">
+        <span className="font-semibold text-fuchsia-800">{d.engine}</span>
+        <span className="truncate text-zinc-500">{d.service}</span>
+        <span className="ml-auto flex shrink-0 gap-0.5 text-[8px]">
+          <span className={cx('rounded px-1', d.tls === false ? 'bg-red-600 text-white' : d.tls ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-800')}>TLS {d.tls === false ? 'off' : d.tls ? 'on' : '?'}</span>
+          {d.literal_pw && <span className="rounded bg-red-600 px-1 text-white">default pw</span>}
+        </span>
+      </div>
+      <div className="mono truncate text-[9px] text-fuchsia-900">{d.containers.join(' · ') || 'no tables extracted'}</div>
+    </div>
+  );
+});
+
+const nodeTypes = { band: BandNode, domain: DomainNode, svc: ServiceNode, ep: EndpointNode, store: StoreNode };
+
+// ------------------------------------------------------------------ edges
+
+/** Polyline through ELK's orthogonal route, with rounded corners. */
+function roundedPath(pts: { x: number; y: number }[], r: number) {
+  if (pts.length < 2) return '';
+  let d = `M ${pts[0].x} ${pts[0].y}`;
+  for (let i = 1; i < pts.length - 1; i++) {
+    const p = pts[i - 1], c = pts[i], n = pts[i + 1];
+    const d1 = Math.hypot(c.x - p.x, c.y - p.y) || 1, d2 = Math.hypot(n.x - c.x, n.y - c.y) || 1;
+    const k = Math.min(r, d1 / 2, d2 / 2);
+    const a = { x: c.x - ((c.x - p.x) / d1) * k, y: c.y - ((c.y - p.y) / d1) * k };
+    const b = { x: c.x + ((n.x - c.x) / d2) * k, y: c.y + ((n.y - c.y) / d2) * k };
+    d += ` L ${a.x} ${a.y} Q ${c.x} ${c.y} ${b.x} ${b.y}`;
+  }
+  const l = pts[pts.length - 1];
+  return `${d} L ${l.x} ${l.y}`;
+}
+
+/** Corner radius that stays ~12px on screen: zoomed out, a fixed radius in map units shrinks to a sharp corner.
+ * Zoom is read in half-octave steps so edges re-render only a few times across the whole zoom range. */
+const zoomStep = (s: { transform: [number, number, number] }) => Math.round(Math.log2(s.transform[2]) * 2);
+function RoutedEdge({ id, data, style }: EdgeProps) {
+  const z = 2 ** (useViewportStore(zoomStep) / 2);
+  const r = Math.max(24, 12 / z);
+  const pts = (data as any).points as { x: number; y: number }[];
+  const end = pts[pts.length - 1], prev = pts[pts.length - 2] ?? pts[0];
+  // Label on the last leg: merged lines share their trunk, but each has its own final approach.
+  const at = { x: (end.x + prev.x) / 2, y: (end.y + prev.y) / 2 };
+  const ang = (Math.atan2(end.y - prev.y, end.x - prev.x) * 180) / Math.PI;
+  const text = (data as any).text as string;
+  return (
+    <>
+      <BaseEdge id={id} path={roundedPath(pts, r)} style={style} interactionWidth={0} />
+      {/* own hit area so the line carries a native tooltip; sized in screen pixels by CSS */}
+      <path d={roundedPath(pts, r)} className="react-flow__edge-interaction" fill="none" stroke="transparent" strokeOpacity={0}>
+        <title>{(data as any).tip}</title>
+      </path>
+      {/* arrowhead in screen pixels: scaled by 1/zoom in CSS */}
+      <g transform={`translate(${end.x} ${end.y}) rotate(${ang})`} className="pointer-events-none">
+        <path className="f-arrow" d="M0,0 L-9,-4.5 L-9,4.5 z" fill={(style as any)?.stroke} />
+      </g>
+      {text && (
+        <text x={at.x} y={at.y} dy="0.35em" textAnchor="middle" className={cx('f-edge-label pointer-events-none', (data as any).small && 'small')}>
+          {text}
+        </text>
+      )}
+    </>
+  );
+}
+const edgeTypes = { routed: RoutedEdge };
+
+const sectionPoints = (e: any, dx: number, dy: number) => {
+  const s = e.sections?.[0];
+  if (!s) return null;
+  return [s.startPoint, ...(s.bendPoints ?? []), s.endPoint].map((p: any) => ({ x: p.x + dx, y: p.y + dy }));
+};
+
+/** One drawn line = a bundle of links; summarize them for its style and label. Widths are screen pixels. */
+function bundleStyle(links: any[], base: number) {
+  const kinds = new Set(links.map((l) => l.kind));
+  const kind = kinds.size === 1 ? [...kinds][0] : kinds.has('call') ? 'call' : [...kinds][0];
+  const k = KIND[kind];
+  const sens = links.some((l) => SENSITIVE.has(l.sensitivity));
+  const b0 = kind === 'route' ? base * 0.6 : base; // ingress is context, calls are the story
+  const w = b0 + Math.log2(links.length + 1) * b0 * 0.6;
+  return {
+    style: { stroke: k.stroke, strokeWidth: w, strokeDasharray: k.dash },
+    markerEnd: { type: MarkerType.ArrowClosed, color: k.stroke, width: 14, height: 14, markerUnits: 'userSpaceOnUse' } as any,
+    text: `${links.length}${sens ? ' · PII' : ''}`,
+    tip: `${links.length} ${links.length === 1 ? 'connection' : 'connections'}${[...kinds].map((x) => ` · ${KIND[x].label}`).join('')}${sens ? ' · carries PII' : ''} (click for details)`,
+  };
+}
+
+// ------------------------------------------------------------------ layout
+
+type Box = { x: number; y: number; w: number; h: number };
+type Layout = { nodes: Node[]; edges: Edge[]; abs: Map<string, Box> };
+
+async function layoutAtlas(a: any, org: string): Promise<Layout> {
+  const services: any[] = a.services;
+  const tiers: string[] = a.tiers;
+  const domOf = new Map<string, string>(); // service name or `store:key` -> domain id
+  const domains = new Map<string, { id: string; tier: string; label: string; svcs: any[]; stores: any[] }>();
+  const dom = (tier: string, label: string) => {
+    const id = `d:${tier}:${label}`;
+    if (!domains.has(id)) domains.set(id, { id, tier, label, svcs: [], stores: [] });
+    return domains.get(id)!;
+  };
+  for (const s of services) { const d = dom(s.tier, s.domain_cluster); d.svcs.push(s); domOf.set(s.name, d.id); }
+  for (const st of a.stores) { const d = dom('Data', st.domain); d.stores.push(st); domOf.set(`store:${st.key}`, d.id); }
+  const links: any[] = a.links.filter((l: any) => domOf.has(l.from) && domOf.has(l.to));
+  const bucket = (m: Map<string, any[]>, k: string, v: any) => (m.get(k) ?? m.set(k, []).get(k)!).push(v);
+
+  // Pass 1: each domain on its own. Services left-to-right by the calls between them (orthogonal routes);
+  // domains without internal calls are packed into a compact grid instead of a long column.
+  const inner = new Map<string, { res: any; pairs: string[] }>();
+  const svcPair = new Map<string, any[]>();
+  for (const l of links) if (domOf.get(l.from) === domOf.get(l.to) && l.from !== l.to) bucket(svcPair, `${l.from}>${l.to}`, l);
+  await Promise.all(
+    [...domains.values()].map(async (d) => {
+      const pairs = [...svcPair.keys()].filter((k) => domOf.get(k.split('>')[0]) === d.id);
+      const res = await elk.layout({
+        id: d.id,
+        layoutOptions: pairs.length
+          ? { 'elk.algorithm': 'layered', 'elk.direction': 'RIGHT', 'elk.edgeRouting': 'ORTHOGONAL', 'elk.padding': '[top=40,left=40,bottom=40,right=40]', 'elk.spacing.nodeNode': '50', 'elk.layered.spacing.nodeNodeBetweenLayers': '110', 'elk.spacing.edgeNode': '30', 'elk.spacing.edgeEdge': '16' }
+          : { 'elk.algorithm': 'rectpacking', 'elk.aspectRatio': d.stores.length ? '0.5' : '1.3', 'elk.padding': '[top=40,left=40,bottom=40,right=40]', 'elk.spacing.nodeNode': d.stores.length ? '20' : '50' },
+        children: [
+          ...d.svcs.map((s) => ({ id: s.name, width: SW, height: svcHeight(s) })),
+          ...d.stores.map((s) => ({ id: `store:${s.key}`, width: STW, height: STH })),
+        ],
+        edges: pairs.map((k, i) => ({ id: `${d.id}#${i}`, sources: [k.split('>')[0]], targets: [k.split('>')[1]] })),
+      });
+      inner.set(d.id, { res, pairs });
+    }),
+  );
+
+  // Pass 2: domains as blocks in fixed tier columns (partitions), one bundled line per domain pair.
+  const domPair = new Map<string, any[]>();
+  for (const l of links) { const f = domOf.get(l.from)!, t = domOf.get(l.to)!; if (f !== t) bucket(domPair, `${f}>${t}`, l); }
+  const dkeys = [...domPair.keys()];
+  // A tier with one or two domains would be a sliver at far zoom; give it room for its label.
+  const perTier = new Map<string, number>();
+  for (const d of domains.values()) perTier.set(d.tier, (perTier.get(d.tier) ?? 0) + 1);
+  const minW = (d: { tier: string }) => ((perTier.get(d.tier) ?? 0) <= 2 ? 1800 : 0);
+  const root = await elk.layout({
+    id: 'root',
+    layoutOptions: {
+      'elk.algorithm': 'layered', 'elk.direction': 'RIGHT', 'elk.edgeRouting': 'ORTHOGONAL', 'elk.partitioning.activate': 'true',
+      // keep isolated domains in their tier column, and let lines from one domain share a trunk
+      'elk.separateConnectedComponents': 'false', 'elk.layered.mergeEdges': 'true',
+      'elk.spacing.nodeNode': '170', 'elk.layered.spacing.nodeNodeBetweenLayers': '380', 'elk.spacing.edgeNode': '60', 'elk.spacing.edgeEdge': '28',
+      'elk.layered.spacing.edgeNodeBetweenLayers': '60', 'elk.layered.spacing.edgeEdgeBetweenLayers': '28', 'elk.layered.nodePlacement.strategy': 'NETWORK_SIMPLEX',
+      'elk.layered.thoroughness': '30',
+    },
+    children: [...domains.values()].map((d) => {
+      const r = inner.get(d.id)!.res;
+      return { id: d.id, width: Math.max(r.width, minW(d)), height: r.height, layoutOptions: { 'elk.partitioning.partition': String(Math.max(0, tiers.indexOf(d.tier))) } };
+    }),
+    edges: dkeys.map((k, i) => ({ id: `dd${i}`, sources: [k.split('>')[0]], targets: [k.split('>')[1]] })),
+  });
+
+  const nodes: Node[] = [];
+  const edges: Edge[] = [];
+  const abs = new Map<string, Box>();
+  const domPos = new Map<string, Box>();
+  for (const c of root.children ?? []) domPos.set(c.id, { x: c.x!, y: c.y!, w: c.width!, h: c.height! });
+
+  // Tier bands behind everything.
+  const all = [...domPos.values()];
+  const minY = Math.min(...all.map((p) => p.y)) - 140;
+  const maxY = Math.max(...all.map((p) => p.y + p.h)) + 140;
+  for (const t of tiers) {
+    const nd = [...domains.values()].filter((d) => d.tier === t);
+    if (!nd.length) continue;
+    const ps = nd.map((d) => domPos.get(d.id)!);
+    const x = Math.min(...ps.map((p) => p.x)) - 110, w = Math.max(...ps.map((p) => p.x + p.w)) + 110 - x;
+    const sub = t === 'Data' ? `${nd.reduce((n, d) => n + d.stores.length, 0)} stores` : `${nd.reduce((n, d) => n + d.svcs.length, 0)} services · ${nd.length} domains`;
+    nodes.push({ id: `t:${t}`, type: 'band', position: { x, y: minY }, style: { width: w, height: maxY - minY }, data: { label: t, sub, w }, zIndex: -20 });
+    abs.set(`t:${t}`, { x, y: minY, w, h: maxY - minY });
+  }
+
+  // Colour follows the domain's name, not its position: each name hashes to a preferred hue, so regrouping or
+  // relayout does not repaint other domains. Only when a nearby domain already has that hue does it step to the next
+  // free one. One name keeps one hue across tiers, and "Order data" takes Order's hue.
+  const hueOf = new Map<string, string>();
+  const near = (a: Box, b: Box, m = 500) => a.x - m < b.x + b.w && b.x - m < a.x + a.w && a.y - m < b.y + b.h && b.y - m < a.y + a.h;
+  const apps = [...domains.values()].filter((d) => d.tier !== 'Data');
+  const boxesOf = new Map<string, Box[]>();
+  for (const d of apps) (boxesOf.get(d.label) ?? boxesOf.set(d.label, []).get(d.label)!).push(domPos.get(d.id)!);
+  const hash = (t: string) => [...t].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 7);
+  const labelHue = new Map<string, string>();
+  // A colour a person picked is fixed; automatic colours steer around it.
+  for (const [label, key] of Object.entries(a.domain_color ?? {})) { const c = PALETTE_OF.get(key as string); if (c) labelHue.set(label, c); }
+  // Bigger domains pick first, so a new or small group adapts instead of repainting established ones.
+  const size = new Map<string, number>();
+  for (const d of apps) size.set(d.label, (size.get(d.label) ?? 0) + d.svcs.length);
+  for (const label of [...boxesOf.keys()].filter((l) => !labelHue.has(l)).sort((x, y) => (size.get(y)! - size.get(x)!) || x.localeCompare(y))) {
+    const mine = boxesOf.get(label)!;
+    const taken = new Set([...labelHue].filter(([o]) => (boxesOf.get(o) ?? []).some((ob) => mine.some((mb) => near(mb, ob)))).map(([, h]) => h));
+    const start = hash(label) % DOMAIN_HUES.length;
+    let pick = DOMAIN_HUES[start];
+    for (let i = 0; i < DOMAIN_HUES.length; i++) {
+      const h = DOMAIN_HUES[(start + i) % DOMAIN_HUES.length];
+      if (!taken.has(h)) { pick = h; break; }
+    }
+    labelHue.set(label, pick);
+  }
+  for (const d of domains.values()) hueOf.set(d.id, labelHue.get(d.label) ?? 'oklch(0.6 0.015 255)');
+
+  const depthOf = (label: string) => Math.min(4, Math.max(1, Number(a.domain_depth?.[label] ?? 1)));
+  for (const d of domains.values()) {
+    const p = domPos.get(d.id)!;
+    abs.set(d.id, p);
+    const crit = d.svcs.reduce((n, s) => n + s.findings.critical, 0);
+    const depth = depthOf(d.label);
+    const dz = depth > 1 ? `f-dz-${depth}` : '';
+    nodes.push({ id: d.id, type: 'domain', className: depth > 1 ? `f-dzd-${depth}` : undefined, position: { x: p.x, y: p.y }, style: { width: p.w, height: p.h }, data: { label: d.tier === 'Data' ? `${d.label} data` : d.label, domain: d.label, depth, count: d.tier === 'Data' ? d.stores.length : d.svcs.length, crit, data: d.tier === 'Data', color: hueOf.get(d.id) }, zIndex: -10 });
+    const { res, pairs } = inner.get(d.id)!;
+    const dx = (p.w - res.width) / 2; // centered when the block was widened
+    for (const c of res.children ?? []) {
+      const x = p.x + dx + c.x, y = p.y + c.y;
+      abs.set(c.id, { x, y, w: c.width, h: c.height });
+      if (c.id.startsWith('store:')) {
+        nodes.push({ id: c.id, type: 'store', className: dz || undefined, position: { x, y }, style: { width: c.width, height: c.height }, data: { d: d.stores.find((s) => `store:${s.key}` === c.id) }, zIndex: 1 });
+        continue;
+      }
+      const s = d.svcs.find((x2) => x2.name === c.id);
+      nodes.push({ id: c.id, type: 'svc', className: dz || undefined, position: { x, y }, style: { width: c.width, height: c.height }, data: { s, org }, zIndex: 1 });
+      s.endpoint_rows.forEach((e: any, i: number) => {
+        const b = { x: x + PAD, y: y + HEAD + i * ROW, w: SW - 2 * PAD, h: ROW - 6 };
+        abs.set(`e:${e.key}`, b);
+        nodes.push({ id: `e:${e.key}`, type: 'ep', className: cx('f-ep', dz), position: { x: b.x, y: b.y }, style: { width: b.w, height: b.h }, data: { e, org }, zIndex: 1000 });
+      });
+    }
+    // Intra-domain service lines, routed by pass 1.
+    (res.edges ?? []).forEach((e: any, i: number) => {
+      const pts = sectionPoints(e, p.x + dx, p.y);
+      if (!pts) return;
+      const k = pairs[i];
+      const ls = svcPair.get(k)!;
+      const b = bundleStyle(ls, 1.4);
+      const [fa, fb] = k.split('>');
+      edges.push({ id: `ss:${k}`, type: 'routed', source: fa, target: fb, className: cx('f-svc-edge', dz), zIndex: 5, style: b.style, data: { points: pts, text: b.text, tip: `${fa} → ${fb}: ${b.tip}`, small: true, links: ls, title: `${fa} → ${fb}` } });
+    });
+  }
+
+  // Domain-to-domain bundles, routed by pass 2.
+  (root.edges ?? []).forEach((e: any, i: number) => {
+    const pts = sectionPoints(e, 0, 0);
+    if (!pts) return;
+    const k = dkeys[i];
+    const ls = domPair.get(k)!;
+    const b = bundleStyle(ls, 1.8);
+    const [fa, fb] = k.split('>');
+    const name = (id: string) => (id.startsWith('d:Data:') ? `${domains.get(id)!.label} data` : domains.get(id)!.label);
+    edges.push({ id: `dd:${k}`, type: 'routed', source: fa, target: fb, className: 'f-dom-edge', zIndex: -15, style: b.style, data: { points: pts, text: '', tip: `${name(fa)} → ${name(fb)}: ${b.tip}`, links: ls, title: `${name(fa)} → ${name(fb)}` } });
+  });
+  return { nodes, edges, abs };
+}
+
+// ------------------------------------------------------------------ page
+
+export function MapPage({ org, focus }: { org: string; focus?: string | null }) {
+  return (
+    <ReactFlowProvider>
+      <AtlasCanvas org={org} focus={focus} />
+    </ReactFlowProvider>
+  );
+}
+
+function AtlasCanvas({ org, focus }: { org: string; focus?: string | null }) {
+  const a = useApi(`/orgs/${encodeURIComponent(org)}/atlas`);
+  const [L, setL] = useState<Layout | null>(() => (atlasCache?.org === org ? atlasCache.L : null));
+  // Back from a flow: draw at the view you left, hidden, while the flow's cards glide home; then fade in.
+  const homeView = useMemo(() => homecomingView(org), [org]);
+  const [homing, setHoming] = useState(!!homeView);
+  const [revealing, setRevealing] = useState(false);
+  const fitted = useRef(!!homeView);
+  const [pinned, setPinned] = useState<string | null>(null); // node id: service name or `e:key`
+  const [hover, setHover] = useState<string | null>(null);
+  const [panel, setPanel] = useState<{ title: string; links: any[] } | null>(null);
+  const wrap = useRef<HTMLDivElement>(null);
+  const rf = useReactFlow();
+  const sel = hover ?? pinned;
+
+  // ---- grouping mode: long-press a service, drop it on a domain, a tier, or another service (new group)
+  const [grouping, setGrouping] = useState(false);
+  const [drag, setDrag] = useState<null | { svc: string; x: number; y: number; target: DropTarget | null }>(null);
+  const [prompt, setPrompt] = useState<null | { svc: string; other: string; x: number; y: number; suggestion: string }>(null);
+  const [toast, setToast] = useState<null | { text: string; warn?: string[]; undo?: any; error?: boolean }>(null);
+  const [editing, setEditing] = useState<null | { domain: string; x: number; y: number }>(null);
+  const press = useRef<{ timer: number; x: number; y: number; svc: string } | null>(null);
+  const keepView = useRef<string | null>(null);
+  const swallowClick = useRef(false);
+  const svcOf = useMemo(() => {
+    const m = new Map<string, any>();
+    for (const s of a.data?.services ?? []) m.set(s.name, s);
+    return m;
+  }, [a.data]);
+  const nodeType = useMemo(() => new Map((L?.nodes ?? []).map((n) => [n.id, n] as const)), [L]);
+  const serviceAt = (id: string | null | undefined) => {
+    if (!id) return null;
+    const n = nodeType.get(id);
+    if (n?.type === 'svc') return id;
+    if (n?.type === 'ep') return (n.data as any).e.service as string;
+    return null;
+  };
+  const targetAt = (x: number, y: number, svc: string): DropTarget | null => {
+    for (const el of document.elementsFromPoint(x, y)) {
+      const id = (el as HTMLElement).closest?.('.react-flow__node')?.getAttribute('data-id');
+      if (!id) continue;
+      const other = serviceAt(id);
+      if (other && other !== svc) return { kind: 'svc', id: other, nodeId: other };
+      if (other === svc) continue;
+      const n = nodeType.get(id);
+      if (n?.type === 'domain') {
+        const rest = id.slice(2);
+        const tier = rest.slice(0, rest.indexOf(':'));
+        if (tier === 'Data') return { kind: 'invalid', nodeId: id, why: 'Data holds data stores only' };
+        return { kind: 'domain', tier, domain: rest.slice(rest.indexOf(':') + 1), nodeId: id };
+      }
+      if (n?.type === 'band') {
+        const tier = id.slice(2);
+        if (tier === 'Data') return { kind: 'invalid', nodeId: id, why: 'Data holds data stores only' };
+        return { kind: 'tier', tier, nodeId: id };
+      }
+    }
+    return null;
+  };
+
+  const saveGrouping = useCallback(async (assignments: any[], text: string, focusSvc: string) => {
+    try {
+      const r = await api<any>(`/orgs/${encodeURIComponent(org)}/grouping`, { method: 'PUT', body: JSON.stringify({ assignments }) });
+      if (r.errors?.length) return setToast({ text: r.errors.join('; '), error: true });
+      keepView.current = focusSvc;
+      setToast({ text, warn: r.warnings, undo: r.undo });
+      a.reload();
+    } catch (e: any) {
+      setToast({ text: String(e.message ?? e), error: true });
+    }
+  }, [org, a]);
+
+  const setDepth = useCallback(async (domain: string, depth: number) => {
+    try {
+      const r = await api<any>(`/orgs/${encodeURIComponent(org)}/grouping/domain`, { method: 'PUT', body: JSON.stringify({ domain, depth }) });
+      if (r.error) return setToast({ text: r.error, error: true });
+      keepView.current = '__stay';
+      setToast({ text: depth > 1 ? `${domain} opens at depth ${depth}` : `${domain} opens at the normal service level` });
+      a.reload();
+    } catch (e: any) { setToast({ text: String(e.message ?? e), error: true }); }
+  }, [org, a]);
+  const editGroup = useCallback((domain: string, at: { x: number; y: number }) => setEditing({ domain, ...at }), []);
+  const groupCtx = useMemo(() => ({ on: grouping, setDepth, editGroup }), [grouping, setDepth, editGroup]);
+
+  /** Group editor save: rename first (the server carries depth and colour to the new name), then the colour. */
+  const saveGroup = useCallback(async (from: string, name: string, color: string | null, colorChanged: boolean) => {
+    const base = `/orgs/${encodeURIComponent(org)}/grouping`;
+    const parts: string[] = [];
+    let undo: any;
+    try {
+      if (name !== from) {
+        const r = await api<any>(base, { method: 'PUT', body: JSON.stringify({ renames: [{ from, to: name }] }) });
+        if (r.errors?.length) return setToast({ text: r.errors.join('; '), error: true });
+        undo = r.undo;
+        parts.push(`Renamed ${from} to ${name}`);
+      }
+      if (colorChanged) {
+        const r = await api<any>(`${base}/domain`, { method: 'PUT', body: JSON.stringify({ domain: name, color }) });
+        if (r.error) return setToast({ text: r.error, error: true });
+        parts.push(color ? `${name} is now ${DOMAIN_PALETTE.find((p) => p.key === color)?.label.toLowerCase()}` : `${name} uses an automatic colour`);
+      }
+      if (!parts.length) return;
+      keepView.current = '__stay';
+      setToast({ text: parts.join('; '), undo });
+      a.reload();
+    } catch (e: any) { setToast({ text: String(e.message ?? e), error: true }); }
+  }, [org, a]);
+
+  const drop = useCallback((svc: string, t: DropTarget | null, x: number, y: number) => {
+    const s = svcOf.get(svc);
+    if (!t || !s || t.kind === 'invalid') return;
+    if (t.kind === 'svc') {
+      const o = svcOf.get(t.id);
+      setPrompt({ svc, other: t.id, x, y, suggestion: suggestGroup(svc, t.id, o?.domain_cluster) });
+    } else if (t.kind === 'domain') {
+      if (t.domain === s.domain_cluster && t.tier === s.tier) return;
+      saveGrouping([{ service: svc, domain: t.domain, tier: t.tier }], `Moved ${svc} to ${t.domain}${t.tier !== s.tier ? ` (${t.tier})` : ''}`, svc);
+    } else if (t.kind === 'tier') {
+      if (t.tier === s.tier) return;
+      saveGrouping([{ service: svc, tier: t.tier }], `Moved ${svc} to the ${t.tier} tier`, svc);
+    }
+  }, [svcOf, saveGrouping]);
+
+  const onPointerDown = (ev: React.PointerEvent) => {
+    if (!grouping || ev.button !== 0) return;
+    const id = (ev.target as HTMLElement).closest('.react-flow__node')?.getAttribute('data-id');
+    const svc = serviceAt(id);
+    if (!svc) return;
+    const x = ev.clientX, y = ev.clientY;
+    press.current = { x, y, svc, timer: window.setTimeout(() => { press.current = null; setHover(null); setDrag({ svc, x, y, target: null }); }, 420) };
+  };
+  useEffect(() => {
+    const cancel = () => { if (press.current) { clearTimeout(press.current.timer); press.current = null; } };
+    const move = (ev: PointerEvent) => {
+      if (press.current && Math.hypot(ev.clientX - press.current.x, ev.clientY - press.current.y) > 6) cancel();
+    };
+    addEventListener('pointermove', move);
+    addEventListener('pointerup', cancel);
+    return () => { removeEventListener('pointermove', move); removeEventListener('pointerup', cancel); };
+  }, []);
+  useEffect(() => {
+    if (!drag) return;
+    const svc = drag.svc;
+    const move = (ev: PointerEvent) => setDrag({ svc, x: ev.clientX, y: ev.clientY, target: targetAt(ev.clientX, ev.clientY, svc) });
+    const up = (ev: PointerEvent) => {
+      const t = targetAt(ev.clientX, ev.clientY, svc);
+      setDrag(null);
+      swallowClick.current = true;
+      setTimeout(() => { swallowClick.current = false; }, 80);
+      drop(svc, t, ev.clientX, ev.clientY);
+    };
+    const key = (ev: KeyboardEvent) => ev.key === 'Escape' && setDrag(null);
+    addEventListener('pointermove', move);
+    addEventListener('pointerup', up);
+    addEventListener('keydown', key);
+    return () => { removeEventListener('pointermove', move); removeEventListener('pointerup', up); removeEventListener('keydown', key); };
+  }, [drag?.svc, drop]);
+
+  const setZoom = useCallback((vp: Viewport) => {
+    const el = wrap.current;
+    if (!el) return;
+    el.style.setProperty('--z', vp.zoom.toFixed(4));
+    const lod = String(lodOf(vp.zoom));
+    if (el.dataset.lod !== lod) el.dataset.lod = lod;
+    const open = [2, 3, 4].filter((d) => vp.zoom >= DEPTH_Z[d]).map((d) => `d${d}`).join(' ');
+    if (el.dataset.open !== open) el.dataset.open = open;
+  }, []);
+
+  useEffect(() => {
+    if (!a.data) return;
+    const text = JSON.stringify(a.data);
+    if (atlasCache && atlasCache.org === org && atlasCache.text === text) return setL(atlasCache.L);
+    let live = true;
+    layoutAtlas(a.data, org).then((l) => {
+      atlasCache = { org, text, L: l };
+      if (live) setL(l);
+    });
+    return () => { live = false; };
+  }, [a.data, org]);
+
+  useEffect(() => {
+    if (!L || !homing) return;
+    const t = setTimeout(() => landHome(() => {
+      setHoming(false);
+      setRevealing(true);
+      setTimeout(() => setRevealing(false), 220);
+    }), 30);
+    return () => clearTimeout(t);
+  }, [L, homing]);
+
+  const flyTo = useCallback(
+    (id: string, zoom?: number, minZ = 0) => {
+      const p = L?.abs.get(id);
+      const el = wrap.current;
+      if (!p || !el) return;
+      const z = Math.max(minZ, zoom ?? Math.min(el.clientWidth / (p.w * 1.1), el.clientHeight / (p.h * 1.2)));
+      rf.setCenter(p.x + p.w / 2, p.y + Math.min(p.h, (el.clientHeight * 0.9) / z) / 2, { zoom: z, duration: 800 });
+    },
+    [L, rf],
+  );
+
+  // Fit from layout bounds: off-screen nodes are never rendered, so React Flow's own fitView cannot see them.
+  const fitAll = useCallback(
+    (duration = 700) => {
+      if (!L) return;
+      const bs = [...L.abs.entries()].filter(([k]) => k.startsWith('t:')).map(([, b]) => b);
+      const x = Math.min(...bs.map((b) => b.x)), y = Math.min(...bs.map((b) => b.y)) - 400;
+      rf.fitBounds({ x, y, width: Math.max(...bs.map((b) => b.x + b.w)) - x, height: Math.max(...bs.map((b) => b.y + b.h)) - y }, { padding: 0.04, duration });
+    },
+    [L, rf],
+  );
+  useEffect(() => {
+    if (!L) return;
+    const keep = keepView.current;
+    if (keep === '__stay') keepView.current = null;
+    else if (keep) {
+      keepView.current = null;
+      setPinned(keep);
+      setTimeout(() => flyTo(keep, Math.max(0.12, Math.min(rf.getViewport().zoom, 0.9))), 50);
+    } else if (!focus && !fitted.current) {
+      // Fit once per visit; later relayouts (data refresh) keep the view.
+      fitted.current = true;
+      setTimeout(() => fitAll(0), 50);
+    }
+  }, [L, focus, fitAll]);
+
+  useEffect(() => {
+    if (!L || !focus) return;
+    const id = L.abs.has(`e:${focus}`) ? `e:${focus}` : focus;
+    setTimeout(() => flyTo(id, id.startsWith('e:') ? 1.9 : 0.9), 250);
+    setPinned(id);
+  }, [L, focus, flyTo]);
+
+  // Lines for the selected service / endpoint only: never the whole mesh at once.
+  const focusEdges = useMemo<Edge[]>(() => {
+    if (!L || !sel || !a.data) return [];
+    const isEp = sel.startsWith('e:');
+    const key = isEp ? sel.slice(2) : sel;
+    const mine = a.data.links.filter((l: any) => (isEp ? l.from_ep === key || l.to_ep === key : l.from === key || l.to === key));
+    const groups = new Map<string, any[]>();
+    for (const l of mine) {
+      const src = isEp && l.from_ep && L.abs.has(`e:${l.from_ep}`) ? `e:${l.from_ep}` : l.from;
+      const dst = l.kind !== 'db' && isEp && l.to_ep && L.abs.has(`e:${l.to_ep}`) ? `e:${l.to_ep}` : l.to;
+      if (!L.abs.has(src) || !L.abs.has(dst) || src === dst) continue;
+      const k = `${src}>${dst}`;
+      (groups.get(k) ?? groups.set(k, []).get(k)!).push(l);
+    }
+    return [...groups.entries()].map(([k, ls]) => {
+      const b = bundleStyle(ls, isEp ? 1.6 : 2);
+      const [s, t] = k.split('>');
+      return {
+        id: `f:${k}`, source: s, target: t, type: 'smoothstep', pathOptions: { borderRadius: 18, offset: 30 }, className: 'f-focus-edge', zIndex: 2000,
+        style: { ...b.style, stroke: '#0284c7' }, markerEnd: { ...b.markerEnd, color: '#0284c7' }, label: ls.length > 1 ? b.text : undefined,
+        labelStyle: { fontSize: 12, fill: '#0369a1' }, labelBgStyle: { fill: '#f0f9ff' },
+        data: { links: ls, title: `${ls[0].from} → ${String(ls[0].to).replace(/^store:/, '')}` },
+      } as Edge;
+    });
+  }, [L, sel, a.data]);
+
+  // Highlight by CSS, never by replacing node objects (that drops React Flow's measurements and hides the node).
+  const selCss = sel ? `.atlas .react-flow__node[data-id="${CSS.escape(sel)}"] > div { box-shadow: 0 0 0 calc(3px / var(--z)) #38bdf8; }` : '';
+  const edges = useMemo(() => (L ? [...L.edges, ...focusEdges] : []), [L, focusEdges]);
+
+  const onNodeClick = useCallback(
+    (_: any, n: Node) => {
+      if (swallowClick.current) return;
+      const z = rf.getViewport().zoom;
+      setPanel(null);
+      if (n.type === 'band') { setPinned(null); flyTo(n.id); }
+      else if (n.type === 'domain') { setPinned(null); flyTo(n.id, undefined, DEPTH_Z[(n.data as any).depth ?? 1] * 1.15); }
+      else if (n.type === 'svc') { setPinned(n.id); if (z < 0.55) flyTo(n.id, 0.9); }
+      else if (n.type === 'ep') { setPinned(n.id); if (z < 1.4) flyTo(n.id, 1.9); }
+      else setPinned(null);
+    },
+    [rf, flyTo],
+  );
+
+  const onEdgeClick = useCallback(
+    (ev: any, e: Edge) => {
+      ev.stopPropagation();
+      const ls: any[] = (e.data as any)?.links ?? [];
+      const keys = [...new Set(ls.map(flowKey).filter(Boolean))];
+      if (keys.length === 1) {
+        const k = keys[0]!;
+        if (wrap.current) openFlowFromMap(wrap.current, org, k, { x: ev.clientX, y: ev.clientY }, e.id, rf.getViewport(), () => go(org, 'flow', { key: k }));
+        else go(org, 'flow', { key: k });
+      }
+      else setPanel({ title: (e.data as any)?.title ?? '', links: ls });
+    },
+    [org],
+  );
+
+  return (
+    <div className="flex h-full flex-col">
+      <div className="flex items-center justify-between gap-4 border-b border-zinc-200 bg-white px-6 py-3">
+        <div>
+          <h1 className="text-lg font-semibold tracking-tight">Map</h1>
+          <div className="text-zinc-500">Scroll to zoom from tiers to domains, services, endpoints and controls. Hover or click a service or endpoint to see its connections. Click any line to open its flow.</div>
+        </div>
+        <div className="flex shrink-0 items-center gap-2">
+          {pinned && <button onClick={() => setPinned(null)} className="rounded-md border px-2 py-1">Clear selection</button>}
+          <button
+            role="switch"
+            aria-checked={grouping}
+            onClick={() => { setGrouping((g) => !g); setPrompt(null); setEditing(null); }}
+            title="Long-press a service and drop it on a domain, a tier, or another service. Click a group's name to rename it or change its colour."
+            className={cx('flex items-center gap-2 rounded border px-2 py-1', grouping ? 'border-sky-400 bg-sky-50 text-sky-900' : 'border-zinc-200')}
+          >
+            <span className={cx('relative h-4 w-7 rounded-full transition-colors', grouping ? 'bg-sky-500' : 'bg-zinc-300')}>
+              <span className={cx('absolute top-0.5 h-3 w-3 rounded-full bg-white shadow transition-all', grouping ? 'left-3.5' : 'left-0.5')} />
+            </span>
+            Edit
+          </button>
+          <a href={href(org, 'grouping')} className="rounded-md border px-2 py-1">Grouping table</a>
+          <button onClick={() => fitAll()} className="rounded-md border px-2 py-1">Zoom to fit</button>
+        </div>
+      </div>
+      <div ref={wrap} onPointerDown={onPointerDown} className={cx('atlas relative min-h-0 flex-1', sel && 'has-sel', drag && 'is-dragging select-none', homing && 'flow-homing', revealing && 'flow-revealing')} data-lod="0" style={{ ['--z' as any]: 0.05 }}>
+        {grouping && !drag && (
+          <div className="pointer-events-none absolute left-1/2 top-3 z-20 -translate-x-1/2 rounded-full bg-sky-900/90 px-3 py-1 text-[12px] text-white shadow">
+            Long-press a service, then drop it on a domain or tier, or on another service for a new group. Click a group's name to rename it or change its colour. Use − depth + to choose how far in a group opens.
+          </div>
+        )}
+        {L ? (
+          <GroupMode.Provider value={groupCtx}>
+          <ReactFlow
+            nodes={L.nodes}
+            edges={edges}
+            nodeTypes={nodeTypes}
+            edgeTypes={edgeTypes}
+            minZoom={0.02}
+            maxZoom={8}
+            onlyRenderVisibleElements
+            nodesDraggable={false}
+            nodesConnectable={false}
+            elementsSelectable={false}
+            zoomOnDoubleClick={false}
+            onNodeClick={onNodeClick}
+            onEdgeClick={onEdgeClick}
+            onPaneClick={() => { if (swallowClick.current) return; setPinned(null); setPanel(null); }}
+            onNodeMouseEnter={(_, n) => !drag && (n.type === 'ep' || n.type === 'svc') && setHover(n.id)}
+            onNodeMouseLeave={(_, n) => (n.type === 'ep' || n.type === 'svc') && setHover(null)}
+            defaultViewport={homeView ?? undefined}
+            onInit={(inst) => setZoom(inst.getViewport())}
+            onMove={(_, vp) => setZoom(vp)}
+            proOptions={{ hideAttribution: true }}
+          >
+            <Background gap={60} color="#c4c4cc" />
+            <Controls showInteractive={false} />
+            <MiniMap pannable zoomable nodeColor={(n) => (n.type === 'band' ? 'oklch(0.93 0.008 250)' : n.type === 'domain' ? `color-mix(in oklch, ${(n.data as any).color} 40%, white)` : 'transparent')} nodeStrokeWidth={0} />
+          </ReactFlow>
+          </GroupMode.Provider>
+        ) : <div className="p-6 text-zinc-400">{a.error ?? 'Laying out…'}</div>}
+
+        {drag && <style>{dragCss(drag.svc, drag.target)}</style>}
+        {drag && <DragGhost drag={drag} from={svcOf.get(drag.svc)} />}
+        {prompt && (
+          <NewGroupPrompt
+            p={prompt}
+            domains={[...new Set((a.data?.services ?? []).map((s: any) => s.domain_cluster))] as string[]}
+            onCancel={() => setPrompt(null)}
+            onSave={(name) => {
+              const o = svcOf.get(prompt.other);
+              setPrompt(null);
+              saveGrouping(
+                [{ service: prompt.svc, domain: name, tier: o?.tier }, { service: prompt.other, domain: name }],
+                `Grouped ${prompt.svc} and ${prompt.other} as ${name}`,
+                prompt.svc,
+              );
+            }}
+          />
+        )}
+        {editing && (
+          <GroupEditor
+            key={editing.domain}
+            p={editing}
+            color={a.data?.domain_color?.[editing.domain] ?? null}
+            current={L?.nodes.find((n) => n.type === 'domain' && (n.data as any).domain === editing.domain && !(n.data as any).data)?.data as any}
+            domains={[...new Set((a.data?.services ?? []).map((s: any) => s.domain_cluster))] as string[]}
+            onCancel={() => setEditing(null)}
+            onSave={(name, color) => {
+              const was = a.data?.domain_color?.[editing.domain] ?? null;
+              setEditing(null);
+              saveGroup(editing.domain, name, color, color !== was);
+            }}
+          />
+        )}
+        {toast && (
+          <div className={cx('absolute bottom-3 right-3 z-30 max-w-md rounded-md px-3 py-2 text-[13px] shadow-lg', toast.error ? 'bg-red-700 text-white' : 'bg-zinc-900 text-white')}>
+            <div className="flex items-start gap-3">
+              <div className="min-w-0 flex-1">{toast.text}</div>
+              {toast.undo && (
+                <button
+                  className="font-semibold text-sky-300 hover:text-sky-200"
+                  onClick={() => {
+                    const u = toast.undo;
+                    setToast(null);
+                    saveGrouping(u.assignments, 'Undone', u.assignments[0]?.service).then(() => setToast({ text: 'Undone' }));
+                  }}
+                >Undo</button>
+              )}
+              <button className="text-zinc-400 hover:text-white" onClick={() => setToast(null)}>✕</button>
+            </div>
+            {toast.warn?.map((w) => <div key={w} className="mt-1 text-[12px] text-amber-300">{w}</div>)}
+          </div>
+        )}
+
+        <div className="pointer-events-none absolute bottom-3 left-14 flex flex-col gap-1 rounded-md border border-zinc-200 bg-white/90 px-2 py-1 text-[11px] text-zinc-500 shadow-sm">
+          <div><span className="lod-tag lod-0">Tiers</span> → <span className="lod-tag lod-1">Domains &amp; services</span> → <span className="lod-tag lod-2">Endpoints</span> → <span className="lod-tag lod-3">Controls &amp; fields</span></div>
+          <div className="flex gap-3">
+            {Object.entries(KIND).map(([k, v]) => (
+              <span key={k} className="flex items-center gap-1">
+                <svg width="22" height="6"><line x1="0" y1="3" x2="22" y2="3" stroke={v.stroke} strokeWidth="2.5" strokeDasharray={v.dash ? v.dash.split(' ').map((x) => Number(x) / 2).join(' ') : undefined} /></svg>
+                {v.label}
+              </span>
+            ))}
+          </div>
+        </div>
+
+        {selCss && <style>{selCss}</style>}
+        {panel && <LinksPanel org={org} panel={panel} onClose={() => setPanel(null)} onFlow={(k, at) => { setPanel(null); if (wrap.current) openFlowFromMap(wrap.current, org, k, at, null, rf.getViewport(), () => go(org, 'flow', { key: k })); else go(org, 'flow', { key: k }); }} />}
+      </div>
+    </div>
+  );
+}
+
+type DropTarget =
+  | { kind: 'svc'; id: string; nodeId: string }
+  | { kind: 'domain'; tier: string; domain: string; nodeId: string }
+  | { kind: 'tier'; tier: string; nodeId: string }
+  | { kind: 'invalid'; nodeId: string; why: string };
+
+const nameTok = (n: string) => n.toLowerCase().replace(/^(ts|svc|ms)[-_]/, '').replace(/[-_](service|svc|api|server|app)$/, '').split(/[-_]/).map((t) => t.replace(/\d+$/, '')).filter(Boolean);
+const capW = (t: string) => t.charAt(0).toUpperCase() + t.slice(1);
+/** Shared name token if any ("ts-food-service" + "ts-train-food-service" -> Food), else "A & B". */
+function suggestGroup(a: string, b: string, _otherDomain?: string) {
+  const ta = nameTok(a), tb = nameTok(b);
+  const common = ta.find((t) => tb.includes(t));
+  if (common) return capW(common);
+  return `${capW(ta[0] ?? a)} & ${capW(tb[0] ?? b)}`;
+}
+
+function dragCss(svc: string, t: DropTarget | null) {
+  const lifted = `.atlas .react-flow__node[data-id="${CSS.escape(svc)}"] > div { opacity: 0.35; outline: calc(3px / var(--z)) dashed #0284c7; }`;
+  if (!t) return lifted;
+  const color = t.kind === 'invalid' ? '#dc2626' : t.kind === 'svc' ? '#16a34a' : '#0284c7';
+  return `${lifted} .atlas .react-flow__node[data-id="${CSS.escape(t.nodeId)}"] > div { outline: calc(4px / var(--z)) solid ${color}; outline-offset: calc(4px / var(--z)); }`;
+}
+
+function DragGhost({ drag, from }: { drag: { svc: string; x: number; y: number; target: DropTarget | null }; from: any }) {
+  const t = drag.target;
+  const hint = !t
+    ? 'Drop on a domain, a tier, or another service'
+    : t.kind === 'svc' ? `New group with ${t.id}`
+    : t.kind === 'domain' ? (t.domain === from?.domain_cluster && t.tier === from?.tier ? 'Already here' : `Move to ${t.domain}${t.tier !== from?.tier ? ` · ${t.tier}` : ''}`)
+    : t.kind === 'tier' ? (t.tier === from?.tier ? 'Already in this tier' : `Move to the ${t.tier} tier (keeps domain ${from?.domain_cluster})`)
+    : t.why;
+  return (
+    <div className="pointer-events-none fixed z-50" style={{ left: drag.x + 14, top: drag.y + 10 }}>
+      <div className="rounded-md border border-sky-300 bg-white px-2.5 py-1.5 text-[12px] shadow-lg">
+        <div className="font-semibold">{drag.svc}</div>
+        <div className="text-zinc-500">{from?.tier} · {from?.domain_cluster}</div>
+        <div className={cx('mt-1 font-medium', t?.kind === 'invalid' ? 'text-red-600' : t?.kind === 'svc' ? 'text-green-700' : 'text-sky-700')}>{hint}</div>
+      </div>
+    </div>
+  );
+}
+
+function NewGroupPrompt({ p, domains, onSave, onCancel }: { p: { svc: string; other: string; x: number; y: number; suggestion: string }; domains: string[]; onSave: (n: string) => void; onCancel: () => void }) {
+  const [name, setName] = useState(p.suggestion);
+  const exists = domains.includes(name.trim());
+  return (
+    <form
+      className="fixed z-50 w-80 rounded-lg border border-zinc-200 bg-white p-3 text-[13px] shadow-xl"
+      style={{ left: Math.min(p.x, innerWidth - 340), top: Math.min(p.y, innerHeight - 190) }}
+      onSubmit={(e) => { e.preventDefault(); if (name.trim()) onSave(name.trim()); }}
+    >
+      <div className="font-semibold">New group</div>
+      <div className="mt-0.5 text-zinc-500">{p.svc} and {p.other}</div>
+      <input autoFocus list="sv-map-domains" value={name} onChange={(e) => setName(e.target.value)} onKeyDown={(e) => e.key === 'Escape' && onCancel()} className="mt-2 w-full rounded border border-zinc-300 px-2 py-1" />
+      <datalist id="sv-map-domains">{domains.map((d) => <option key={d} value={d} />)}</datalist>
+      {exists && <div className="mt-1 text-[12px] text-zinc-500">{name.trim()} exists: both join it.</div>}
+      <div className="mt-3 flex justify-end gap-2">
+        <button type="button" onClick={onCancel} className="rounded border border-zinc-200 px-2.5 py-1">Cancel</button>
+        <button className="rounded bg-zinc-900 px-2.5 py-1 text-white">Create group</button>
+      </div>
+    </form>
+  );
+}
+
+/** Edit a group: its name (renaming moves every service in it; an existing name merges) and its colour. */
+function GroupEditor({ p, color, current, domains, onSave, onCancel }: {
+  p: { domain: string; x: number; y: number }; color: string | null; current?: { color?: string };
+  domains: string[]; onSave: (name: string, color: string | null) => void; onCancel: () => void;
+}) {
+  const [name, setName] = useState(p.domain);
+  const [pick, setPick] = useState<string | null>(color);
+  const n = name.trim();
+  const merges = n !== p.domain && domains.includes(n);
+  const bad = !n || n.length > 40;
+  const shown = pick ? PALETTE_OF.get(pick) : current?.color;
+  useEffect(() => {
+    const k = (e: KeyboardEvent) => e.key === 'Escape' && onCancel();
+    addEventListener('keydown', k);
+    return () => removeEventListener('keydown', k);
+  }, [onCancel]);
+  return (
+    <form
+      className="fixed z-50 w-[300px] rounded-lg border border-zinc-200 bg-white p-3 text-[13px] shadow-xl"
+      style={{ left: Math.max(8, Math.min(p.x, innerWidth - 316)), top: Math.max(8, Math.min(p.y + 8, innerHeight - 300)) }}
+      onPointerDown={(e) => e.stopPropagation()}
+      onSubmit={(e) => { e.preventDefault(); if (!bad) onSave(n, pick); }}
+    >
+      <div className="flex items-center gap-2 font-semibold">
+        <span className="inline-block h-3 w-3 rounded-sm" style={{ background: shown }} />
+        Edit group
+      </div>
+      <label className="mt-2 block text-[12px] text-zinc-500">Name</label>
+      <input autoFocus list="sv-map-domains-edit" value={name} onChange={(e) => setName(e.target.value)} maxLength={40} className="mt-0.5 w-full rounded border border-zinc-300 px-2 py-1" />
+      <datalist id="sv-map-domains-edit">{domains.filter((d) => d !== p.domain).map((d) => <option key={d} value={d} />)}</datalist>
+      {merges && <div className="mt-1 text-[12px] text-amber-700">{n} exists: this group merges into it.</div>}
+      <label className="mt-3 block text-[12px] text-zinc-500">Colour</label>
+      <div className="mt-1 grid grid-cols-8 gap-1.5" role="radiogroup" aria-label="Group colour">
+        <button
+          type="button" role="radio" aria-checked={pick == null} title="Automatic" onClick={() => setPick(null)}
+          className={cx('flex h-6 w-6 items-center justify-center rounded border text-[10px] text-zinc-500', pick == null ? 'border-zinc-900 ring-2 ring-zinc-900/20' : 'border-zinc-300')}
+        >A</button>
+        {DOMAIN_PALETTE.map((c) => (
+          <button
+            key={c.key} type="button" role="radio" aria-checked={pick === c.key} title={c.label} aria-label={c.label} onClick={() => setPick(c.key)}
+            className={cx('h-6 w-6 rounded border-2', pick === c.key ? 'border-zinc-900 ring-2 ring-zinc-900/20' : 'border-white')}
+            style={{ background: c.color }}
+          />
+        ))}
+      </div>
+      <div className="mt-3 flex justify-end gap-2">
+        <button type="button" onClick={onCancel} className="rounded border border-zinc-200 px-2.5 py-1">Cancel</button>
+        <button disabled={bad} className="rounded bg-zinc-900 px-2.5 py-1 text-white disabled:opacity-40">Save</button>
+      </div>
+    </form>
+  );
+}
+
+/** What a bundled line stands for: every call in it, each opening its flow. */
+function LinksPanel({ org, panel, onClose, onFlow }: { org: string; panel: { title: string; links: any[] }; onClose: () => void; onFlow: (key: string, at: { x: number; y: number }) => void }) {
+  const byPair = new Map<string, any[]>();
+  for (const l of panel.links) {
+    const k = `${l.from} → ${String(l.to).replace(/^store:([^|]*)\|.*$/, '$1 store')}`;
+    (byPair.get(k) ?? byPair.set(k, []).get(k)!).push(l);
+  }
+  return (
+    <div className="absolute bottom-3 right-3 top-3 z-10 flex w-[400px] flex-col rounded-lg border border-zinc-200 bg-white shadow-lg">
+      <div className="flex items-start justify-between gap-2 border-b border-zinc-100 px-4 py-3">
+        <div>
+          <div className="font-semibold">{panel.title}</div>
+          <div className="text-[12px] text-zinc-500">{panel.links.length} connections · click one to open its flow</div>
+        </div>
+        <button onClick={onClose} className="text-zinc-400 hover:text-zinc-700">✕</button>
+      </div>
+      <div className="min-h-0 flex-1 overflow-auto px-2 py-2">
+        {[...byPair.entries()].map(([pair, ls]) => (
+          <div key={pair} className="mb-3">
+            <div className="px-2 pb-1 text-[11px] font-semibold uppercase tracking-wide text-zinc-400">{pair}</div>
+            {ls.map((l, i) => {
+              const k = flowKey(l);
+              return (
+                <a key={i} href={k ? href(org, 'flow', { key: k }) : href(org, 'service', { name: l.from })} onClick={(ev) => {
+                  if (!k || ev.ctrlKey || ev.metaKey) return;
+                  ev.preventDefault();
+                  onFlow(k, { x: ev.clientX, y: ev.clientY });
+                }} className="block rounded px-2 py-1.5 hover:bg-sky-50">
+                  <div className="flex items-center gap-1.5">
+                    <span className="h-2 w-2 shrink-0 rounded-full" style={{ background: KIND[l.kind].stroke }} />
+                    <span className="mono truncate text-[11px]">{l.from_label ?? '(background job)'}</span>
+                  </div>
+                  <div className="mono truncate pl-3.5 text-[11px] text-zinc-500">→ {l.to_label ?? l.to}</div>
+                  <div className="flex flex-wrap gap-1 pl-3.5 pt-0.5 text-[10px]">
+                    <span className="rounded bg-zinc-100 px-1">{KIND[l.kind].label}</span>
+                    {l.kind !== 'route' && l.kind !== 'db' && <span className={cx('rounded px-1', l.identity === 'none' ? 'bg-amber-100 text-amber-800' : 'bg-zinc-100')}>identity: {l.identity}</span>}
+                    {l.tls === false && <span className="rounded bg-red-100 px-1 text-red-700">plain</span>}
+                    {SENSITIVE.has(l.sensitivity) && <span className="rounded bg-fuchsia-100 px-1 text-fuchsia-800">{l.sensitivity}</span>}
+                    {l.status !== 'linked' && <span className="rounded bg-zinc-100 px-1">{l.status}</span>}
+                  </div>
+                </a>
+              );
+            })}
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}

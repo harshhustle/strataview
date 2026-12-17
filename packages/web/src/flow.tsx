@@ -1,0 +1,232 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { cameFromMap, flowEntry, forgetTrip, landFlow, leaveFlow, takeFlowData } from './transition.ts';
+import { ReactFlow, Background, Controls, Handle, Position, type Node, type Edge } from '@xyflow/react';
+import '@xyflow/react/dist/style.css';
+import ELK from 'elkjs/lib/elk.bundled.js';
+import { go, href, useApi } from './api.ts';
+import { Card, Chip, Ctl, Fields, Loading, Method, Sev, cx, tone } from './ui.tsx';
+
+const elk = new ELK();
+const W = 250;
+const H = 74;
+
+const KIND_STYLE: Record<string, string> = {
+  endpoint: 'border-zinc-300 bg-white',
+  datastore: 'border-fuchsia-300 bg-fuchsia-50',
+  external: 'border-sky-300 bg-sky-50',
+  unresolved: 'border-dashed border-amber-400 bg-amber-50',
+  service: 'border-zinc-300 bg-zinc-50',
+};
+
+function HopNode({ data }: { data: any }) {
+  const h = data.hop;
+  const p = h.passport;
+  const dots = [tone('authn', p.authn), tone('authz', p.authz?.split(':')[0]), tone('validation', p.validation), tone('transport', p.transport)];
+  return (
+    <div className={cx('rounded-lg border px-2.5 py-1.5 shadow-sm', KIND_STYLE[h.kind], data.selected && 'ring-2 ring-zinc-900', h.warnings.length && 'border-red-300')} style={{ width: W, height: H }}>
+      <Handle type="target" position={Position.Left} className="!bg-zinc-400" />
+      <div className="flex items-center gap-1.5 text-[10px] text-zinc-500">
+        {h.step_order != null && <span className="mono rounded bg-zinc-100 px-1">#{h.step_order}</span>}
+        <span className="truncate">{h.service}</span>
+        {h.repeat && <span className="text-zinc-400">(repeat)</span>}
+      </div>
+      <div className="mono mt-0.5 line-clamp-2 text-[11px] leading-tight">{h.title}</div>
+      {h.kind === 'endpoint' && (
+        <div className="mt-1 flex items-center gap-1">
+          {dots.map((t, i) => <span key={i} className={cx('h-1.5 w-1.5 rounded-full', t === 'good' ? 'bg-emerald-500' : t === 'warn' ? 'bg-amber-400' : t === 'bad' ? 'bg-red-500' : 'bg-zinc-300')} />)}
+          {h.warnings.length > 0 && <span className="ml-auto text-[10px] font-medium text-red-600">⚠ {h.warnings.length}</span>}
+        </div>
+      )}
+      {h.kind === 'datastore' && <div className="mt-1 text-[10px] text-fuchsia-700">{h.operation} · at rest: {p.at_rest}</div>}
+      <Handle type="source" position={Position.Right} className="!bg-zinc-400" />
+    </div>
+  );
+}
+const nodeTypes = { hop: HopNode };
+
+export function FlowPage({ org, k }: { org: string; k: string }) {
+  const [depth, setDepth] = useState(2);
+  // Arriving from a map line: the data is preloaded and the cards glide in from the map (see transition.ts).
+  const hand = useMemo(() => takeFlowData(k), [k]);
+  const fromMap = useRef(!!hand);
+  const [landed, setLanded] = useState(!hand);
+  const canvas = useRef<HTMLDivElement>(null);
+  const fromMapTrip = useMemo(() => cameFromMap(k), [k]);
+  // Leaving for the map (browser back, sidebar link): hand the cards to the map before this page unmounts. popstate
+  // fires before hashchange, and the router renders on hashchange, so the flow is still on screen here.
+  useEffect(() => {
+    if (!fromMapTrip) return;
+    const onHash = () => {
+      const [o, page] = location.hash.replace(/^#\/?/, '').split('?')[0].split('/').map(decodeURIComponent);
+      if (o === org && page === 'map') leaveFlow(org, canvas.current);
+      else if (page !== 'flow') forgetTrip();
+    };
+    addEventListener('popstate', onHash);
+    addEventListener('hashchange', onHash);
+    return () => { removeEventListener('popstate', onHash); removeEventListener('hashchange', onHash); };
+  }, [fromMapTrip, org]);
+  // The trip in was a single hash change, so going back is history.back() (the map is the previous entry).
+  const backToMap = () => {
+    const entry = flowEntry();
+    leaveFlow(org, canvas.current);
+    if (entry === location.hash) history.back();
+    else go(org, 'map');
+  };
+  const api = useApi(hand && depth === 2 ? null : `/orgs/${encodeURIComponent(org)}/flow?key=${encodeURIComponent(k)}&depth=${depth}`);
+  const f = { data: hand && depth === 2 ? hand : api.data, error: api.error };
+  const [sel, setSel] = useState<string>('h0');
+  const [layout, setLayout] = useState<{ nodes: Node[]; edges: Edge[] } | null>(null);
+
+  useEffect(() => {
+    if (!f.data) return;
+    const hops: any[] = f.data.hops;
+    elk
+      .layout({
+        id: 'root',
+        layoutOptions: { 'elk.algorithm': 'layered', 'elk.direction': 'RIGHT', 'elk.spacing.nodeNode': '14', 'elk.layered.spacing.nodeNodeBetweenLayers': '60', 'elk.layered.considerModelOrder.strategy': 'NODES_AND_EDGES' },
+        children: hops.map((h) => ({ id: h.id, width: W, height: H })),
+        edges: hops.filter((h) => h.parent).map((h) => ({ id: `${h.parent}-${h.id}`, sources: [h.parent], targets: [h.id] })),
+      })
+      .then((g) => {
+        performance.mark('sv:elk');
+        const pos = new Map(g.children!.map((c) => [c.id, c]));
+        setLayout({
+          nodes: hops.map((h) => ({ id: h.id, type: 'hop', position: { x: pos.get(h.id)!.x!, y: pos.get(h.id)!.y! }, data: { hop: h } })),
+          edges: hops.filter((h) => h.parent).map((h) => ({
+            id: `${h.parent}-${h.id}`, source: h.parent, target: h.id, type: 'smoothstep',
+            animated: h.passport.identity === 'none',
+            style: { stroke: h.kind === 'datastore' ? '#c026d3' : h.warnings.length ? '#dc2626' : '#a1a1aa', strokeWidth: 1.4 },
+          })),
+        });
+      });
+  }, [f.data]);
+
+  // Once laid out and fitted (the viewport stops changing), glide the map cards into place. Timers, not animation
+  // frames, so a background tab still finishes; and the cards always show within 1.5 s whatever happens.
+  useEffect(() => {
+    if (landed) return;
+    const safety = setTimeout(() => setLanded(true), 1500);
+    if (!layout || !fromMap.current) return () => clearTimeout(safety);
+    const t0 = performance.now();
+    let last = '', still = 0, timer = 0;
+    const tick = () => {
+      const vp = canvas.current?.querySelector('.react-flow__viewport') as HTMLElement | null;
+      const sized = canvas.current?.querySelector('.react-flow__node')?.getBoundingClientRect().width;
+      const t = vp?.style.transform ?? '';
+      still = t && t === last && sized ? still + 1 : 0;
+      last = t;
+      if (still >= 1 || performance.now() - t0 > 200) { fromMap.current = false; landFlow(k, canvas.current!, () => setLanded(true)); return; }
+      timer = window.setTimeout(tick, 16);
+    };
+    timer = window.setTimeout(tick, 16);
+    return () => { clearTimeout(timer); clearTimeout(safety); };
+  }, [layout, landed, k]);
+
+  const nodes = useMemo(() => layout?.nodes.map((n) => ({ ...n, data: { ...n.data, selected: n.id === sel } })) ?? [], [layout, sel]);
+  if (!f.data) return <Loading error={f.error} />;
+  const hops: any[] = f.data.hops;
+  const hop = hops.find((h) => h.id === sel) ?? hops[0];
+  const entry = hops[0];
+  const s = f.data.summary;
+  const ordered = hops; // DFS order = execution order
+  const idx = ordered.findIndex((h) => h.id === hop.id);
+
+  return (
+    <div className="flex h-full flex-col">
+      <div className="flex items-center justify-between gap-4 border-b border-zinc-200 bg-white px-6 py-3">
+        <div className="min-w-0">
+          <div className="label">
+            {fromMapTrip && (
+              <button onClick={backToMap} title="Back to the map, where you were" className="mr-2 rounded border border-zinc-200 px-1.5 py-px align-middle normal-case tracking-normal text-zinc-700 hover:bg-zinc-100">← Map</button>
+            )}
+            Flow · <a className="hover:underline" href={href(org, 'service', { name: entry.service })}>{entry.service}</a></div>
+          <h1 className="mono truncate text-[15px] font-semibold"><a className="hover:underline" href={href(org, 'endpoint', { key: k })}>{entry.title}</a></h1>
+          <div className="text-zinc-500">{s.hops} hops · {s.services} services · {s.datastores} data stores · depth {s.max_depth} · <span className={s.warnings ? 'text-red-600' : ''}>{s.warnings} warnings</span> · {f.data.findings.length} findings on path</div>
+        </div>
+        <div className="flex items-center gap-2">
+          <label className="text-zinc-500">Depth <select value={depth} onChange={(e) => setDepth(Number(e.target.value))} className="rounded border border-zinc-200 px-1 py-0.5">{[1, 2, 3, 4, 6, 10].map((d) => <option key={d}>{d}</option>)}</select></label>
+          <a href={`/api/v1/orgs/${encodeURIComponent(org)}/flow/dossier.md?key=${encodeURIComponent(k)}`} className="rounded-md bg-zinc-900 px-3 py-1.5 font-medium text-white hover:bg-zinc-700">Download dossier (.md)</a>
+        </div>
+      </div>
+      <div className="flex min-h-0 flex-1">
+        <div ref={canvas} className={cx('flow-canvas min-w-0 flex-1', !landed && 'flow-landing')}>
+          {layout && (
+            <ReactFlow nodes={nodes} edges={layout.edges} nodeTypes={nodeTypes} onNodeClick={(_, n) => setSel(n.id)} fitView fitViewOptions={hand ? { padding: 0.06, maxZoom: 1 } : { nodes: (layout.nodes.length > 14 ? layout.nodes.slice(0, 14) : layout.nodes).map((n) => ({ id: n.id })), maxZoom: 1 }} minZoom={0.15} proOptions={{ hideAttribution: true }} nodesConnectable={false} nodesDraggable={false}>
+              <Background gap={16} color="#e4e4e7" />
+              <Controls showInteractive={false} />
+            </ReactFlow>
+          )}
+        </div>
+        <aside className="w-[420px] shrink-0 overflow-auto border-l border-zinc-200 bg-white">
+          <div className="flex items-center justify-between border-b border-zinc-100 px-4 py-2">
+            <button disabled={idx <= 0} onClick={() => setSel(ordered[idx - 1].id)} className="rounded border border-zinc-200 px-2 py-0.5 disabled:opacity-30">← Prev</button>
+            <span className="text-[12px] text-zinc-500">Step {idx + 1} of {ordered.length}</span>
+            <button disabled={idx >= ordered.length - 1} onClick={() => setSel(ordered[idx + 1].id)} className="rounded border border-zinc-200 px-2 py-0.5 disabled:opacity-30">Next →</button>
+          </div>
+          <div className="grid gap-3 p-4">
+            <div>
+              <div className="label">{hop.kind} · {hop.service} {hop.step_order != null && `· step #${hop.step_order} of parent`}</div>
+              <div className="mono mt-0.5 text-[13px] font-medium">{hop.title}</div>
+              {hop.endpoint_key && <a href={href(org, 'endpoint', { key: hop.endpoint_key })} className="text-[12px] text-sky-700 hover:underline">Open endpoint →</a>}
+              {hop.datastore_key && <a href={href(org, 'datastore', { key: hop.datastore_key })} className="text-[12px] text-sky-700 hover:underline">Open data store →</a>}
+            </div>
+            {hop.warnings.length > 0 && (
+              <div className="rounded border border-red-200 bg-red-50 p-2 text-[12px] text-red-800">
+                {hop.warnings.map((w: string, i: number) => <div key={i}>⚠ {w}</div>)}
+              </div>
+            )}
+            <Card title="Control passport">
+              <div className="grid grid-cols-[110px_1fr] items-center gap-y-1.5">
+                <span className="text-zinc-500">Transport</span><Ctl kind="transport" v={hop.passport.transport} />
+                <span className="text-zinc-500">Authentication</span><Ctl kind="authn" v={hop.passport.authn} />
+                <span className="text-zinc-500">Identity</span><Ctl kind="identity" v={hop.passport.identity} />
+                <span className="text-zinc-500">Authorization</span><Ctl kind="authz" v={hop.passport.authz} />
+                <span className="text-zinc-500">Validation</span><Ctl kind="validation" v={hop.passport.validation} />
+                <span className="text-zinc-500">At rest</span><Chip t={hop.passport.at_rest === '—' ? 'na' : /Unknown|None/.test(hop.passport.at_rest) ? 'warn' : 'good'}>{hop.passport.at_rest}</Chip>
+              </div>
+            </Card>
+            <Card title={hop.kind === 'datastore' ? 'Columns touched' : 'Data sent'}><Fields fields={hop.request_fields} /></Card>
+            {hop.kind !== 'datastore' && <Card title="Data returned"><Fields fields={hop.response_fields} empty="Not extracted" /></Card>}
+          </div>
+          <div className="border-t border-zinc-100 p-4">
+            <h4 className="mb-1 label">Findings on this path</h4>
+            {f.data.findings.length ? f.data.findings.slice(0, 30).map((x: any) => (
+              <div key={x.id} className="flex items-start gap-2 py-0.5"><Sev s={x.severity} /><span className="text-[12px]">{x.title} <span className="text-zinc-400">· {x.service}</span></span></div>
+            )) : <div className="text-zinc-400">None</div>}
+          </div>
+        </aside>
+      </div>
+      <PassportTable hops={hops} sel={hop.id} onSel={setSel} />
+    </div>
+  );
+}
+
+function PassportTable({ hops, sel, onSel }: { hops: any[]; sel: string; onSel: (id: string) => void }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="border-t border-zinc-200 bg-white">
+      <button onClick={() => setOpen(!open)} className="w-full px-6 py-1.5 text-left text-[12px] text-zinc-600 hover:bg-zinc-50">{open ? '▾' : '▸'} Passport table (all hops)</button>
+      {open && (
+        <div className="max-h-64 overflow-auto px-6 pb-3">
+          <table className="w-full text-left text-[12px]">
+            <thead><tr className="text-[11px] uppercase text-zinc-500">{['#', 'Hop', 'Transport', 'AuthN', 'Identity', 'AuthZ', 'Validation', 'At rest'].map((h) => <th key={h} className="px-1 py-1">{h}</th>)}</tr></thead>
+            <tbody>
+              {hops.map((h) => (
+                <tr key={h.id} onClick={() => onSel(h.id)} className={cx('cursor-pointer border-t border-zinc-100', h.id === sel && 'bg-zinc-100')}>
+                  <td className="px-1 text-zinc-400" style={{ paddingLeft: 4 + h.depth * 10 }}>{h.step_order ?? '·'}</td>
+                  <td className="mono max-w-80 truncate px-1">{h.kind === 'endpoint' ? <><Method m={h.title.split(' ')[0]} /> {h.title.split(' ').slice(1).join(' ')}</> : h.title}</td>
+                  <td className="px-1"><Ctl kind="transport" v={h.passport.transport} /></td>
+                  <td className="px-1"><Ctl kind="authn" v={h.passport.authn} /></td>
+                  <td className="px-1"><Ctl kind="identity" v={h.passport.identity} /></td>
+                  <td className="max-w-48 px-1"><Ctl kind="authz" v={h.passport.authz} /></td>
+                  <td className="px-1"><Ctl kind="validation" v={h.passport.validation} /></td>
+                  <td className="px-1 text-zinc-500">{h.passport.at_rest}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+}

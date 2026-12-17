@@ -1,0 +1,301 @@
+/**
+ * StrataView ingest schema (v0.1).
+ *
+ * One TypeBox definition gives both the JSON Schema used to validate REST/MCP
+ * payloads and the TypeScript types used across server, CLI and web.
+ *
+ * Entities are addressed by natural keys, not UUIDs, so external agents can
+ * upsert without looking anything up first:
+ *   service        -> name                                  e.g. "ts-order-service"
+ *   endpoint       -> "<service>|<METHOD>|<path or topic>"  e.g. "ts-order-service|POST|/api/v1/orderservice/order"
+ *   outbound_call  -> "<service>|<file>:<line>"             (any stable string the producer chooses)
+ *   datastore      -> "<service>|<engine>|<instance>"
+ *   routing_fact   -> "<kind>|<scope>|<key>"
+ * Enumerations are open: core values are listed in docs, any other string is a custom value.
+ */
+import { Type, type Static, type TSchema } from '@sinclair/typebox';
+
+const Str = Type.String();
+const OptStr = Type.Optional(Type.Union([Type.String(), Type.Null()]));
+const OptBool = Type.Optional(Type.Union([Type.Boolean(), Type.Null()]));
+const Open = <T extends TSchema>(props: Record<string, T> | any) => Type.Object(props, { additionalProperties: true });
+
+/** Where a judged value came from. Parser output never overwrites llm/human output. */
+export const Source = Type.Union([Type.Literal('parser'), Type.Literal('llm'), Type.Literal('human')]);
+
+export const Citation = Open({
+  repo: OptStr,
+  commit_sha: OptStr,
+  file_path: Str,
+  line_start: Type.Integer(),
+  line_end: Type.Optional(Type.Integer()),
+  snippet: OptStr,
+});
+export type Citation = Static<typeof Citation>;
+const Cites = Type.Optional(Type.Array(Citation));
+
+export interface Field {
+  name: string;
+  type?: string | null;
+  required?: boolean | null;
+  sensitivity?: string | null;
+  is_array?: boolean | null;
+  children?: Field[];
+}
+export const FieldSchema = Type.Recursive((This) =>
+  Open({
+    name: Str,
+    type: OptStr,
+    required: OptBool,
+    sensitivity: OptStr,
+    is_array: OptBool,
+    children: Type.Optional(Type.Array(This)),
+  }),
+);
+
+export const AuthN = Open({
+  mechanism: Str, // OAuth2_Bearer_JWT | JWT_Custom | mTLS_Client_Cert | API_Key | HMAC_Signature | Session_Cookie | IAM_SigV4 | None | Unknown
+  issuer_or_verifier: OptStr,
+  token_validation_checks: Type.Optional(Type.Array(Str)),
+  source: Type.Optional(Source),
+  notes: OptStr,
+  citations: Cites,
+});
+export const AuthZ = Open({
+  model: Str, // RBAC | ABAC | OAuth_Scopes | Resource_Ownership_Check | Tenant_Isolation | Authenticated_Only | None | Unknown
+  rules: Type.Optional(Type.Array(Str)),
+  enforcement_point: OptStr,
+  ownership_check: Type.Optional(Type.Union([Type.Boolean(), Type.Null(), Type.Literal('Unknown')])),
+  source: Type.Optional(Source),
+  notes: OptStr,
+  citations: Cites,
+});
+export const InputValidation = Open({
+  library: OptStr, // Bean_Validation | zod | joi | express-validator | None | Unknown
+  validated_surfaces: Type.Optional(Type.Array(Str)), // body | path | query | headers
+  constraints_summary: OptStr,
+  sanitization: OptStr,
+  source: Type.Optional(Source),
+  citations: Cites,
+});
+
+export const ExecutionStep = Open({
+  step_order: Type.Integer(),
+  step_type: Str, // Validate | AuthZ | Crypto_Vault | Outbound_Call | DB_Query | Publish_Event | Response_Transform
+  target_type: OptStr, // outbound_call | datastore | endpoint | secret | event
+  target_ref: OptStr, // key of the referenced entity; for datastore: "<datastore key>#<container>"
+  operation: OptStr, // read | write | ...
+  summary: OptStr,
+  citation: Type.Optional(Citation),
+});
+
+export const Coverage = Open({
+  expected_endpoints: Type.Optional(Type.Integer()),
+  extracted_endpoints: Type.Optional(Type.Integer()),
+  estimated: OptBool,
+  notes: OptStr,
+});
+
+export const Service = Open({
+  name: Str,
+  repo: OptStr,
+  repo_path: OptStr,
+  language: OptStr,
+  framework: OptStr,
+  domain_cluster: OptStr, // business capability, e.g. Order, Payment, Identity (reuse names from strataview_get_org_schema)
+  tier: OptStr, // Frontend | Gateway / BFF | Backend | Workers | Platform (architecture layer on the map)
+  sub_domain: OptStr,
+  trust_boundary: OptStr,
+  consumer_type: OptStr, // External_Facing | Gateway | BFF | Internal_Service | Async_Worker | Library
+  lifecycle_status: OptStr, // PROPOSED | ACTIVE | DEPRECATED | DECOMMISSIONED
+  is_shared_infra: OptBool,
+  owner_squad: OptStr,
+  slack_channel: OptStr,
+  aliases: Type.Optional(Type.Array(Str)), // hostnames this service answers to
+  runtime: Type.Optional(Open({ platform: OptStr, port: Type.Optional(Type.Union([Type.Integer(), Type.Null()])) })),
+  security_summary: Type.Optional(Open({ authn_filters: Type.Optional(Type.Array(Str)), notes: OptStr })),
+  secret_management: Type.Optional(
+    Type.Array(Open({ secret_type: Str, provider: Str, has_literal_default: OptBool, name: OptStr, citations: Cites })),
+  ),
+  coverage: Type.Optional(Coverage),
+  citations: Cites,
+});
+export type Service = Static<typeof Service>;
+
+export const Endpoint = Open({
+  key: Str,
+  service: Str,
+  protocol: Type.Optional(Str), // REST | gRPC | GraphQL | Kafka_Consumer | RabbitMQ_Consumer | SQS_Consumer | Webhook
+  method: Str, // GET | POST | ... | N/A
+  path: Str, // normalized with {param} placeholders, or topic/queue name
+  visibility: OptStr, // Public_Internet | Partner_External | BFF_Only | Internal_Mesh | Admin_Internal (derived when absent)
+  handler: Type.Optional(Open({ file: OptStr, symbol: OptStr })),
+  authn: Type.Optional(AuthN),
+  authz: Type.Optional(AuthZ),
+  input_validation: Type.Optional(InputValidation),
+  request_schema: Type.Optional(Type.Array(FieldSchema)),
+  response_schema: Type.Optional(Type.Array(FieldSchema)),
+  response_filtering_notes: OptStr,
+  execution_steps: Type.Optional(Type.Array(ExecutionStep)),
+  confidence: OptStr,
+  citations: Cites,
+});
+export type Endpoint = Static<typeof Endpoint>;
+
+export const HostRef = Open({
+  kind: Str, // literal | env | config | service_name | unknown
+  value: OptStr,
+  default: OptStr,
+});
+
+export const OutboundCall = Open({
+  key: Str,
+  service: Str,
+  source_endpoint: OptStr, // endpoint key whose handler makes this call (null = background job)
+  step_order: Type.Optional(Type.Integer()),
+  protocol: Str, // REST | gRPC | GraphQL | Kafka_Produce | RabbitMQ_Publish | SQS_Publish | Webhook_Outbound
+  method: OptStr,
+  url_template: OptStr, // e.g. "http://${env:PAYMENT_HOST}/api/v1/pay/{id}"
+  host: Type.Optional(HostRef),
+  path: OptStr,
+  topic: OptStr,
+  is_async: OptBool,
+  auth: Type.Optional(
+    Open({
+      mechanism: OptStr,
+      identity_propagation: OptStr, // forwarded_user_token | service_credential | none | Unknown
+      source: Type.Optional(Source),
+      notes: OptStr,
+    }),
+  ),
+  tls: OptBool,
+  request_fields: Type.Optional(Type.Array(FieldSchema)),
+  response_fields: Type.Optional(Type.Array(FieldSchema)),
+  citations: Cites,
+});
+export type OutboundCall = Static<typeof OutboundCall>;
+
+export const DataField = Open({
+  name: Str,
+  type: OptStr,
+  nullable: OptBool,
+  sensitivity: OptStr,
+  encryption: Type.Optional(Open({ is_encrypted: OptBool, algorithm: OptStr, key_source: OptStr })),
+});
+export const Container = Open({
+  name: Str,
+  kind: Str, // table | collection | key_pattern | index | bucket_prefix
+  schema_source: OptStr, // migration | orm_model | inferred_from_code
+  primary_key: OptStr,
+  fields: Type.Optional(Type.Array(DataField)),
+  citations: Cites,
+});
+export const DataStore = Open({
+  key: Str,
+  service: Str,
+  shared_with: Type.Optional(Type.Array(Str)),
+  engine: Str, // PostgreSQL | MySQL | MongoDB | Redis | Cassandra | DynamoDB | Elasticsearch | S3 | ...
+  instance_name: OptStr,
+  connection: Type.Optional(
+    Open({
+      host: Type.Optional(HostRef),
+      tls: OptBool,
+      auth_method: OptStr,
+      credential_source: OptStr, // static_config | env | secret_manager | none | Unknown
+      has_literal_default_password: OptBool,
+      citations: Cites,
+    }),
+  ),
+  encryption_at_rest: Type.Optional(Open({ enabled: OptBool, notes: OptStr })),
+  containers: Type.Optional(Type.Array(Container)),
+  access: Type.Optional(
+    Type.Array(Open({ endpoint: Str, container: Str, operation: Str })), // read | write
+  ),
+  citations: Cites,
+});
+export type DataStore = Static<typeof DataStore>;
+
+export const RoutingFact = Open({
+  key: Str,
+  kind: Str, // env_var | compose_service | app_name | gateway_route | topic | manual
+  scope: OptStr, // service the fact belongs to (env var scope), or null for global
+  name: Str, // env var name, hostname, route pattern
+  value: OptStr, // env var value, target hostname/service
+  citations: Cites,
+});
+export type RoutingFact = Static<typeof RoutingFact>;
+
+export const IngestBundle = Open({
+  source: Open({
+    connector: Str, // mcp_agent | rest_api | ci_cli | manual_ui
+    agent_name: OptStr,
+    agent_version: OptStr,
+    repo: OptStr,
+    commit_sha: OptStr,
+  }),
+  /** full: entities of the listed services missing from the bundle are marked removed. partial: merge only. */
+  mode: Type.Optional(Type.Union([Type.Literal('full'), Type.Literal('partial')])),
+  services: Type.Optional(Type.Array(Service)),
+  endpoints: Type.Optional(Type.Array(Endpoint)),
+  outbound_calls: Type.Optional(Type.Array(OutboundCall)),
+  datastores: Type.Optional(Type.Array(DataStore)),
+  routing_facts: Type.Optional(Type.Array(RoutingFact)),
+});
+export type IngestBundle = Static<typeof IngestBundle>;
+
+export const TrustBoundary = Open({ id: Str, label: Str, rank: Type.Integer(), color: Str });
+export const Taxonomy = Open({
+  trust_boundaries: Type.Array(TrustBoundary),
+  sensitivity_tags: Type.Array(Str),
+  consumer_types: Type.Array(Str),
+  /** First match wins: assigns trust boundary / consumer type / domain to services by name regex. */
+  assignment_rules: Type.Optional(
+    Type.Array(Open({ pattern: Str, trust_boundary: OptStr, consumer_type: OptStr, domain_cluster: OptStr, tier: OptStr })),
+  ),
+  /** Field-name regex -> sensitivity tag, applied when a field has no tag. */
+  sensitivity_dictionary: Type.Optional(Type.Array(Open({ pattern: Str, tag: Str }))),
+  crown_jewel_tags: Type.Optional(Type.Array(Str)),
+});
+export interface Taxonomy {
+  trust_boundaries: { id: string; label: string; rank: number; color: string; [k: string]: unknown }[];
+  sensitivity_tags: string[];
+  consumer_types: string[];
+  assignment_rules?: { pattern: string; trust_boundary?: string | null; consumer_type?: string | null; domain_cluster?: string | null; tier?: string | null }[];
+  sensitivity_dictionary?: { pattern: string; tag: string }[];
+  crown_jewel_tags?: string[];
+  /** Per-domain map settings. depth 1-4: how far you zoom in before the group opens into its services (1 = default).
+   * color: one of DOMAIN_COLORS, chosen by a person on the map (absent = automatic). */
+  domain_settings?: Record<string, { depth?: number; by?: 'human' | 'llm'; color?: string }>;
+  [k: string]: unknown;
+}
+
+/** Colours a person can give a domain on the map (the web app holds the values). */
+export const DOMAIN_COLORS = ['sky', 'cyan', 'teal', 'mint', 'green', 'forest', 'lime', 'olive', 'brown', 'pink', 'magenta', 'purple', 'violet', 'indigo', 'slate'] as const;
+
+/** Recommended tiers, in map order. Others are accepted and drawn between Backend and Data. */
+export const TIERS = ['Frontend', 'Gateway / BFF', 'Backend', 'Workers', 'Platform'];
+
+export const DEFAULT_TAXONOMY: Taxonomy = {
+  trust_boundaries: [
+    { id: 'Public_Internet', label: 'Public Internet', rank: 0, color: '#ef4444' },
+    { id: 'DMZ_Edge', label: 'DMZ / Edge', rank: 1, color: '#f97316' },
+    { id: 'BFF_Zone', label: 'BFF Zone', rank: 2, color: '#eab308' },
+    { id: 'Internal_Core', label: 'Internal Core', rank: 3, color: '#3b82f6' },
+    { id: 'Restricted_PCI_Vault', label: 'Restricted / PCI Vault', rank: 4, color: '#8b5cf6' },
+  ],
+  sensitivity_tags: ['Public', 'Internal', 'PII', 'PCI', 'Secret'],
+  consumer_types: ['External_Facing', 'Gateway', 'BFF', 'Internal_Service', 'Async_Worker'],
+  assignment_rules: [
+    { pattern: '(^|[-_])(gateway|edge|ingress|ui|dashboard|front-?end|web)([-_]|$)', trust_boundary: 'DMZ_Edge', consumer_type: 'Gateway' },
+    { pattern: '(^|[-_])bff([-_]|$)', trust_boundary: 'BFF_Zone', consumer_type: 'BFF' },
+    { pattern: '(^|[-_])(payment|card|vault|billing)', trust_boundary: 'Restricted_PCI_Vault', consumer_type: 'Internal_Service' },
+  ],
+  sensitivity_dictionary: [
+    { pattern: '^(password|passwd|pwd|secret|.*token|api_?key|private_?key|client_?secret|salt|hash(ed)?_?password)$', tag: 'Secret' },
+    { pattern: '^(card_?(no|num|number)?|pan|cvv|cvc|card_?holder|expiry|exp_?(month|year|date)|account_?(no|number)|iban|bank_?account|routing_?number|long_?num)$', tag: 'PCI' },
+    { pattern: '^(email|e_?mail|phone|mobile|phone_?(no|num|number)|ssn|dob|date_?of_?birth|birth_?date|first_?name|last_?name|full_?name|user_?name|contacts_?name|name|address|street|city|zip|postcode|post_?code|document_?(num|number)|id_?card|passport|national_?id|gender|ip_?address)$', tag: 'PII' },
+  ],
+  crown_jewel_tags: ['PCI', 'Secret', 'PII'],
+};
+
+export const SENSITIVITY_RANK: Record<string, number> = { Public: 0, Internal: 1, PII: 3, PCI: 4, Secret: 4 };

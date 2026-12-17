@@ -1,0 +1,318 @@
+/**
+ * REST API (org-scoped). Entity keys contain "|" and "/", so they travel as ?key= query params.
+ */
+import type { FastifyInstance } from 'fastify';
+import type { AuthKit } from './auth.ts';
+import { TIERS } from '@strataview/schema';
+import { groupingContext, setGrouping, setDomainDepth, setDomainColor, depthMap, colorMap, type Assignment } from './grouping.ts';
+import type { Store, Kind } from './store.ts';
+import { KINDS } from './store.ts';
+import type { ModelCache, Model } from './model.ts';
+import { highestSensitivity } from './model.ts';
+import { buildFlow, flowDossier } from './flows.ts';
+import { RULES } from './rules.ts';
+
+const searchCache = new WeakMap<Model, { type: string; label: string; sub: string; key: string; service: string }[]>();
+function searchIndex(m: Model) {
+  let idx = searchCache.get(m);
+  if (idx) return idx;
+  idx = [];
+  for (const s of m.services.values()) idx.push({ type: 'service', label: s.name, sub: `${s.domain_cluster} · ${s.trust_boundary}`, key: s.name, service: s.name });
+  for (const e of m.endpoints.values()) {
+    idx.push({ type: 'endpoint', label: `${e.data.method} ${e.data.path}`, sub: e.service, key: e.key, service: e.service });
+    const walk = (fs: any[] | undefined, where: string, prefix = '') =>
+      fs?.forEach((f) => {
+        idx!.push({ type: 'field', label: prefix + f.name, sub: `${where} of ${e.data.method} ${e.data.path}${f.sensitivity ? ` · ${f.sensitivity}` : ''}`, key: e.key, service: e.service });
+        walk(f.children, where, `${prefix}${f.name}.`);
+      });
+    walk(e.data.request_schema, 'request');
+    walk(e.data.response_schema, 'response');
+  }
+  for (const d of m.datastores.values())
+    for (const c of d.containers ?? []) {
+      idx.push({ type: 'container', label: c.name, sub: `${d.engine} ${c.kind} · ${d.service}`, key: d.key, service: d.service });
+      for (const f of c.fields ?? []) idx.push({ type: 'column', label: `${c.name}.${f.name}`, sub: `${d.engine} · ${d.service}${f.sensitivity ? ` · ${f.sensitivity}` : ''}`, key: d.key, service: d.service });
+    }
+  searchCache.set(m, idx);
+  return idx;
+}
+
+function serviceSummary(m: Model, name: string) {
+  const s = m.services.get(name)!;
+  const f = m.findings.filter((x) => x.service === name && x.status === 'Open');
+  return {
+    name: s.name,
+    domain_cluster: s.domain_cluster,
+    trust_boundary: s.trust_boundary,
+    consumer_type: s.consumer_type,
+    lifecycle_status: s.lifecycle_status,
+    language: s.data.language ?? null,
+    framework: s.data.framework ?? null,
+    repo: s.data.repo ?? null,
+    endpoints: s.endpoint_keys.length,
+    public_endpoints: s.endpoint_keys.filter((k) => m.endpoints.get(k)!.visibility === 'Public_Internet').length,
+    datastores: s.datastore_keys.map((k) => m.datastores.get(k)!.engine),
+    inbound: (m.inboundByService.get(name) ?? []).length,
+    outbound: m.edges.filter((e) => e.from_service === name).length,
+    coverage: s.data.coverage ?? null,
+    findings: { total: f.length, critical: f.filter((x) => x.severity === 'Critical').length, high: f.filter((x) => x.severity === 'High').length },
+  };
+}
+
+function endpointRow(m: Model, key: string) {
+  const e = m.endpoints.get(key)!;
+  const d = e.data;
+  const f = m.findings.filter((x) => x.target_key === key && x.status === 'Open');
+  return {
+    key, service: e.service, method: d.method, path: d.path, protocol: d.protocol, visibility: e.visibility, exposure: e.exposure,
+    authn: d.authn?.mechanism ?? 'Unknown', authz: d.authz?.model ?? 'Unknown', validation: d.input_validation?.library ?? 'Unknown',
+    callers: (m.inboundByEndpoint.get(key) ?? []).length,
+    sensitivity: highestSensitivity([...(d.request_schema ?? []), ...(d.response_schema ?? [])]),
+    gaps: f.length, worst: f[0]?.severity ?? null,
+  };
+}
+
+export function registerApi(app: FastifyInstance, store: Store, cache: ModelCache, kit: AuthKit) {
+  const P = '/api/v1/orgs/:org';
+  type Q = { Params: { org: string }; Querystring: Record<string, string> };
+  const model = (org: string) => cache.get(org);
+
+  // Only the orgs this caller can see, each with their role.
+  app.get('/api/v1/orgs', async (req) => {
+    const { all, orgs } = await kit.orgsOf(req.principal!);
+    const allRole = all ? await kit.roleIn(req.principal!, '*') : null;
+    return (await store.listOrgs())
+      .map((o) => ({ ...o, role: orgs.get(o.id) ?? allRole }))
+      .filter((o) => o.role);
+  });
+  app.get('/api/v1/rules', async () => RULES);
+
+  app.post<Q & { Body: any }>(`${P}/ingest`, async (req, reply) => {
+    const r = await store.ingest(req.params.org, req.body, { dryRun: req.query.dry_run === 'true' });
+    if (r.errors) reply.code(400);
+    return r;
+  });
+
+  app.get<Q>(`${P}/overview`, async (req) => {
+    const m = await model(req.params.org);
+    const open = m.findings.filter((f) => f.status === 'Open');
+    const bySev: Record<string, number> = {};
+    const byRule: Record<string, number> = {};
+    for (const f of open) {
+      bySev[f.severity] = (bySev[f.severity] ?? 0) + 1;
+      byRule[f.rule] = (byRule[f.rule] ?? 0) + 1;
+    }
+    const eps = [...m.endpoints.values()];
+    return {
+      services: m.services.size,
+      endpoints: eps.length,
+      public_endpoints: eps.filter((e) => e.visibility === 'Public_Internet').length,
+      unauthenticated_public: eps.filter((e) => e.visibility === 'Public_Internet' && e.data.authn?.mechanism === 'None').length,
+      datastores: m.datastores.size,
+      edges: m.edges.length,
+      edges_by_status: m.edges.reduce((a: any, e) => ((a[e.status] = (a[e.status] ?? 0) + 1), a), {}),
+      findings_by_severity: bySev,
+      findings_by_rule: byRule,
+      built_at: m.builtAt,
+    };
+  });
+
+  app.get<Q>(`${P}/services`, async (req) => {
+    const m = await model(req.params.org);
+    return [...m.services.keys()].sort().map((n) => serviceSummary(m, n));
+  });
+  app.get<Q>(`${P}/service`, async (req, reply) => {
+    const m = await model(req.params.org);
+    const s = m.services.get(req.query.name);
+    if (!s) return reply.code(404).send({ error: 'not found' });
+    return {
+      summary: serviceSummary(m, s.name),
+      data: s.data,
+      locked_fields: s.locked_fields,
+      endpoints: s.endpoint_keys.map((k) => endpointRow(m, k)).sort((a, b) => a.path.localeCompare(b.path)),
+      datastores: s.datastore_keys.map((k) => m.datastores.get(k)),
+      inbound: m.inboundByService.get(s.name) ?? [],
+      outbound: m.edges.filter((e) => e.from_service === s.name),
+      findings: m.findings.filter((f) => f.service === s.name),
+    };
+  });
+  app.get<Q>(`${P}/endpoints`, async (req) => {
+    const m = await model(req.params.org);
+    const vis = req.query.visibility;
+    return [...m.endpoints.keys()].map((k) => endpointRow(m, k)).filter((r) => !vis || r.visibility === vis);
+  });
+  app.get<Q>(`${P}/endpoint`, async (req, reply) => {
+    const m = await model(req.params.org);
+    const e = m.endpoints.get(req.query.key);
+    if (!e) return reply.code(404).send({ error: 'not found' });
+    const access = [...m.datastores.values()].flatMap((d) => (d.access ?? []).filter((a: any) => a.endpoint === e.key).map((a: any) => ({ ...a, datastore: d.key, engine: d.engine })));
+    return {
+      row: endpointRow(m, e.key), data: e.data, visibility: e.visibility, exposure: e.exposure, locked_fields: e.locked_fields,
+      inbound: m.inboundByEndpoint.get(e.key) ?? [], outbound: m.edgesByEndpoint.get(e.key) ?? [], access,
+      calls: (m.edgesByEndpoint.get(e.key) ?? []).map((x) => m.calls.get(x.call_key)),
+      findings: m.findings.filter((f) => f.target_key === e.key || f.related.includes(e.key)),
+    };
+  });
+  app.get<Q>(`${P}/datastore`, async (req, reply) => {
+    const m = await model(req.params.org);
+    const d = m.datastores.get(req.query.key);
+    if (!d) return reply.code(404).send({ error: 'not found' });
+    return { data: d, findings: m.findings.filter((f) => f.target_key.startsWith(d.key)) };
+  });
+  app.get<Q>(`${P}/edges`, async (req) => {
+    const m = await model(req.params.org);
+    return m.edges.filter((e) => (!req.query.status || e.status === req.query.status) && (!req.query.service || e.from_service === req.query.service));
+  });
+  app.get<Q>(`${P}/findings`, async (req) => {
+    const m = await model(req.params.org);
+    const q = req.query;
+    return m.findings.filter(
+      (f) => (!q.severity || f.severity === q.severity) && (!q.rule || f.rule === q.rule) && (!q.service || f.service === q.service) && (!q.status || f.status === q.status),
+    );
+  });
+  app.put<Q & { Body: { finding_id: string; status: string; note?: string } }>(`${P}/triage`, async (req) => {
+    const ok = ['Open', 'Accepted_Risk', 'False_Positive', 'Fixed'];
+    if (!ok.includes(req.body.status)) throw Object.assign(new Error(`status must be one of ${ok.join(', ')}`), { statusCode: 400 });
+    await store.setTriage(req.params.org, req.body.finding_id, req.body.status, req.body.note);
+    return { ok: true };
+  });
+  app.get<Q>(`${P}/flow`, async (req, reply) => {
+    const m = await model(req.params.org);
+    if (!m.endpoints.has(req.query.key)) return reply.code(404).send({ error: 'not found' });
+    const flow = buildFlow(m, req.query.key, Number(req.query.depth ?? 10));
+    const endpoints = Object.fromEntries(flow.hops.filter((h) => h.endpoint_key).map((h) => [h.endpoint_key, endpointRow(m, h.endpoint_key!)]));
+    return { ...flow, endpoints, findings: m.findings.filter((f) => flow.hops.some((h) => h.endpoint_key === f.target_key || h.edge_key === f.target_key)) };
+  });
+  app.get<Q>(`${P}/flow/dossier.md`, async (req, reply) => {
+    const m = await model(req.params.org);
+    const md = flowDossier(m, buildFlow(m, req.query.key));
+    reply.header('content-type', 'text/markdown; charset=utf-8').header('content-disposition', 'attachment; filename="flow-dossier.md"');
+    return md;
+  });
+  app.get<Q>(`${P}/search`, async (req) => {
+    const m = await model(req.params.org);
+    const q = (req.query.q ?? '').toLowerCase().trim();
+    if (!q) return [];
+    const hits = searchIndex(m)
+      .map((x) => {
+        const l = x.label.toLowerCase();
+        const i = l.indexOf(q);
+        const tail = l.split(/[./ ]/).pop() ?? '';
+        return { x, s: i < 0 ? -1 : tail === q ? 0 : tail.startsWith(q) ? 1 : i === 0 ? 2 : 3 };
+      })
+      .filter((h) => h.s >= 0)
+      .sort((a, b) => a.s - b.s || a.x.label.length - b.x.label.length);
+    return hits.slice(0, 50).map((h) => h.x);
+  });
+  app.get<Q>(`${P}/graph`, async (req) => {
+    const m = await model(req.params.org);
+    const agg = new Map<string, { from: string; to: string; count: number; sensitivity: string | null; async: boolean; tls_off: number }>();
+    for (const e of m.edges) {
+      if (!e.to_service || e.to_service === e.from_service) continue;
+      const k = `${e.from_service}>${e.to_service}`;
+      const a = agg.get(k) ?? { from: e.from_service, to: e.to_service, count: 0, sensitivity: null, async: false, tls_off: 0 };
+      a.count++;
+      a.async ||= e.is_async;
+      if (e.tls === false) a.tls_off++;
+      const rank: any = { PII: 3, PCI: 4, Secret: 4 };
+      if (e.highest_sensitivity && (rank[e.highest_sensitivity] ?? 1) > (a.sensitivity ? rank[a.sensitivity] ?? 1 : 0)) a.sensitivity = e.highest_sensitivity;
+      agg.set(k, a);
+    }
+    return { services: [...m.services.keys()].map((n) => serviceSummary(m, n)), edges: [...agg.values()], boundaries: m.taxonomy.trust_boundaries };
+  });
+  /**
+   * Everything the zoomable map needs in one payload. Hierarchy: tier > domain > service > endpoint, plus a Data tier
+   * (stores grouped by their owner's domain). `links` are individual calls at endpoint granularity where known; the
+   * client aggregates them to service and domain level, so every drawn line can list the calls it stands for.
+   */
+  app.get<Q>(`${P}/atlas`, async (req) => {
+    const m = await model(req.params.org);
+    const fieldNames = (fs: any[] | undefined) => {
+      const out: { name: string; sensitivity?: string }[] = [];
+      const walk = (xs: any[] | undefined, pre: string) => xs?.forEach((f) => { out.push({ name: pre + f.name, sensitivity: f.sensitivity }); walk(f.children, `${pre}${f.name}.`); });
+      walk(fs, '');
+      return out.sort((a, b) => (b.sensitivity ? 1 : 0) - (a.sensitivity ? 1 : 0)).slice(0, 10);
+    };
+    const services = [...m.services.keys()].sort().map((n) => {
+      const s = m.services.get(n)!;
+      return {
+        ...serviceSummary(m, n),
+        tier: s.tier,
+        endpoint_rows: s.endpoint_keys.map((k) => {
+          const d = m.endpoints.get(k)!.data;
+          return { ...endpointRow(m, k), ownership: d.authz?.ownership_check ?? 'Unknown', request: fieldNames(d.request_schema), response: fieldNames(d.response_schema) };
+        }).sort((a, b) => a.path.localeCompare(b.path)),
+      };
+    });
+    const stores = [...m.datastores.values()].map((d) => {
+      const owner = m.services.get(d.service);
+      return {
+        key: d.key, service: d.service, domain: owner?.domain_cluster ?? 'Other', engine: d.engine, instance: d.instance_name ?? 'default',
+        tls: d.connection?.tls ?? null, literal_pw: !!d.connection?.has_literal_default_password, containers: (d.containers ?? []).map((c: any) => c.name),
+      };
+    });
+    const label = (k: string | null) => { const e = k ? m.endpoints.get(k) : null; return e ? `${e.data.method} ${e.data.path}` : null; };
+    const links: any[] = [];
+    // Service calls (sync and async) from the linker.
+    for (const e of m.edges) {
+      if (!e.to_service || e.to_service === e.from_service) continue;
+      links.push({
+        kind: e.is_async ? 'async' : 'call', from: e.from_service, to: e.to_service, from_ep: e.from_endpoint, to_ep: e.to_endpoint,
+        from_label: label(e.from_endpoint), to_label: label(e.to_endpoint) ?? (e.method || e.path ? `${e.method ?? ''} ${e.path ?? ''}`.trim() : e.protocol),
+        identity: e.auth?.identity_propagation ?? 'Unknown', tls: e.tls, sensitivity: e.highest_sensitivity, status: e.status,
+      });
+    }
+    // Ingress routes: edge proxy -> gateway (service level) and gateway -> each exposed endpoint.
+    const hostTo = (v: string) => { const h = String(v ?? '').toLowerCase().replace(/^\w+:\/\//, '').split(/[:/]/)[0]; return [...m.services.values()].find((s) => s.name.toLowerCase() === h || (s.data.aliases ?? []).some((a: string) => String(a).toLowerCase() === h))?.name; };
+    const seenRoute = new Set<string>();
+    for (const f of m.facts) {
+      if (f.kind !== 'gateway_route' || !m.services.has(f.scope)) continue;
+      const t = hostTo(f.value);
+      if (!t || t === f.scope || m.services.get(t)!.endpoint_keys.length) continue; // endpoint-level routes come from exposure below
+      const k = `${f.scope}>${t}`;
+      if (seenRoute.has(k)) continue;
+      seenRoute.add(k);
+      links.push({ kind: 'route', from: f.scope, to: t, from_ep: null, to_ep: null, from_label: f.name, to_label: null, identity: 'n/a', tls: /^https/i.test(String(f.value)), sensitivity: null, status: 'linked' });
+    }
+    for (const ep of m.endpoints.values()) {
+      const gw = ep.exposure?.match(/^via (\S+) route (\S+)/);
+      if (!gw || !m.services.has(gw[1])) continue;
+      links.push({ kind: 'route', from: gw[1], to: ep.service, from_ep: null, to_ep: ep.key, from_label: gw[2], to_label: label(ep.key), identity: 'n/a', tls: null, sensitivity: null, status: 'linked' });
+    }
+    // Data access: endpoint -> store.
+    for (const d of m.datastores.values()) {
+      for (const a of d.access ?? []) {
+        links.push({ kind: 'db', from: d.service, to: `store:${d.key}`, from_ep: a.endpoint, to_ep: null, from_label: label(a.endpoint), to_label: `${a.operation} ${a.container ?? ''}`.trim(), store: d.key, identity: 'n/a', tls: d.connection?.tls ?? null, sensitivity: null, status: 'linked' });
+      }
+    }
+    const present = new Set(services.map((s) => s.tier));
+    const known = TIERS.filter((t) => present.has(t) || ['Frontend', 'Gateway / BFF', 'Backend'].includes(t));
+    const extra = [...present].filter((t) => !TIERS.includes(t)).sort();
+    return { tiers: [...known, ...extra, 'Data'], services, stores, links, domain_depth: depthMap(m), domain_color: colorMap(m) };
+  });
+  // Grouping: the agent-facing context, and human overrides (source 'human', never replaced by an agent).
+  app.get<Q>(`${P}/grouping`, async (req) => groupingContext(await model(req.params.org), { limit: 500 }));
+  app.put<Q & { Body: { assignments?: Assignment[]; renames?: { from: string; to: string }[]; dry_run?: boolean } }>(`${P}/grouping`, async (req) =>
+    setGrouping(await model(req.params.org), store, req.params.org, req.body ?? {}, 'human'));
+  // Map settings for one domain: opening depth and/or colour (color null or '' = automatic).
+  app.put<Q & { Body: { domain: string; depth?: number; color?: string | null } }>(`${P}/grouping/domain`, async (req) => {
+    const b = req.body ?? ({} as any);
+    if (b.depth == null && !('color' in b)) return { error: 'give depth and/or color' };
+    let r: any = { ok: true, domain: b.domain };
+    if ('color' in b) { r = await setDomainColor(store, req.params.org, b.domain, b.color ?? null); if (r.error) return r; }
+    if (b.depth != null) r = { ...r, ...(await setDomainDepth(store, req.params.org, b.domain, Number(b.depth))) };
+    return r;
+  });
+  app.get<Q>(`${P}/taxonomy`, async (req) => store.getTaxonomy(req.params.org));
+  app.put<Q & { Body: any }>(`${P}/taxonomy`, async (req) => {
+    await store.setTaxonomy(req.params.org, req.body as any);
+    return { ok: true };
+  });
+  app.patch<Q & { Body: { kind: Kind; key: string; changes: { path: string; value: any; lock?: boolean }[] } }>(`${P}/entity`, async (req) => {
+    if (!KINDS.includes(req.body.kind)) throw Object.assign(new Error('bad kind'), { statusCode: 400 });
+    return store.patchEntity(req.params.org, req.body.kind, req.body.key, req.body.changes);
+  });
+  app.get<Q>(`${P}/runs`, async (req) => store.listRuns(req.params.org));
+  app.get<Q>(`${P}/run`, async (req) => store.getRun(req.params.org, Number(req.query.id)));
+  app.get<Q>(`${P}/facts`, async (req) => (await model(req.params.org)).facts);
+}

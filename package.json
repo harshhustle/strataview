@@ -1,0 +1,24 @@
+{
+  "name": "strataview",
+  "private": true,
+  "version": "0.1.0",
+  "license": "Apache-2.0",
+  "type": "module",
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "dev:server": "tsx watch packages/server/src/main.ts",
+    "dev:web": "npm run dev -w @strataview/web",
+    "build": "npm run build -w @strataview/web",
+    "start": "tsx packages/server/src/main.ts",
+    "scan": "tsx packages/cli/src/index.ts scan",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "push": "tsx packages/cli/src/index.ts push"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "tsx": "^4.23.16",
+    "typescript": "^5.9.3"
+  }
+}
