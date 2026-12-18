@@ -7,12 +7,14 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { mkdtempSync, cpSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { bindingIndex } from '@strataview/schema';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const { scan } = await import('../../cli/src/scan.ts');
 
-test('crypto in helpers and beans binds to the endpoint whose call chain reaches it', async () => {
+test('Java: crypto in helpers and beans binds to the endpoint whose call chain reaches it', async () => {
   const { bundle } = await scan(path.join(here, 'fixtures', 'crypto-binding'), 'crypto-binding');
   const by = (alg: string) => bundle.crypto_assets.find((a: any) => a.algorithm === alg);
   assert.deepEqual(by('bcrypt')?.bound_to, { kind: 'endpoint', key: 'bind|POST|/api/register' }, 'bean -> endpoint using PasswordEncoder');
@@ -23,6 +25,24 @@ test('crypto in helpers and beans binds to the endpoint whose call chain reaches
   const aes = bundle.crypto_assets.find((a: any) => a.algorithm === 'AES');
   assert.ok(aes, 'AES key generator detected');
   assert.equal(aes.bound_to, undefined, 'bean nobody uses stays unbound');
+});
+
+test('Node: crypto in helpers and required modules binds to the one route reaching it', async () => {
+  // The Node scanner skips paths with a test/ folder, so scan a copy outside packages/server/test.
+  const tmp = mkdtempSync(path.join(tmpdir(), 'sv-bind-'));
+  try {
+    const root = path.join(tmp, 'bind-node');
+    cpSync(path.join(here, 'fixtures', 'crypto-binding-node'), root, { recursive: true });
+    const { bundle } = await scan(root, 'bind-node');
+    const by = (re: RegExp) => bundle.crypto_assets.find((a: any) => re.test(a.name));
+    assert.deepEqual(by(/^PBKDF2/)?.bound_to, { kind: 'endpoint', key: 'bind-node|POST|/api/register' }, 'local helper in the handler module');
+    assert.deepEqual(by(/^JWT/)?.bound_to, { kind: 'endpoint', key: 'bind-node|POST|/api/login' }, 'required module two calls down');
+    const sha = by(/^SHA-256$/);
+    assert.ok(sha, 'SHA-256 detected');
+    assert.equal(sha.bound_to, undefined, 'helper shared by two routes stays unbound');
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
 });
 
 test('bindingIndex: direct handler spans win over call-chain reach', () => {
