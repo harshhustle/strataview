@@ -7,6 +7,7 @@ import { Overview, Services, ServicePage, Endpoints, EndpointPage, DatastorePage
 import { FlowPage } from './flow.tsx';
 import { MapPage } from './map.tsx';
 import { GroupingPage } from './grouping.tsx';
+import { CryptoPage, CryptoAssetPage } from './crypto.tsx';
 import { MembersPage, SignIn, TokensPage, isAdmin, signOut, type Me } from './auth.tsx';
 
 const NAV = [
@@ -14,6 +15,7 @@ const NAV = [
   ['findings', 'Findings'],
   ['services', 'Services'],
   ['endpoints', 'Endpoints'],
+  ['crypto', 'Cryptography'],
   ['map', 'Map'],
   ['grouping', 'Grouping'],
   ['coverage', 'Coverage'],
@@ -57,7 +59,7 @@ function Shell({ me }: { me: Me }) {
   }, []);
 
   const org = r.org;
-  const section = ['service'].includes(r.page) ? 'services' : ['endpoint', 'flow'].includes(r.page) ? 'endpoints' : r.page === 'datastore' ? 'services' : r.page === 'finding' ? 'findings' : r.page;
+  const section = ['service'].includes(r.page) ? 'services' : ['endpoint', 'flow'].includes(r.page) ? 'endpoints' : r.page === 'datastore' ? 'services' : r.page === 'finding' ? 'findings' : r.page === 'crypto-asset' ? 'crypto' : r.page;
   return (
     <div className="flex h-full">
       <aside className="flex w-56 shrink-0 flex-col bg-bedrock text-zinc-300">
@@ -128,6 +130,8 @@ function Page({ org, page, params }: { org: string; page: string; params: URLSea
     case 'endpoints': return <Endpoints org={org} params={params} />;
     case 'endpoint': return <EndpointPage org={org} k={params.get('key')!} />;
     case 'datastore': return <DatastorePage org={org} k={params.get('key')!} />;
+    case 'crypto': return <CryptoPage key={params.toString()} org={org} params={params} />;
+    case 'crypto-asset': return <CryptoAssetPage org={org} k={params.get('key')!} />;
     case 'flow': return <FlowPage org={org} k={params.get('key')!} />;
     case 'map': return <MapPage org={org} focus={params.get('focus')} />;
     case 'grouping': return <GroupingPage org={org} />;

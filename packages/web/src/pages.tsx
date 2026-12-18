@@ -12,6 +12,7 @@ export function findingHref(org: string, f: any) {
     const ep = /@(.+?)->/.exec(f.target_key)?.[1];
     if (ep) return href(org, 'endpoint', { key: ep });
   }
+  if (f.target_type === 'crypto_asset') return href(org, 'crypto-asset', { key: f.target_key });
   if (f.target_type === 'datastore' || f.target_type === 'container') return href(org, 'datastore', { key: f.target_key.split('#')[0] });
   return href(org, 'service', { name: f.service });
 }

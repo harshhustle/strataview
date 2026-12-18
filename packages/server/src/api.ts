@@ -12,6 +12,7 @@ import { highestSensitivity } from './model.ts';
 import { buildFlow, flowDossier } from './flows.ts';
 import { RULES, BUCKETS, isSecurity } from './rules.ts';
 import { toCycloneDx, cryptoRows } from './cbom.ts';
+import { cryptoInventory, cryptoAssetDetail } from './crypto-view.ts';
 import { cbomToBundle } from './cbom-import.ts';
 
 const searchCache = new WeakMap<Model, { type: string; label: string; sub: string; key: string; service: string }[]>();
@@ -349,6 +350,12 @@ export function registerApi(app: FastifyInstance, store: Store, cache: ModelCach
   app.get<Q>(`${P}/facts`, async (req) => (await model(req.params.org)).facts);
   // Cryptography: inventory rows, and the CycloneDX 1.6 CBOM export (?service= narrows both).
   app.get<Q>(`${P}/crypto`, async (req) => cryptoRows(await model(req.params.org), req.query.service || undefined));
+  // Cryptography page: every asset with its key source, binding and open findings; and one asset in detail.
+  app.get<Q>(`${P}/crypto/inventory`, async (req) => cryptoInventory(await model(req.params.org)));
+  app.get<Q>(`${P}/crypto/asset`, async (req, reply) => {
+    const d = cryptoAssetDetail(await model(req.params.org), req.query.key ?? '');
+    return d ?? reply.code(404).send({ error: 'not found' });
+  });
   // CBOM import: converts a CycloneDX CBOM to crypto_assets of one repo's services and ingests it, replacing the same
   // tool's earlier import. convert_only=true returns the bundle without ingesting.
   app.post<Q & { Body: any }>(`${P}/cbom/import`, async (req, reply) => {
