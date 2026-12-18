@@ -8,13 +8,14 @@ import { sensitiveFields } from './model.ts';
 import { buildFlow } from './flows.ts';
 import { explain, type Confidence, type Ctx, type Explanation } from './explain.ts';
 
-export type Bucket = 'authn_authz' | 'resource_authz' | 'data_exposure' | 'transport_secrets' | 'input' | 'lifecycle' | 'coverage';
+export type Bucket = 'authn_authz' | 'resource_authz' | 'data_exposure' | 'transport_secrets' | 'cryptography' | 'input' | 'lifecycle' | 'coverage';
 
 export const BUCKETS: { key: Bucket; label: string; description: string }[] = [
   { key: 'authn_authz', label: 'Authentication & Authorization', description: 'Who may call an endpoint: missing login, missing role or scope checks, and user identity lost between services.' },
   { key: 'resource_authz', label: 'Resource-Level Authorization', description: 'Whether a caller may touch the specific object they asked for (IDOR / BOLA).' },
   { key: 'data_exposure', label: 'Sensitive data exposure', description: 'PII, card data and secrets returned, stored or published without protection.' },
   { key: 'transport_secrets', label: 'Transport & secrets', description: 'Plaintext connections and credentials kept in configuration.' },
+  { key: 'cryptography', label: 'Cryptography', description: 'Broken or weak algorithms, short keys, password storage, JWT verification, TLS settings, predictable secrets and keys in source.' },
   { key: 'input', label: 'Input handling', description: 'Request data accepted without validation.' },
   { key: 'lifecycle', label: 'Architecture & lifecycle', description: 'Dependencies on deprecated or retired services.' },
   { key: 'coverage', label: 'Coverage gaps', description: 'Places the model could not see. Not vulnerabilities; shown on the Coverage page.' },
@@ -39,7 +40,7 @@ export interface Finding {
   cwe: string[];
   confidence: Confidence;
   explanation: Explanation;
-  target_type: 'endpoint' | 'edge' | 'datastore' | 'service';
+  target_type: 'endpoint' | 'edge' | 'datastore' | 'service' | 'crypto_asset';
   target_key: string;
   service: string;
   description: string;
@@ -65,7 +66,119 @@ export const RULES: Record<string, RuleDef> = {
   R12: { title: 'Call to a deprecated or decommissioned service', bucket: 'lifecycle', owasp: 'API9:2023 Improper Inventory Management', cwe: ['CWE-1104'], remediation: 'Migrate the caller before the target is retired.' },
   R13: { title: 'Incomplete extraction coverage', bucket: 'coverage', cwe: [], remediation: 'Re-run extraction; review endpoints the parser found but the extraction did not describe.' },
   R14: { title: 'Unresolved outbound calls', bucket: 'coverage', cwe: [], remediation: 'Add routing facts (env vars, hostnames) or map the host manually.' },
+  R15: { title: 'Broken or risky cryptographic algorithm', bucket: 'cryptography', owasp: 'A02:2021 Cryptographic Failures', cwe: ['CWE-327', 'CWE-328', 'CWE-329'], remediation: 'Use AES-GCM (or ChaCha20-Poly1305) with a random nonce, SHA-256 or better for hashing, and RSA-OAEP for encryption.' },
+  R16: { title: 'Insufficient key size', bucket: 'cryptography', owasp: 'A02:2021 Cryptographic Failures', cwe: ['CWE-326'], remediation: 'Use RSA/DH/DSA keys of at least 2048 bits (3072 for use past 2030), EC curves of at least 224 bits (P-256), and 128-bit or larger symmetric keys.' },
+  R17: { title: 'Weak password storage', bucket: 'cryptography', owasp: 'A02:2021 Cryptographic Failures', cwe: ['CWE-916', 'CWE-759'], remediation: 'Hash passwords with Argon2id, scrypt, bcrypt (cost 10 or more) or PBKDF2 at OWASP iteration counts; never a plain or single-round digest.' },
+  R18: { title: 'JWT not safely verified', bucket: 'cryptography', owasp: 'API2:2023 Broken Authentication', cwe: ['CWE-347', 'CWE-345'], remediation: 'Verify every token signature with an explicit algorithms allow-list and never accept alg "none".' },
+  R19: { title: 'TLS weakened', bucket: 'cryptography', owasp: 'A02:2021 Cryptographic Failures', cwe: ['CWE-295', 'CWE-757'], remediation: 'Keep certificate and hostname verification on and require TLS 1.2 or later.' },
+  R20: { title: 'Predictable randomness for secrets', bucket: 'cryptography', owasp: 'A02:2021 Cryptographic Failures', cwe: ['CWE-338'], remediation: 'Generate tokens, codes and keys with a CSPRNG: SecureRandom in Java, crypto.randomBytes / crypto.randomUUID in Node.' },
+  R21: { title: 'Cryptographic key in source or repository', bucket: 'cryptography', owasp: 'A02:2021 Cryptographic Failures', cwe: ['CWE-321', 'CWE-798'], remediation: 'Load keys from a secret manager or KMS at run time, remove them from the repository and its history, and rotate them.' },
 };
+
+/**
+ * Cryptography thresholds, in one place. Sources:
+ *  - NIST SP 800-131A Rev. 2 (2019), Transitioning the Use of Cryptographic Algorithms and Key Lengths: RSA/DH/DSA
+ *    below 2048 bits, EC below 224 bits, 2-key 3DES, SHA-1 for signatures and SSL / TLS 1.0-1.1 are disallowed.
+ *  - NIST SP 800-57 Part 1 Rev. 5 (2020), Recommendation for Key Management: 112-bit minimum security strength.
+ *  - NIST SP 800-52 Rev. 2: TLS 1.2 minimum.
+ *  - NIST SP 800-131A Rev. 2 section 10: HMAC keys below 112 bits are disallowed. RFC 7518 section 3.2: a JWT HS256/384/512
+ *    key must be at least as long as the hash output (256/384/512 bits).
+ *  - OWASP Password Storage Cheat Sheet (2023+): bcrypt cost >= 10, PBKDF2-HMAC-SHA256 600,000 iterations,
+ *    PBKDF2-HMAC-SHA512 210,000, PBKDF2-HMAC-SHA1 1,300,000.
+ */
+export const CRYPTO_THRESHOLDS = {
+  rsa_min_bits: 2048,
+  dh_min_bits: 2048,
+  dsa_min_bits: 2048,
+  ec_min_bits: 224,
+  symmetric_min_bits: 128,
+  hmac_min_bits: 112,
+  tls_min_version: '1.2',
+  bcrypt_min_cost: 10,
+  pbkdf2_min_iterations: { 'SHA-1': 1_300_000, 'SHA-256': 600_000, 'SHA-512': 210_000, default: 600_000 } as Record<string, number>,
+  broken_ciphers: ['DES', '3DES', 'RC4', 'RC2', 'Blowfish', 'IDEA'],
+  broken_hashes: ['MD2', 'MD4', 'MD5', 'SHA-1', 'RIPEMD-160'],
+  /** Purposes for which a broken hash does not matter. */
+  non_security_purposes: ['non_security', 'id_generation'],
+  weak_random: ['java.util.Random', 'Math.random', 'ThreadLocalRandom', 'RandomStringUtils.random', 'pseudoRandomBytes', 'SplittableRandom'],
+};
+const SEV = ['Info', 'Low', 'Medium', 'High', 'Critical'] as const;
+const raise = (s: Finding['severity'], max: Finding['severity'] = 'High'): Finding['severity'] => SEV[Math.min(SEV.indexOf(s) + 1, SEV.indexOf(max))] ?? s;
+
+/** Why each crypto rule fires for an asset; empty when it does not. Exported for tests and the agent tools. */
+export function cryptoReasons(a: any): Record<string, { severity: Finding['severity']; reasons: string[] }> {
+  const T = CRYPTO_THRESHOLDS;
+  const out: Record<string, { severity: Finding['severity']; reasons: string[] }> = {};
+  const hit = (rule: string, severity: Finding['severity'], reason: string) => {
+    const cur = out[rule];
+    if (!cur) out[rule] = { severity, reasons: [reason] };
+    else {
+      cur.reasons.push(reason);
+      if (SEV.indexOf(severity) > SEV.indexOf(cur.severity)) cur.severity = severity;
+    }
+  };
+  const alg = String(a.algorithm ?? '');
+  const purpose = a.purpose ?? 'Unknown';
+  const nonSec = T.non_security_purposes.includes(purpose);
+  const type = a.asset_type ?? 'algorithm';
+
+  if (type === 'algorithm') {
+    // R15
+    if (T.broken_ciphers.includes(alg)) hit('R15', 'Medium', `${alg} is a broken or deprecated cipher`);
+    if (a.mode === 'ecb' && !T.broken_ciphers.includes(alg) && a.primitive !== 'pke') hit('R15', 'Medium', `ECB mode leaks patterns in the plaintext`);
+    if (a.padding === 'pkcs1v15' && a.primitive === 'pke') hit('R15', 'Medium', 'RSA encryption with PKCS#1 v1.5 padding is open to padding-oracle attacks');
+    if (a.static_iv) hit('R15', 'Medium', 'the IV or nonce is a constant');
+    if (a.primitive === 'hash' && T.broken_hashes.includes(alg) && !nonSec) hit('R15', purpose === 'Unknown' ? 'Low' : purpose === 'password_hash' ? 'High' : 'Medium', `${alg} is not collision resistant${purpose === 'password_hash' ? ' and is far too fast for passwords' : ''}`);
+    if (a.primitive === 'signature' && T.broken_hashes.includes(a.hash ?? '')) hit('R15', 'Medium', `signatures over ${a.hash} can be forged with collisions`);
+    // R16
+    const ks = a.key_size;
+    if (ks != null) {
+      if (alg === 'RSA' && ks < T.rsa_min_bits) hit('R16', ks < 1024 ? 'High' : 'Medium', `RSA-${ks} is below ${T.rsa_min_bits} bits`);
+      if (alg === 'DH' && ks < T.dh_min_bits) hit('R16', ks < 1024 ? 'High' : 'Medium', `DH-${ks} is below ${T.dh_min_bits} bits`);
+      if (alg === 'DSA' && ks < T.dsa_min_bits) hit('R16', ks < 1024 ? 'High' : 'Medium', `DSA-${ks} is below ${T.dsa_min_bits} bits`);
+      if (['EC', 'ECDSA', 'ECDH', 'ECIES'].includes(alg) && ks < T.ec_min_bits) hit('R16', 'Medium', `a ${ks}-bit curve is below ${T.ec_min_bits} bits`);
+      if (['AES', 'ChaCha20', 'ARIA', 'CAMELLIA'].includes(alg) && ks < T.symmetric_min_bits) hit('R16', 'Medium', `${ks}-bit ${alg} key is below ${T.symmetric_min_bits} bits`);
+      if (a.primitive === 'mac') {
+        const jwtBits = /^HS(256|384|512)$/.exec(String(a.jwt?.algorithms?.[0] ?? a.name ?? '').replace(/^JWT /, ''))?.[1];
+        if (ks < T.hmac_min_bits) hit('R16', 'Medium', `a ${ks}-bit HMAC key is below ${T.hmac_min_bits} bits${a.jwt || jwtBits ? ' and can be brute-forced offline from any token' : ''}`);
+        else if (jwtBits && ks < Number(jwtBits)) hit('R16', 'Low', `a ${ks}-bit key is shorter than HS${jwtBits} requires (${jwtBits} bits, RFC 7518)`);
+      }
+    }
+    // R17
+    if (purpose === 'password_hash') {
+      if (alg === 'plaintext') hit('R17', 'High', 'passwords are stored in plain text (no-op encoder)');
+      else if (a.primitive === 'hash' && !T.broken_hashes.includes(alg)) hit('R17', 'High', `a single ${alg || 'hash'} digest is far too fast for password storage${a.iterations ? ` (${a.iterations} iterations)` : ''}`);
+      if (alg === 'bcrypt' && a.cost != null && a.cost < T.bcrypt_min_cost) hit('R17', 'Medium', `bcrypt cost ${a.cost} is below ${T.bcrypt_min_cost}`);
+      if (alg === 'PBKDF2' && a.iterations != null) {
+        const min = T.pbkdf2_min_iterations[a.hash ?? ''] ?? T.pbkdf2_min_iterations.default;
+        if (a.iterations < min) hit('R17', a.iterations < min / 10 ? 'High' : 'Medium', `PBKDF2${a.hash ? `-HMAC-${a.hash}` : ''} with ${a.iterations.toLocaleString('en')} iterations is below ${min.toLocaleString('en')}`);
+      }
+    }
+    // R18
+    const j = a.jwt;
+    if (j || alg === 'none') {
+      if (j?.accepts_none || alg === 'none') hit('R18', 'High', 'tokens with alg "none" (no signature) are accepted');
+      else if (j?.verifies === false) hit('R18', 'High', 'token claims are read without verifying the signature');
+      else if (j?.verifies === true && j.algorithms == null) hit('R18', 'Low', 'verification has no algorithms allow-list');
+    }
+    // R20
+    if (a.primitive === 'drbg' && purpose === 'secret_generation' && T.weak_random.includes(alg)) hit('R20', 'Medium', `${alg} is predictable and is used to make a secret`);
+  }
+  if (type === 'protocol') {
+    if (a.certificate_validation === false) hit('R19', 'High', 'certificate validation is turned off: any certificate is trusted');
+    if (a.hostname_verification === false) hit('R19', 'High', 'hostname verification is turned off');
+    const v = String(a.version ?? '');
+    if (/^(SSL|ssl)|^(2|3)\.0$/.test(v) || a.protocol === 'ssl') hit('R19', 'High', `SSL ${v} is broken`);
+    else if (v === '1.0' || v === '1.1') hit('R19', 'Medium', `TLS ${v} is below TLS ${T.tls_min_version}`);
+  }
+  if (type === 'related-crypto-material') {
+    const m = a.material ?? {};
+    if (m.stored_in === 'literal') hit('R21', 'High', `a ${m.type ?? 'key'} is written in the source code`);
+    else if (m.stored_in === 'repository_file' && m.type === 'private-key') hit('R21', 'High', 'a private key file is committed to the repository');
+    else if (m.stored_in === 'repository_file') hit('R21', 'Low', `a ${m.format ?? ''} keystore is committed to the repository`);
+  }
+  return out;
+}
 
 const isPublic = (v: string) => v === 'Public_Internet' || v === 'Partner_External';
 const unknown = (x: any) => x == null || x === 'Unknown';
@@ -236,6 +349,23 @@ export function runRules(m: Model, triage: Map<string, any>): Finding[] {
         severity: 'High', target_type: 'service', target_key: `${ds.service}#${p.name ?? p.secret_type}`, service: ds.service,
         description: `${ds.service} has a literal default for ${p.name ?? p.secret_type} in configuration.`, citations: (p.citations ?? []).slice(0, 2), related: [],
       }, { svc, secret: p });
+    }
+  }
+
+  // Cryptography (R15-R21): one finding per rule and asset.
+  for (const a of m.crypto.values()) {
+    if (a.status && a.status !== 'active') continue;
+    const bound = a.bound_to?.kind === 'endpoint' ? m.endpoints.get(a.bound_to.key) : null;
+    const exposed = !!bound && isPublic(bound.visibility);
+    for (const [rule, r] of Object.entries(cryptoReasons(a))) {
+      let severity = r.severity;
+      if (exposed && severity !== 'Low') severity = raise(severity, rule === 'R18' ? 'Critical' : 'High');
+      const where = bound ? ` in ${bound.data.method} ${bound.data.path}` : '';
+      add(rule, {
+        severity, target_type: 'crypto_asset', target_key: a.key, service: a.service,
+        description: `${a.service}${where}: ${r.reasons.join('; ')}.`,
+        citations: (a.citations ?? []).slice(0, 3), related: a.bound_to?.key ? [a.bound_to.key] : [],
+      }, { asset: a, reasons: r.reasons, ep: bound ?? undefined, exposed });
     }
   }
 

@@ -11,6 +11,8 @@ import type { ModelCache, Model } from './model.ts';
 import { highestSensitivity } from './model.ts';
 import { buildFlow, flowDossier } from './flows.ts';
 import { RULES, BUCKETS, isSecurity } from './rules.ts';
+import { toCycloneDx, cryptoRows } from './cbom.ts';
+import { cbomToBundle } from './cbom-import.ts';
 
 const searchCache = new WeakMap<Model, { type: string; label: string; sub: string; key: string; service: string }[]>();
 function searchIndex(m: Model) {
@@ -345,4 +347,26 @@ export function registerApi(app: FastifyInstance, store: Store, cache: ModelCach
   app.get<Q>(`${P}/runs`, async (req) => store.listRuns(req.params.org));
   app.get<Q>(`${P}/run`, async (req) => store.getRun(req.params.org, Number(req.query.id)));
   app.get<Q>(`${P}/facts`, async (req) => (await model(req.params.org)).facts);
+  // Cryptography: inventory rows, and the CycloneDX 1.6 CBOM export (?service= narrows both).
+  app.get<Q>(`${P}/crypto`, async (req) => cryptoRows(await model(req.params.org), req.query.service || undefined));
+  // CBOM import: converts a CycloneDX CBOM to crypto_assets of one repo's services and ingests it, replacing the same
+  // tool's earlier import. convert_only=true returns the bundle without ingesting.
+  app.post<Q & { Body: any }>(`${P}/cbom/import`, async (req, reply) => {
+    const q = req.query;
+    if (!q.repo) return reply.code(400).send({ error: 'repo is required (the repo name the services were scanned under)' });
+    const { bundle, stats } = cbomToBundle(req.body, await model(req.params.org), { repo: q.repo, tool: q.tool || undefined, includeTests: q.include_tests === 'true' });
+    if (q.convert_only === 'true') return { stats, bundle };
+    const r = await store.ingest(req.params.org, bundle, { dryRun: q.dry_run === 'true' });
+    if (r.errors) reply.code(400);
+    return { stats, ...r, diff: r.diff.slice(0, 200) };
+  });
+  app.get<Q>(`${P}/cbom`, async (req, reply) => {
+    const format = req.query.format ?? 'cyclonedx-1.6';
+    if (format !== 'cyclonedx-1.6') return reply.code(400).send({ error: `unsupported format "${format}"; use cyclonedx-1.6` });
+    const m = await model(req.params.org);
+    if (req.query.service && !m.services.has(req.query.service)) return reply.code(404).send({ error: `unknown service ${req.query.service}` });
+    reply.header('content-type', 'application/vnd.cyclonedx+json; version=1.6');
+    if (req.query.download === 'true') reply.header('content-disposition', `attachment; filename="${req.params.org}${req.query.service ? `-${req.query.service}` : ''}.cbom.json"`);
+    return toCycloneDx(m, { service: req.query.service || undefined });
+  });
 }

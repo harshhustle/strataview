@@ -178,6 +178,7 @@ export async function scanNode(ctx: Ctx, javaDirs: Set<string>) {
         const handlerNode = resolveFn(args.at(-1)!, m, mods);
         const middleware = args.slice(1, -1).map((a) => a.text.slice(0, 80));
         const ep: any = { key, service: svc, protocol: 'REST', method, path: full, handler: { file: ctx.rel(m.file), symbol: handlerNode?.mod.functions.size ? `${verb} ${raw}` : null }, citations: [cite] };
+        if (handlerNode && handlerNode.mod.file === m.file) Object.assign(ep.handler, { line_start: handlerNode.node.startPosition.row + 1, line_end: handlerNode.node.endPosition.row + 1 });
         const fields = new Map<string, any>();
         const signals = { session: false, cookie: false, authHeader: false, jwtVerify: false, validators: new Set<string>() };
         const steps: any[] = [];

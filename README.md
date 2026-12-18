@@ -42,6 +42,7 @@ were drawn. StrataView builds the model from the code instead, and keeps it curr
 | **Request flows** | End-to-end flow of a request across services and data stores, exportable as a Markdown security dossier. |
 | **Cross-repo linker** | Resolves outbound calls to target endpoints using routing facts: env vars, Spring config, Docker Compose and nginx gateway routes. |
 | **Findings** | Deterministic rules (IDOR/BOLA, missing auth, confused deputy, static secrets…) grouped into categories with OWASP API / CWE tags. Every finding has a stable ID (`SV-12-3`) and its own page explaining the attack scenario, reach path, evidence, confidence and a stack-specific fix. A sortable, filterable table lists them; triage persists across re-scans. |
+| **Cryptography (CBOM)** | A crypto inventory (algorithms, protocols, certificates, key material) tied to the service and, where known, the endpoint, call or store that uses them. Built-in Java and Node.js detectors, CBOM import from CBOMkit and cdxgen, rules R15–R21 and CycloneDX 1.6 CBOM export. |
 | **Coverage** | Shows how much of each service the extraction actually described, so gaps are visible rather than silent. |
 | **Multi-tenant** | Organizations, per-org roles (viewer, editor, admin), OIDC single sign-on and scoped personal access tokens. |
 
@@ -119,6 +120,7 @@ also served as the MCP resource `strataview://docs/extraction`, so any MCP clien
 | `strataview_list_findings` | Findings for a service or category, to check the result |
 | `strataview_get_finding` | One finding by SV id (e.g. `SV-12-3`) with its full explanation |
 | `strataview_get_grouping_context` / `strataview_set_grouping` | Org-wide tier and domain assignment |
+| `strataview_list_crypto_gaps` | Crypto assets whose algorithm, key size, purpose or binding is still `Unknown`, with code locations |
 | `strataview_list_stale` | Agent or human facts whose cited code changed since they were judged: the agent's re-check queue |
 | `strataview_list_repos` | Per repo: remote, tracked branch and the exact commit the model was built from, so the agent reads the same code |
 | `strataview_find_endpoints` | Navigation: where a route is handled, by path, method, service or text, with code location |
@@ -167,6 +169,58 @@ one, find the files a change touches across repositories before it opens code.
 The agent works within fixed rules: every value needs a citation, secret values are never sent, and design
 documents can point it to the code but cannot by themselves mark a control as present.
 
+## Cryptography (CBOM)
+
+A bundle can carry `crypto_assets`: one per algorithm use, protocol setting, certificate or piece of key material.
+Fields follow CycloneDX 1.6 `cryptoProperties` (`asset_type`, `primitive`, `algorithm`, `mode`, `padding`,
+`key_size`, `curve`, `protocol`, `version`, `certificate`, `material`, `library`), plus StrataView context:
+`purpose` (`password_hash`, `token_signing`, `token_verification`, `transport`, `field_encryption`, `integrity`,
+`secret_generation`, `id_generation`, `non_security`, `Unknown`)
+and `bound_to` (`{ kind: "endpoint" | "outbound_call" | "datastore", key }`). Assets ingest, diff, lock and go stale
+like any other entity. An asset with `source: "llm"` or `"human"` is judged as a whole: a later parser or import
+ingest only fills its empty or `Unknown` fields.
+
+```bash
+npx tsx packages/cli/src/index.ts cbom --org default --out cbom.json        # whole org
+npx tsx packages/cli/src/index.ts cbom --service orders-svc                 # one service, to stdout
+```
+
+or `GET /api/v1/orgs/:org/cbom?format=cyclonedx-1.6[&service=]`. The export has one `application` component per
+service, one `cryptographic-asset` per asset with `evidence.occurrences` from its citations (snippets are never
+exported), `library` components that `provide` the assets, and StrataView context as `strataview:` properties.
+`GET /api/v1/orgs/:org/crypto` returns the inventory as rows.
+
+**Detectors.** `scan` finds crypto in Java and Node.js code and config with tree-sitter:
+
+- **Java**: JCA `getInstance` calls (with Java's defaults, so `"AES"` is AES/ECB), key sizes from `initialize`,
+  `SSLContext` versions, trust-all `X509TrustManager`s and hostname verifiers, Spring password encoders, BCrypt,
+  `PBEKeySpec` iterations, static IVs, literal keys in `SecretKeySpec`, jjwt and auth0 java-jwt, and
+  `java.util.Random` when its output reaches a password, token, OTP or similar.
+- **Node.js**: `crypto` (hashes, HMACs, ciphers, static IVs, key pairs, PBKDF2, scrypt), `jsonwebtoken`,
+  `bcrypt`, TLS options (`rejectUnauthorized: false`, old `minVersion`, no-op `checkServerIdentity`) and
+  `Math.random` feeding secrets.
+- **Files**: PEM private keys and certificates, keystores, `server.ssl.enabled-protocols`, `NODE_TLS_REJECT_UNAUTHORIZED=0`.
+
+Algorithm names are resolved through constants, fields and `.properties` values. Each asset is tied to the endpoint
+or outbound call whose code it sits in. Snippets have string literals other than algorithm names replaced with
+`<redacted>`, and test code is skipped. On OWASP Benchmark v1.2 the detectors and rules find every weak cipher,
+weak hash and weak random case with no false positives (CWE-327, 328 and 330: 477 true and 498 false cases).
+
+**Import.** Existing CBOMs from CBOMkit, cdxgen or another CycloneDX 1.6 tool can be imported into one repo's services:
+
+```bash
+npx tsx packages/cli/src/index.ts import-cbom cbom.json --repo keycloak [--include-tests] [--dry-run]
+```
+
+or `POST /api/v1/orgs/:org/cbom/import?repo=keycloak`. Each occurrence is assigned to the service whose folder
+contains the file, test paths are skipped, and the asset gets a purpose guess and a binding like a scanned one.
+Re-importing replaces that tool's earlier import for the repo. Occurrences in folders that belong to no service are
+reported in the result, not imported.
+
+**Agent enrichment.** `strataview_list_crypto_gaps` lists assets whose algorithm, key size, purpose or binding is
+still `Unknown`. The extraction skill tells the agent to read the code, decide (for example, MD5 for an ETag is
+`non_security`, `Random` building a reset token is `secret_generation`), and upsert the fact with a citation.
+
 ## Security rules
 
 Findings are grouped into categories, and each rule is tagged with the matching
@@ -184,11 +238,23 @@ Findings are grouped into categories, and each rule is tagged with the matching
 | Transport & secrets | R06 | Unencrypted transport | CWE-319 |
 | | R10 | Static credentials in configuration | CWE-798 |
 | Input handling | R04 | Request body without input validation | CWE-20 |
+| Cryptography | R15 | Broken or risky algorithm (DES/3DES/RC4, ECB, RSA PKCS#1 v1.5 encryption, static IV, MD5/SHA-1 for security) | CWE-327, CWE-328, CWE-329 |
+| | R16 | Insufficient key size (RSA/DH/DSA < 2048, EC < 224, AES < 128, HMAC < 112 bits) | CWE-326 |
+| | R17 | Weak password storage (plaintext, fast hash, low bcrypt cost or PBKDF2 iterations) | CWE-916, CWE-759 |
+| | R18 | JWT accepts `none`, is decoded without verification, or has no algorithm allow-list | API2 · CWE-347, CWE-345 |
+| | R19 | TLS with certificate or hostname checks off, or SSL / TLS 1.0-1.1 | CWE-295, CWE-757 |
+| | R20 | Non-cryptographic random used for secrets | CWE-338 |
+| | R21 | Key in source or the repository (literal keys, private key files, keystores) | CWE-321, CWE-798 |
 | Architecture & lifecycle | R12 | Call to a deprecated or decommissioned service | API9 · CWE-1104 |
 
 Crown-jewel reachability is not a separate rule: when a public endpoint with R01 or R03 reaches PII, PCI or secret
 data downstream, that path is added to the finding's impact and raises its severity (R01 to Critical, R03 to at
 least High).
+
+Crypto thresholds live in one table (`CRYPTO_THRESHOLDS` in `packages/server/src/rules.ts`) with their sources:
+NIST SP 800-131A Rev. 2, SP 800-57, SP 800-52 Rev. 2, RFC 7518 and the OWASP Password Storage Cheat Sheet.
+A hash with an `Unknown` purpose is reported at Low severity as *Not yet assessed*. A crypto finding on an asset
+tied to a public endpoint is raised one severity level.
 
 Every finding carries a structured explanation built from the model, not a generic sentence:
 
@@ -256,11 +322,17 @@ docs/             Guides
 npm run dev:server     # API with reload
 npm run dev:web        # Vite on :5173, proxies /api and /mcp
 npm run typecheck
+npm test               # node:test suites in packages/*/test
 ```
 
 StrataView has been exercised against open-source reference systems such as
 [TrainTicket](https://github.com/FudanSELab/train-ticket) and
 [Sock Shop](https://github.com/microservices-demo/front-end). Clone them anywhere and point `npm run scan` at them.
+
+The crypto regression test (`packages/server/test/crypto-regression.test.ts`) checks the hand-labeled fixtures in
+`packages/server/test/fixtures/crypto-*` on every run. It also scores
+[OWASP Benchmark](https://github.com/OWASP-Benchmark/BenchmarkJava) when a checkout is at `samples/BenchmarkJava`
+(GPL-2.0, so it is not vendored): `git clone --depth 1 https://github.com/OWASP-Benchmark/BenchmarkJava samples/BenchmarkJava`.
 
 ## Status
 

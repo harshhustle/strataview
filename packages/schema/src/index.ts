@@ -11,6 +11,7 @@
  *   outbound_call  -> "<service>|<file>:<line>"             (any stable string the producer chooses)
  *   datastore      -> "<service>|<engine>|<instance>"
  *   routing_fact   -> "<kind>|<scope>|<key>"
+ *   crypto_asset   -> "<service>|<asset type>|<name>|<file>:<line>"  (any stable string the producer chooses)
  * Enumerations are open: core values are listed in docs, any other string is a custom value.
  */
 import { Type, type Static, type TSchema } from '@sinclair/typebox';
@@ -20,8 +21,9 @@ const OptStr = Type.Optional(Type.Union([Type.String(), Type.Null()]));
 const OptBool = Type.Optional(Type.Union([Type.Boolean(), Type.Null()]));
 const Open = <T extends TSchema>(props: Record<string, T> | any) => Type.Object(props, { additionalProperties: true });
 
-/** Where a judged value came from. Parser output never overwrites llm/human output. */
-export const Source = Type.Union([Type.Literal('parser'), Type.Literal('llm'), Type.Literal('human')]);
+/** Where a judged value came from. Parser output never overwrites llm/human output. `import`: another tool's
+ * output (e.g. a CycloneDX CBOM), same precedence as parser. */
+export const Source = Type.Union([Type.Literal('parser'), Type.Literal('import'), Type.Literal('llm'), Type.Literal('human')]);
 
 export const Citation = Open({
   repo: OptStr,
@@ -225,6 +227,65 @@ export const RoutingFact = Open({
 });
 export type RoutingFact = Static<typeof RoutingFact>;
 
+/**
+ * One cryptographic asset: an algorithm use, a certificate, a protocol configuration or a piece of key material,
+ * attached to the service (and, when known, the endpoint, call or data store) that uses it. Fields map onto
+ * CycloneDX 1.6 `cryptoProperties`, so the CBOM export is a projection. `purpose` and `bound_to` are StrataView's
+ * context and are exported as `strataview:` properties.
+ * A top-level `source` makes the whole asset a judged fact: a lower-precedence ingest only fills its empty fields.
+ */
+export const CryptoAsset = Open({
+  key: Str,
+  service: Str,
+  asset_type: Str, // algorithm | certificate | protocol | related-crypto-material
+  name: OptStr, // display name; derived from algorithm/mode/key size, protocol/version, subject or material type when absent
+  primitive: OptStr, // block-cipher | stream-cipher | hash | mac | signature | pke | kem | kdf | key-agree | drbg | ae | xof | other | unknown
+  algorithm: OptStr, // AES | RSA | ECDSA | SHA-256 | HMAC-SHA256 | bcrypt | ... | Unknown
+  mode: OptStr, // cbc | ecb | gcm | ctr | ccm | cfb | ofb | ...
+  padding: OptStr, // pkcs5 | pkcs7 | pkcs1v15 | oaep | raw | ...
+  key_size: Type.Optional(Type.Union([Type.Integer(), Type.Null()])),
+  curve: OptStr, // P-256 | secp256k1 | Ed25519 | ...
+  crypto_functions: Type.Optional(Type.Array(Str)), // encrypt | decrypt | digest | sign | verify | keygen | keyderive | tag | ...
+  oid: OptStr,
+  hash: OptStr, // digest inside a signature, HMAC or KDF: SHA-1 in SHA1withRSA, SHA-256 in PBKDF2WithHmacSHA256
+  iterations: Type.Optional(Type.Union([Type.Integer(), Type.Null()])), // PBKDF2 iterations
+  cost: Type.Optional(Type.Union([Type.Integer(), Type.Null()])), // bcrypt log rounds, scrypt N, argon2 time cost
+  static_iv: OptBool, // IV or nonce is a constant
+  protocol: OptStr, // tls | ssh | ipsec | ...
+  version: OptStr, // protocol version, e.g. 1.2
+  cipher_suites: Type.Optional(Type.Array(Str)),
+  certificate_validation: OptBool, // false: trust-all manager, rejectUnauthorized: false, ...
+  hostname_verification: OptBool, // false: NoopHostnameVerifier, checkServerIdentity: () => undefined, ...
+  jwt: Type.Optional(
+    Open({
+      verifies: OptBool, // false: decode without verification, parseUnsecured, alg none accepted
+      algorithms: Type.Optional(Type.Union([Type.Array(Str), Type.Null()])), // allow-list given to verify; null = none given
+      accepts_none: OptBool,
+      key_stored_in: OptStr, // literal | env | config | vault | keystore | jwks | Unknown
+    }),
+  ),
+  certificate: Type.Optional(
+    Open({ subject: OptStr, issuer: OptStr, not_before: OptStr, not_after: OptStr, signature_algorithm: OptStr, format: OptStr }),
+  ),
+  material: Type.Optional(
+    Open({
+      type: OptStr, // key | secret-key | private-key | public-key | password | token | salt | initialization-vector | ...
+      size: Type.Optional(Type.Union([Type.Integer(), Type.Null()])),
+      format: OptStr, // PEM | JKS | PKCS12 | raw | ...
+      stored_in: OptStr, // literal | repository_file | env | config | vault | keystore | kms | Unknown
+    }),
+  ),
+  library: OptStr, // javax.crypto | node:crypto | bcrypt | jsonwebtoken | bouncycastle | ...
+  purpose: OptStr, // password_hash | token_signing | token_verification | transport | field_encryption | integrity | secret_generation | id_generation | non_security | Unknown
+  bound_to: Type.Optional(Type.Union([Open({ kind: Str, key: Str }), Type.Null()])), // kind: endpoint | outbound_call | datastore
+  quantum_safe: Type.Optional(Type.Union([Type.Boolean(), Type.Null(), Type.Literal('Unknown')])),
+  source: Type.Optional(Source),
+  tool: OptStr, // for source "import": the tool that produced it (cbomkit, cdxgen, ...)
+  notes: OptStr,
+  citations: Cites,
+});
+export type CryptoAsset = Static<typeof CryptoAsset>;
+
 export const IngestBundle = Open({
   source: Open({
     connector: Str, // mcp_agent | rest_api | ci_cli | manual_ui
@@ -245,6 +306,9 @@ export const IngestBundle = Open({
   outbound_calls: Type.Optional(Type.Array(OutboundCall)),
   datastores: Type.Optional(Type.Array(DataStore)),
   routing_facts: Type.Optional(Type.Array(RoutingFact)),
+  crypto_assets: Type.Optional(Type.Array(CryptoAsset)),
+  /** A CBOM import: crypto_assets of `tool` in services of `repo` that this bundle does not list are removed. */
+  replace_import: Type.Optional(Open({ tool: Str, repo: Str })),
   /** Committed changes since base_commit (scan --since): file names and hunk line ranges only, never content. */
   changes: Type.Optional(
     Open({
@@ -320,3 +384,5 @@ export const DEFAULT_TAXONOMY: Taxonomy = {
 };
 
 export const SENSITIVITY_RANK: Record<string, number> = { Public: 0, Internal: 1, PII: 3, PCI: 4, Secret: 4 };
+
+export * from './crypto.ts';

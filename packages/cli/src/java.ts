@@ -677,7 +677,7 @@ export async function scanJava(ctx: Ctx): Promise<JavaScanResult | null> {
 
   function buildEndpoint(cx: any, cls: JClass, m: JMethod, key: string, method: string, full: string, security: Security | null, mapping: Ann): any {
     const cite = ctx.cite(cls.file, m.node.childForFieldName('name') ? { startPosition: mapping.node.startPosition, endPosition: m.node.childForFieldName('name')!.endPosition, text: mapping.node.text + ' ' + m.name } as any : m.node);
-    const ep: any = { key, service: cx.svc, protocol: 'REST', method, path: full, handler: { file: ctx.rel(cls.file), symbol: `${cls.name}.${m.name}` }, citations: [cite] };
+    const ep: any = { key, service: cx.svc, protocol: 'REST', method, path: full, handler: { file: ctx.rel(cls.file), symbol: `${cls.name}.${m.name}`, line_start: m.node.startPosition.row + 1, line_end: m.node.endPosition.row + 1 }, citations: [cite] };
     // Request schema
     const req: any[] = [];
     let bodyParam: JParam | undefined;

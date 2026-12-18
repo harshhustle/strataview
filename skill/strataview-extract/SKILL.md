@@ -62,11 +62,60 @@ cites everything, but it cannot judge intent. Your job is the judgment, with evi
      `token_exchange`, `mtls_identity`.
    - **Response filtering**: if a handler masks fields before returning, say so in `response_filtering_notes`.
    - **Sensitive fields** the dictionary missed: set `sensitivity` (`PII`, `PCI`, `Secret`, `Credentials`, …) on fields.
+   - **Cryptography**: `strataview_list_crypto_gaps {service}`; see *Cryptography* below.
    - **Missing execution steps**: if a handler does work the parser did not see (a client wrapper, a reflective call),
      add `execution_steps` with citations.
 7. `strataview_upsert` the partial bundle. Then `strataview_list_findings {service}` and spot-check that the findings
    now match what you saw in code. If a finding is wrong because the model is wrong, fix the model; do not argue
    with the finding.
+
+## Cryptography
+
+The parser (or an imported CBOM) finds algorithm uses, TLS settings, JWT handling, password hashing, random
+generators and key material, and fills in what it can read from the call. Your job is the facts it cannot read.
+
+1. `strataview_list_crypto_gaps {service}` lists assets with an `Unknown` algorithm, key size, purpose or binding,
+   with the code locations. Work algorithm and purpose first: they decide the findings (rules R15–R21).
+2. For each row, read the cited lines and follow the data one or two hops:
+   - **algorithm / key size**: resolve the constant, property (`application.yml`, `.properties`, env default) or
+     wrapper method that supplies it. `Cipher.getInstance("AES")` is AES/ECB/PKCS5Padding; Node `createCipheriv`
+     names carry the key size (`aes-256-gcm`).
+   - **purpose**: what the output is used for. `password_hash` (a stored password or credential), `token_signing` /
+     `token_verification` (session or API tokens), `transport` (TLS), `field_encryption` (data at rest),
+     `integrity` (a MAC or signature someone verifies), `secret_generation` (keys, OTPs, reset tokens, session ids),
+     `id_generation` (identifiers that do not need to be secret), `non_security` (ETags, cache keys, checksums,
+     dedup, sharding, test data). MD5 for an ETag is `non_security`; MD5 on a password is `password_hash`.
+     `java.util.Random` that picks a retry jitter is `non_security`; the same call building a reset token is
+     `secret_generation`.
+   - **bound_to**: the endpoint (`{"kind": "endpoint", "key": "svc|POST|/login"}`), outbound call (`"kind": "outbound_call"`)
+     or data store (`"kind": "datastore"`) whose request or data it protects. Leave it out if the asset is shared
+     plumbing used everywhere (a `PasswordEncoder` bean, a shared HTTP client): upsert it with `source: "llm"` and a
+     note saying so, which closes the gap.
+3. Upsert the asset with **the same `key`** the gap row shows, only the fields you resolved, `source: "llm"`, and
+   citations to the lines that decided it (the property line, the caller that stores the hash, the route that
+   returns the token). A wrong parser value counts: correct it with a citation. Leave a field `Unknown` if the code
+   does not settle it.
+4. Assets the parser missed (a custom wrapper, a crypto library it does not know) can be added with a new key
+   `"<service>|<asset_type>|<name>|<file>"`. Fill `asset_type` (`algorithm` | `protocol` | `certificate` |
+   `related-crypto-material`), `primitive`, `algorithm`, `mode`, `padding`, `key_size`, `library` and, as they apply,
+   `iterations`, `cost`, `static_iv`, `certificate_validation`, `hostname_verification`, `jwt` and `material`.
+
+Never send key material, passwords or secrets, not even in a snippet: write `<redacted>` in their place and record
+only where the material lives (`material.stored_in`: `literal`, `repository_file`, `env`, `config`, `keystore`, `kms`, `vault`).
+
+```json
+{
+  "mode": "partial",
+  "crypto_assets": [{
+    "key": "ts-auth-service|algorithm|SHA-256|src/main/java/auth/util/Digest.java",
+    "service": "ts-auth-service", "asset_type": "algorithm", "algorithm": "SHA-256",
+    "purpose": "non_security", "source": "llm",
+    "notes": "Hashes the response body for the ETag header; no secret involved",
+    "citations": [{"repo": "org/repo", "commit_sha": "abc123", "file_path": "src/main/java/auth/web/CacheFilter.java",
+                   "line_start": 41, "line_end": 42, "snippet": "response.setHeader(\"ETag\", Digest.sha256(body));"}]
+  }]
+}
+```
 
 ## Design documents and diagrams
 
@@ -135,6 +184,8 @@ When: first onboarding of an org, or when `strataview_get_grouping_context {only
   }]
 }
 ```
+
+Cryptography goes in `crypto_assets`; see *Cryptography* below.
 
 `strataview://schema/ingest` has the full JSON schema; `strataview_get_org_schema` returns the org's taxonomy
 (trust boundaries, sensitivity tags, consumer types, tiers, domains in use). Unknown enum values are accepted, but prefer the listed ones.
