@@ -1,0 +1,8 @@
+spring:
+  application:
+    name: profile-service
+  data:
+    cassandra:
+      keyspace-name: profiles
+keys:
+  url: http://key-service:8080

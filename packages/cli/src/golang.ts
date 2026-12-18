@@ -15,7 +15,7 @@
  *  - validation: binding / validate struct tags, validator.Struct
  */
 import path from 'node:path';
-import { Ctx, parserFor, read, walkFiles, exists, joinPath, normPath, type Node } from './common.ts';
+import { Ctx, underCall, parserFor, read, walkFiles, exists, joinPath, normPath, type Node } from './common.ts';
 import { Stores, Reacher, emitSteps, constantFacts, unresolvedTopic, authOf, validationOf, engineOf, routePath, newSignals, SQL_RE, AUTH_NAME, type Step, type AuthSignals } from './pack.ts';
 
 const ROUTER_LIBS: [RegExp, string][] = [[/github\.com\/gin-gonic\/gin/, 'gin'], [/github\.com\/labstack\/echo/, 'echo'], [/github\.com\/go-chi\/chi/, 'chi'], [/github\.com\/gorilla\/mux/, 'gorilla/mux'], [/github\.com\/gofiber\/fiber/, 'fiber'], [/github\.com\/julienschmidt\/httprouter/, 'httprouter']];
@@ -769,7 +769,7 @@ export async function scanGo(ctx: Ctx, taken: Set<string>) {
         }
         // Recurse
         const target = resolveCallee(call, gf, fn, recvType);
-        if (target) walk(target.node, target.file, epKey, steps, fields, signals, visiting, depth + 1);
+        if (target) underCall(call, () => walk(target.node, target.file, epKey, steps, fields, signals, visiting, depth + 1));
       }
       visiting.delete(sig);
     }

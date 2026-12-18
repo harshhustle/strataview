@@ -340,6 +340,8 @@ export const Taxonomy = Open({
   /** Field-name regex -> sensitivity tag, applied when a field has no tag. */
   sensitivity_dictionary: Type.Optional(Type.Array(Open({ pattern: Str, tag: Str }))),
   crown_jewel_tags: Type.Optional(Type.Array(Str)),
+  /** What kind of work a service does (crypto, auth, notification…), matched on names, paths, URLs and hosts. */
+  service_categories: Type.Optional(Type.Array(Open({ id: Str, label: Str, pattern: Str, hosts: Type.Optional(Str) }))),
 });
 export interface Taxonomy {
   trust_boundaries: { id: string; label: string; rank: number; color: string; [k: string]: unknown }[];
@@ -348,6 +350,11 @@ export interface Taxonomy {
   assignment_rules?: { pattern: string; trust_boundary?: string | null; consumer_type?: string | null; domain_cluster?: string | null; tier?: string | null }[];
   sensitivity_dictionary?: { pattern: string; tag: string }[];
   crown_jewel_tags?: string[];
+  /**
+   * Kinds of service, first match per kind. `pattern` (case-insensitive regex) is tested on service names, endpoint paths,
+   * outbound URLs and topics; `hosts` on external host names. An endpoint whose crypto encrypts, decrypts or hashes is 'crypto' too.
+   */
+  service_categories?: { id: string; label: string; pattern: string; hosts?: string }[];
   /** Per-domain map settings. depth 1-4: how far you zoom in before the group opens into its services (1 = default).
    * color: one of DOMAIN_COLORS, chosen by a person on the map (absent = automatic). */
   domain_settings?: Record<string, { depth?: number; by?: 'human' | 'llm'; color?: string }>;
@@ -359,6 +366,18 @@ export const DOMAIN_COLORS = ['sky', 'cyan', 'teal', 'mint', 'green', 'forest', 
 
 /** Recommended tiers, in map order. Others are accepted and drawn between Backend and Data. */
 export const TIERS = ['Frontend', 'Gateway / BFF', 'Backend', 'Workers', 'Platform'];
+
+/** Built-in service kinds. An org's taxonomy can replace them; absent means these. */
+export const DEFAULT_SERVICE_CATEGORIES: NonNullable<Taxonomy['service_categories']> = [
+  { id: 'crypto', label: 'Crypto / key management', pattern: '(^|[^a-z])(crypt|encrypt|decrypt|cipher|kms|keystore|key-?(service|manager|mgmt|vault)|hsm|vault|tokeni[sz]|detokeni[sz]|secure-?store)', hosts: 'kms\\.|vault|keyvault|cloudkms|secretsmanager|hsm' },
+  { id: 'auth', label: 'Authentication / identity', pattern: '(^|[^a-z])(auth|oauth|oidc|login|sso|identity|iam|token-?service|sts|saml|jwt)', hosts: 'okta|auth0|cognito|login\\.microsoftonline|accounts\\.google|keycloak|ping(identity|one)' },
+  { id: 'notification', label: 'Notifications (SMS, email, push)', pattern: '(^|[^a-z])(sms|email|mail|notif|push|alert|twilio|sendgrid|otp)', hosts: 'twilio|sendgrid|mailgun|ses\\.|sns\\.|fcm|firebase|pagerduty|slack' },
+  { id: 'payment', label: 'Payments', pattern: '(^|[^a-z])(payment|billing|charge|checkout|card|invoice|refund|stripe|adyen)', hosts: 'stripe|adyen|braintree|paypal|checkout\\.com|razorpay|square' },
+  { id: 'audit', label: 'Audit / change log', pattern: '(^|[^a-z])(audit|change-?set|changelog|ledger|journal|event-?store)' },
+  { id: 'storage', label: 'File / object storage', pattern: '(^|[^a-z])(blob|bucket|upload|file-?(service|store)|document-?(service|store)|s3|storage)', hosts: 's3\\.|blob\\.core|storage\\.googleapis' },
+  { id: 'search', label: 'Search', pattern: '(^|[^a-z])(search|elastic|opensearch|solr|algolia)', hosts: 'algolia|elastic' },
+  { id: 'analytics', label: 'Analytics / tracking', pattern: '(^|[^a-z])(analytic|tracking|telemetry|metric|segment|mixpanel)', hosts: 'segment|mixpanel|amplitude|google-analytics|datadog' },
+];
 
 export const DEFAULT_TAXONOMY: Taxonomy = {
   trust_boundaries: [
@@ -381,6 +400,7 @@ export const DEFAULT_TAXONOMY: Taxonomy = {
     { pattern: '^(email|e_?mail|phone|mobile|phone_?(no|num|number)|ssn|dob|date_?of_?birth|birth_?date|first_?name|last_?name|full_?name|user_?name|contacts_?name|name|address|street|city|zip|postcode|post_?code|document_?(num|number)|id_?card|passport|national_?id|gender|ip_?address)$', tag: 'PII' },
   ],
   crown_jewel_tags: ['PCI', 'Secret', 'PII'],
+  service_categories: DEFAULT_SERVICE_CATEGORIES,
 };
 
 export const SENSITIVITY_RANK: Record<string, number> = { Public: 0, Internal: 1, PII: 3, PCI: 4, Secret: 4 };

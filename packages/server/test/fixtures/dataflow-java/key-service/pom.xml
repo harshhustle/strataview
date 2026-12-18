@@ -1,0 +1,2 @@
+<project><artifactId>key-service</artifactId>
+<dependencies><dependency><artifactId>spring-boot-starter-web</artifactId></dependency></dependencies></project>

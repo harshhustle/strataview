@@ -14,6 +14,8 @@ import { RULES, BUCKETS, isSecurity } from './rules.ts';
 import { toCycloneDx, cryptoRows } from './cbom.ts';
 import { cryptoInventory, cryptoAssetDetail } from './crypto-view.ts';
 import { cbomToBundle } from './cbom-import.ts';
+import { tableRows, tableKey } from './tables.ts';
+import { categoryDefs } from './categories.ts';
 
 const searchCache = new WeakMap<Model, { type: string; label: string; sub: string; key: string; service: string }[]>();
 function searchIndex(m: Model) {
@@ -165,7 +167,19 @@ export function registerApi(app: FastifyInstance, store: Store, cache: ModelCach
     const m = await model(req.params.org);
     const d = m.datastores.get(req.query.key);
     if (!d) return reply.code(404).send({ error: 'not found' });
-    return { data: d, findings: m.findings.filter((f) => f.target_key.startsWith(d.key)) };
+    return {
+      data: d,
+      findings: m.findings.filter((f) => f.target_key.startsWith(d.key)),
+      tables: (d.containers ?? []).map((c: any) => m.tables.get(tableKey(d.engine, c.name))).filter(Boolean),
+    };
+  });
+  app.get<Q>(`${P}/tables`, async (req) => {
+    const q: any = req.query;
+    return tableRows(await model(req.params.org), { container: q.container || undefined, service: q.service || undefined, engine: q.engine || undefined, shared_only: q.shared_only === 'true' || q.shared_only === '1', limit: q.limit ? Number(q.limit) : undefined });
+  });
+  app.get<Q>(`${P}/categories`, async (req) => {
+    const m = await model(req.params.org);
+    return categoryDefs(m).map((d) => ({ id: d.id, label: d.label, services: [...m.services.values()].filter((s) => s.categories.includes(d.id)).map((s) => s.name) }));
   });
   app.get<Q>(`${P}/edges`, async (req) => {
     const m = await model(req.params.org);

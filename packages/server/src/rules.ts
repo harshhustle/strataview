@@ -72,6 +72,7 @@ export const RULES: Record<string, RuleDef> = {
   R18: { title: 'JWT not safely verified', bucket: 'cryptography', owasp: 'API2:2023 Broken Authentication', cwe: ['CWE-347', 'CWE-345'], remediation: 'Verify every token signature with an explicit algorithms allow-list and never accept alg "none".' },
   R19: { title: 'TLS weakened', bucket: 'cryptography', owasp: 'A02:2021 Cryptographic Failures', cwe: ['CWE-295', 'CWE-757'], remediation: 'Keep certificate and hostname verification on and require TLS 1.2 or later.' },
   R20: { title: 'Predictable randomness for secrets', bucket: 'cryptography', owasp: 'A02:2021 Cryptographic Failures', cwe: ['CWE-338'], remediation: 'Generate tokens, codes and keys with a CSPRNG: SecureRandom in Java, crypto.randomBytes / crypto.randomUUID in Node, the secrets module in Python, crypto/rand in Go, RandomNumberGenerator in .NET.' },
+  R22: { title: 'Sensitive data protected only when a header or flag is set', bucket: 'data_exposure', owasp: 'A02:2021 Cryptographic Failures', cwe: ['CWE-311', 'CWE-693'], remediation: 'Protect the data on every path: encrypt unconditionally, or reject the request when the protection cannot run. If a header or flag must choose, make the unprotected path fail closed and test it.' },
   R21: { title: 'Cryptographic key in source or repository', bucket: 'cryptography', owasp: 'A02:2021 Cryptographic Failures', cwe: ['CWE-321', 'CWE-798'], remediation: 'Load keys from a secret manager or KMS at run time, remove them from the repository and its history, and rotate them.' },
 };
 
@@ -408,6 +409,26 @@ export function runRules(m: Model, triage: Map<string, any>): Finding[] {
     f.explanation.impact.push(`Through this endpoint a caller can reach crown-jewel data: ${hits.slice(0, 6).join('; ')}${hits.length > 6 ? '…' : ''}.`);
     const floor = f.rule === 'R01' ? 'Critical' : 'High';
     if (rank[floor] < rank[f.severity]) f.severity = floor;
+  }
+
+  // R22: a crypto step that runs only under a header, flag, config value or request field, with sensitive data
+  // stored or sent on afterwards. Checked from each endpoint that makes such a conditional crypto call.
+  const condCrypto = new Set<string>();
+  for (const e of m.edges) if (e.from_endpoint && e.categories?.includes('crypto') && e.condition?.length) condCrypto.add(e.from_endpoint);
+  for (const key of condCrypto) {
+    const ep = m.endpoints.get(key);
+    if (!ep) continue;
+    const flow = buildFlow(m, key, 6);
+    const exposed = flow.data_protection.filter((t) => t.verdict === 'conditional');
+    if (!exposed.length) continue;
+    const conds = [...new Set(m.edgesByEndpoint.get(key)!.filter((e) => e.categories?.includes('crypto') && e.condition?.length).flatMap((e) => e.condition!.map((c: any) => c.label)))];
+    const stored = exposed.some((t) => t.steps.some((s) => s.carried === 'stored' && s.state === 'conditional'));
+    const worst = exposed.some((t) => t.sensitivity === 'PCI' || t.sensitivity === 'Secret');
+    add('R22', {
+      severity: worst ? 'High' : stored ? 'Medium' : 'Low', target_type: 'endpoint', target_key: key, service: ep.service,
+      description: `${ep.data.method} ${ep.data.path} protects ${exposed.slice(0, 6).map((t) => `${t.field} (${t.sensitivity})`).join(', ')}${exposed.length > 6 ? '…' : ''} ${conds.join(' or ')}; otherwise the data is ${stored ? 'stored' : 'sent on'} in cleartext.`,
+      citations: m.edgesByEndpoint.get(key)!.filter((e) => e.categories?.includes('crypto') && e.condition?.length).flatMap((e) => e.citations ?? []).slice(0, 3), related: [],
+    }, { ep, trails: exposed, conditions: conds });
   }
 
   const order = { Critical: 0, High: 1, Medium: 2, Low: 3, Info: 4 };

@@ -39,7 +39,7 @@ were drawn. StrataView builds the model from the code instead, and keeps it curr
 |---|---|
 | **Estate map** | Zoomable map from tiers (Frontend → Gateway/BFF → Backend → Data) to business domains, services, endpoints and their controls. Click a link to see the calls behind it. |
 | **Endpoint passports** | Per-endpoint view of authentication, authorization, ownership checks, input validation, sensitive fields and execution steps, each with citations. |
-| **Request flows** | End-to-end flow of a request across services and data stores, exportable as a Markdown security dossier. |
+| **Request flows** | End-to-end flow of a request across services, queues and data stores, starting from an HTTP route, a consumer or a scheduled job, exportable as a Markdown security dossier. Each hop shows what kind of service it reaches (crypto, auth, notification, payment…), the header, flag or config value it only runs under, and which other services read the tables it writes. A data protection table follows every sensitive field: cleartext, protected, or protected only under a condition. |
 | **Cross-repo linker** | Resolves outbound calls to target endpoints using routing facts: env vars, Spring config, Docker Compose and nginx gateway routes. |
 | **Findings** | Deterministic rules (IDOR/BOLA, missing auth, confused deputy, static secrets…) grouped into categories with OWASP API / CWE tags. Every finding has a stable ID (`SV-12-3`) and its own page explaining the attack scenario, reach path, evidence, confidence and a stack-specific fix. A sortable, filterable table lists them; triage persists across re-scans. |
 | **Cryptography (CBOM)** | A crypto inventory (algorithms, protocols, certificates, key material) tied to the service and, where known, the endpoint, call or store that uses them. Built-in Java, Node.js, Python, Go and C# detectors, CBOM import from CBOMkit and cdxgen, rules R15–R21 and CycloneDX 1.6 CBOM export. |
@@ -130,6 +130,7 @@ also served as the MCP resource `strataview://docs/extraction`, so any MCP clien
 | `strataview_get_endpoint_context` | Navigation: an endpoint's handler, steps, outbound calls, callers and data access, each with a code location |
 | `strataview_get_flow` | Navigation: a request's end-to-end path across services and data stores, one row per hop |
 | `strataview_find_data_usage` | Navigation: which tables, collections or fields exist where, and which endpoints read or write them |
+| `strataview_list_tables` | Navigation: who writes and who reads each table across services; `shared_only` shows data handed from one flow to another through a database |
 
 ### Branches and commits
 
@@ -246,6 +247,7 @@ Findings are grouped into categories, and each rule is tagged with the matching
 | Sensitive data exposure | R05 | Sensitive fields returned without masking | API3 · CWE-213 |
 | | R09 | Sensitive data stored without field-level encryption | CWE-311, CWE-312 |
 | | R11 | Sensitive data published to a less-trusted consumer | CWE-359 |
+| | R22 | Sensitive data protected only when a header or flag is set | CWE-311, CWE-693 |
 | Transport & secrets | R06 | Unencrypted transport | CWE-319 |
 | | R10 | Static credentials in configuration | CWE-798 |
 | Input handling | R04 | Request body without input validation | CWE-20 |

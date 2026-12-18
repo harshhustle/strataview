@@ -34,6 +34,7 @@ function HopNode({ data }: { data: any }) {
         {h.step_order != null && <span className="mono rounded bg-zinc-100 px-1">#{h.step_order}</span>}
         <span className="truncate">{h.service}</span>
         {h.repeat && <span className="text-zinc-400">(repeat)</span>}
+        {h.categories?.length > 0 && <span className="ml-auto shrink-0 rounded bg-violet-100 px-1 text-violet-800" title="Kind of service">{h.categories.join(' · ')}</span>}
       </div>
       <div className="mono mt-0.5 line-clamp-2 text-[11px] leading-tight">{h.title}</div>
       {h.kind === 'endpoint' && (
@@ -42,13 +43,16 @@ function HopNode({ data }: { data: any }) {
           {h.warnings.length > 0 && <span className="ml-auto text-[10px] font-medium text-red-600">⚠ {h.warnings.length}</span>}
         </div>
       )}
-      {h.kind === 'datastore' && <div className="mt-1 text-[10px] text-fuchsia-700">{h.operation} · at rest: {p.at_rest}</div>}
+      {h.condition?.length > 0 ? (
+        <div className="mt-1 truncate text-[10px] font-medium text-amber-700" title={h.condition.map((c: any) => c.text).join(' and ')}>⎇ {condLabel(h.condition)}</div>
+      ) : h.kind === 'datastore' && <div className="mt-1 text-[10px] text-fuchsia-700">{h.operation} · at rest: {p.at_rest}</div>}
       {h.kind === 'origin' && h.warnings.length > 0 && <div className="mt-1 line-clamp-1 text-[10px] text-amber-700">{h.warnings[0]}</div>}
       <Handle type="source" position={Position.Right} className="!bg-zinc-400" />
     </div>
   );
 }
 const nodeTypes = { hop: HopNode };
+const condLabel = (c: any[]) => c.map((x) => x.label).join(' and ');
 
 export function FlowPage({ org, k }: { org: string; k: string }) {
   const [depth, setDepth] = useState(2);
@@ -188,6 +192,30 @@ export function FlowPage({ org, k }: { org: string; k: string }) {
                 {hop.warnings.map((w: string, i: number) => <div key={i}>⚠ {w}</div>)}
               </div>
             )}
+            {(hop.condition?.length > 0 || hop.categories?.length > 0) && (
+              <div className="grid gap-1 text-[12px]">
+                {hop.categories?.length > 0 && <div><span className="text-zinc-500">Kind of service: </span>{hop.categories.map((c: string) => <span key={c} className="mr-1 rounded bg-violet-100 px-1.5 text-violet-800">{c}</span>)}</div>}
+                {hop.condition?.map((c: any, i: number) => (
+                  <div key={i} className="rounded border border-amber-200 bg-amber-50 px-2 py-1 text-amber-900">
+                    Runs {c.negated ? 'unless' : 'only if'} {c.kind} <span className="mono">{c.name ?? ''}</span> <span className="mono text-amber-700">({c.text})</span>
+                  </div>
+                ))}
+              </div>
+            )}
+            {hop.handoff?.length > 0 && (
+              <Card title={hop.handoff[0].direction === 'read_by' ? 'Read next by' : 'Written by'}>
+                <div className="grid gap-0.5 text-[12px]">
+                  {hop.handoff.map((x: any) => (
+                    <div key={x.endpoint + x.operation} className="flex items-center gap-2">
+                      <span className="text-zinc-500">{x.service}</span>
+                      <a href={href(org, 'flow', { key: x.endpoint })} className="mono truncate text-sky-700 hover:underline">{x.endpoint.split('|').slice(1).join(' ')}</a>
+                      <span className="ml-auto text-zinc-400">{x.operation}</span>
+                    </div>
+                  ))}
+                  <div className="mt-1 text-[11px] text-zinc-500">The same table in another flow: open it to follow the data on.</div>
+                </div>
+              </Card>
+            )}
             <Card title="Control passport">
               <div className="grid grid-cols-[110px_1fr] items-center gap-y-1.5">
                 <span className="text-zinc-500">Transport</span><Ctl kind="transport" v={hop.passport.transport} />
@@ -198,7 +226,7 @@ export function FlowPage({ org, k }: { org: string; k: string }) {
                 <span className="text-zinc-500">At rest</span><Chip t={hop.passport.at_rest === '—' ? 'na' : /Unknown|None/.test(hop.passport.at_rest) ? 'warn' : 'good'}>{hop.passport.at_rest}</Chip>
               </div>
             </Card>
-            <Card title={hop.kind === 'datastore' ? 'Columns touched' : 'Data sent'}><Fields fields={hop.request_fields} /></Card>
+            <Card title={hop.kind === 'datastore' ? 'Columns touched' : 'Data sent'}><Fields fields={hop.kind === 'datastore' ? hop.response_fields : hop.request_fields} /></Card>
             {hop.kind !== 'datastore' && <Card title="Data returned"><Fields fields={hop.response_fields} empty="Not extracted" /></Card>}
           </div>
           <div className="border-t border-zinc-100 p-4">
@@ -209,6 +237,7 @@ export function FlowPage({ org, k }: { org: string; k: string }) {
           </div>
         </aside>
       </div>
+      <ProtectionTable trails={f.data.data_protection ?? []} hops={hops} onSel={setSel} />
       <PassportTable hops={hops} sel={hop.id} onSel={setSel} />
     </div>
   );
@@ -234,6 +263,53 @@ function PassportTable({ hops, sel, onSel }: { hops: any[]; sel: string; onSel: 
                   <td className="max-w-48 px-1"><Ctl kind="authz" v={h.passport.authz} /></td>
                   <td className="px-1"><Ctl kind="validation" v={h.passport.validation} /></td>
                   <td className="px-1 text-zinc-500">{h.passport.at_rest}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+}
+
+const STATE: Record<string, { label: string; t: 'good' | 'warn' | 'bad' | 'na' }> = {
+  protected: { label: 'protected', t: 'good' },
+  likely_protected: { label: 'likely protected', t: 'warn' },
+  conditional: { label: 'conditional', t: 'bad' },
+  cleartext: { label: 'cleartext', t: 'bad' },
+};
+
+/** Each sensitive field, cleartext or protected at every hop that carries or stores it. */
+function ProtectionTable({ trails, hops, onSel }: { trails: any[]; hops: any[]; onSel: (id: string) => void }) {
+  const [open, setOpen] = useState(true);
+  if (!trails.length) return null;
+  const num = new Map(hops.map((h, i) => [h.id, i + 1]));
+  const bad = trails.filter((t) => t.verdict === 'cleartext' || t.verdict === 'conditional').length;
+  return (
+    <div className="border-t border-zinc-200 bg-white">
+      <button onClick={() => setOpen(!open)} className="w-full px-6 py-1.5 text-left text-[12px] text-zinc-600 hover:bg-zinc-50">
+        {open ? '▾' : '▸'} Data protection: {trails.length} sensitive field{trails.length === 1 ? '' : 's'}{bad ? <span className="text-red-600"> · {bad} not always protected</span> : ''}
+      </button>
+      {open && (
+        <div className="max-h-56 overflow-auto px-6 pb-3">
+          <table className="w-full text-left text-[12px]">
+            <thead><tr className="text-[11px] uppercase text-zinc-500">{['Field', 'Tag', 'Verdict', 'At each hop'].map((h) => <th key={h} className="px-1 py-1">{h}</th>)}</tr></thead>
+            <tbody>
+              {trails.map((t) => (
+                <tr key={t.field} className="border-t border-zinc-100 align-top">
+                  <td className="mono px-1 py-1">{t.field}</td>
+                  <td className="px-1 py-1 text-zinc-500">{t.sensitivity}</td>
+                  <td className="px-1 py-1"><Chip t={STATE[t.verdict].t}>{STATE[t.verdict].label}</Chip></td>
+                  <td className="px-1 py-1">
+                    <div className="flex flex-wrap gap-1">
+                      {t.steps.map((s: any) => (
+                        <button key={s.hop + s.carried} onClick={() => onSel(s.hop)} title={s.via ?? ''} className="rounded border border-zinc-200 px-1.5 hover:bg-zinc-50">
+                          #{num.get(s.hop)} {s.carried} <span className={s.state === 'protected' ? 'text-emerald-700' : s.to_crypto ? 'text-zinc-500' : s.state === 'likely_protected' ? 'text-amber-700' : 'text-red-700'}>{s.to_crypto ? 'to crypto' : STATE[s.state].label}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </td>
                 </tr>
               ))}
             </tbody>

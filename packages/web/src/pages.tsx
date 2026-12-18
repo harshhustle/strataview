@@ -397,6 +397,7 @@ export function DatastorePage({ org, k }: { org: string; k: string }) {
                     {acc.length ? acc.map((a: any, i: number) => (
                       <a key={i} href={href(org, 'endpoint', { key: a.endpoint })} className="mono block truncate text-[11px] hover:underline"><span className={a.operation === 'write' ? 'text-amber-700' : 'text-zinc-400'}>{a.operation}</span> {a.endpoint.split('|').slice(1).join(' ')}</a>
                     )) : <div className="text-zinc-400">No endpoint found</div>}
+                    <OtherServices org={org} t={(d.data.tables ?? []).find((t: any) => t.container.toLowerCase() === String(ct.name).toLowerCase())} self={ds.key} />
                   </div>
                 </div>
               </Card>
@@ -426,6 +427,22 @@ export function DatastorePage({ org, k }: { org: string; k: string }) {
           </Card>
         </div>
       </div>
+    </div>
+  );
+}
+
+/** Endpoints of other data stores (other services) that use a table of the same name in the same engine. */
+function OtherServices({ org, t, self }: { org: string; t: any; self: string }) {
+  const uses = t ? [...t.writers.map((u: any) => ({ ...u, w: true })), ...t.readers].filter((u: any) => u.datastore !== self) : [];
+  if (!uses.length) return null;
+  return (
+    <div className="mt-2">
+      <div className="label">Same table in other services</div>
+      {uses.map((u: any, i: number) => (
+        <a key={i} href={href(org, 'endpoint', { key: u.endpoint })} className="mono block truncate text-[11px] hover:underline" title={u.datastore}>
+          <span className={u.w ? 'text-amber-700' : 'text-zinc-400'}>{u.operation}</span> <span className="text-zinc-500">{u.service}</span> {u.endpoint.split('|').slice(1).join(' ')}
+        </a>
+      ))}
     </div>
   );
 }
