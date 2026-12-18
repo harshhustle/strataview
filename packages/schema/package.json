@@ -1,1 +1,1 @@
-{"name":"@strataview/schema","version": "0.3.1","private":true,"type":"module","main":"src/index.ts","dependencies":{"@sinclair/typebox":"^0.34.52"}}
+{"name":"@strataview/schema","version": "0.3.2","private":true,"type":"module","main":"src/index.ts","dependencies":{"@sinclair/typebox":"^0.34.52"}}

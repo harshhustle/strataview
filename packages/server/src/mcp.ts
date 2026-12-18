@@ -155,7 +155,7 @@ function docsPath() {
 const WRITES = new Set(['strataview_upsert', 'strataview_set_grouping']);
 
 function buildServer(org: string, store: Store, cache: ModelCache, role: Role) {
-  const server = new Server({ name: 'strataview', version: '0.3.1' }, { capabilities: { tools: {}, resources: {} } });
+  const server = new Server({ name: 'strataview', version: '0.3.2' }, { capabilities: { tools: {}, resources: {} } });
   const text = (o: any) => ({ content: [{ type: 'text', text: typeof o === 'string' ? o : JSON.stringify(o) }] });
 
   server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: TOOLS as any }));
