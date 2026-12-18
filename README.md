@@ -42,7 +42,7 @@ were drawn. StrataView builds the model from the code instead, and keeps it curr
 | **Request flows** | End-to-end flow of a request across services and data stores, exportable as a Markdown security dossier. |
 | **Cross-repo linker** | Resolves outbound calls to target endpoints using routing facts: env vars, Spring config, Docker Compose and nginx gateway routes. |
 | **Findings** | Deterministic rules (IDOR/BOLA, missing auth, confused deputy, static secrets…) grouped into categories with OWASP API / CWE tags. Every finding has a stable ID (`SV-12-3`) and its own page explaining the attack scenario, reach path, evidence, confidence and a stack-specific fix. A sortable, filterable table lists them; triage persists across re-scans. |
-| **Cryptography (CBOM)** | A crypto inventory (algorithms, protocols, certificates, key material) tied to the service and, where known, the endpoint, call or store that uses them. Built-in Java and Node.js detectors, CBOM import from CBOMkit and cdxgen, rules R15–R21 and CycloneDX 1.6 CBOM export. |
+| **Cryptography (CBOM)** | A crypto inventory (algorithms, protocols, certificates, key material) tied to the service and, where known, the endpoint, call or store that uses them. Built-in Java, Node.js, Python, Go and C# detectors, CBOM import from CBOMkit and cdxgen, rules R15–R21 and CycloneDX 1.6 CBOM export. |
 | **Coverage** | Shows how much of each service the extraction actually described, so gaps are visible rather than silent. |
 | **Multi-tenant** | Organizations, per-org roles (viewer, editor, admin), OIDC single sign-on and scoped personal access tokens. |
 
@@ -69,6 +69,9 @@ were drawn. StrataView builds the model from the code instead, and keeps it curr
 |---|---|
 | Java | Spring Boot / Spring MVC, Spring Security (`HttpSecurity`, `@PreAuthorize`), Bean Validation, RestTemplate / WebClient / Feign, JPA, MongoDB, Redis, Cassandra, Spring Cloud Gateway |
 | Node.js | Express, auth middleware and JWT handling, joi / zod / express-validator, HTTP clients, MySQL / PostgreSQL / MongoDB / Redis, Kafka and RabbitMQ producers |
+| Python | Flask, FastAPI (routers, `Depends`), Django and Django REST framework (urlpatterns, routers, viewsets, permission classes), Pydantic, SQLAlchemy / Django ORM, requests / httpx, MongoDB, Redis, Kafka and RabbitMQ |
+| Go | net/http (Go 1.22 patterns), gin, echo, chi, gorilla/mux, fiber, httprouter; middleware groups, binding / validate tags, database/sql, GORM, pgx, MongoDB, go-redis, Kafka and RabbitMQ |
+| C# | ASP.NET Core controllers and minimal APIs (`MapGroup`, `RequireAuthorization`), JWT / Entra ID / cookie schemes, DataAnnotations and FluentValidation, HttpClient, EF Core, Dapper, MongoDB, StackExchange.Redis, Kafka, RabbitMQ and MassTransit |
 | Infrastructure | Docker Compose, `.env` files, nginx gateway routes |
 
 For other languages, an agent can supply the model directly through the [MCP tools](#agent-extraction-mcp) or the
@@ -190,7 +193,7 @@ service, one `cryptographic-asset` per asset with `evidence.occurrences` from it
 exported), `library` components that `provide` the assets, and StrataView context as `strataview:` properties.
 `GET /api/v1/orgs/:org/crypto` returns the inventory as rows.
 
-**Detectors.** `scan` finds crypto in Java and Node.js code and config with tree-sitter:
+**Detectors.** `scan` finds crypto in Java, Node.js, Python, Go and C# code and config with tree-sitter:
 
 - **Java**: JCA `getInstance` calls (with Java's defaults, so `"AES"` is AES/ECB), key sizes from `initialize`,
   `SSLContext` versions, trust-all `X509TrustManager`s and hostname verifiers, Spring password encoders, BCrypt,
@@ -199,6 +202,14 @@ exported), `library` components that `provide` the assets, and StrataView contex
 - **Node.js**: `crypto` (hashes, HMACs, ciphers, static IVs, key pairs, PBKDF2, scrypt), `jsonwebtoken`,
   `bcrypt`, TLS options (`rejectUnauthorized: false`, old `minVersion`, no-op `checkServerIdentity`) and
   `Math.random` feeding secrets.
+- **Python**: `hashlib`, `hmac`, PyCryptodome and `cryptography` ciphers and keys, PBKDF2, bcrypt, PyJWT
+  (`verify_signature: False`), `verify=False` and unverified SSL contexts, and `random` feeding secrets.
+- **Go**: `crypto/*` hashes, ciphers (ECB via `block.Encrypt`, static IVs and nonces), RSA / ECDSA / Ed25519,
+  `x/crypto` PBKDF2, bcrypt, scrypt and Argon2, golang-jwt (missing `WithValidMethods`, `ParseUnverified`),
+  `tls.Config` and `math/rand` feeding secrets.
+- **C#**: `System.Security.Cryptography` (with .NET defaults, such as CBC and `Rfc2898DeriveBytes`' 1000 SHA-1
+  iterations), BCrypt.Net, ASP.NET Identity hashing, `SymmetricSecurityKey` / `TokenValidationParameters`,
+  certificate callbacks that return `true`, old `SslProtocols`, and `System.Random` feeding secrets.
 - **Files**: PEM private keys and certificates, keystores, `server.ssl.enabled-protocols`, `NODE_TLS_REJECT_UNAUTHORIZED=0`.
 
 Algorithm names are resolved through constants, fields and `.properties` values. Each asset is tied to the endpoint
@@ -263,7 +274,7 @@ Every finding carries a structured explanation built from the model, not a gener
 - **What we found**: the specific facts, each with its citation.
 - **How sure we are**: *Confirmed* (set by a person), *Agent-judged*, *Scanner-detected* or *Not yet assessed*
   (the deciding fact is still `Unknown`).
-- **How to fix**: a fix for the service's stack (Spring or Node.js) where it is known.
+- **How to fix**: a fix for the service's stack (Spring, Node.js, Python, Go or .NET) where it is known.
 
 **Finding IDs.** Each issue (one rule in one service) gets a number, `SV-12`, and each place it occurs gets a
 second number, `SV-12-3`. IDs are stored, so they stay the same across re-scans; new issues and occurrences get
@@ -310,7 +321,7 @@ one organization and a lower role.
 ```
 packages/schema   TypeBox ingest schema and default taxonomy
 packages/server   Fastify API, MCP endpoint, store (merge, locks, revisions), linker, rules, flows
-packages/cli      tree-sitter scanner (Java, Node.js, infrastructure) and push client
+packages/cli      tree-sitter scanner (Java, Node.js, Python, Go, C#, infrastructure) and push client
 packages/web      React UI: map, findings, services, endpoints, flows, coverage, settings
 skill/            Agent extraction skill (also served over MCP)
 docs/             Guides

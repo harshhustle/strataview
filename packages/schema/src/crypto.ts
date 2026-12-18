@@ -140,7 +140,7 @@ export function quantumSafe(algorithm: string | null | undefined, keySize?: numb
 }
 
 /** Algorithms that are not cryptographically secure random generators. */
-export const NON_CSPRNG = new Set(['java.util.Random', 'Math.random', 'ThreadLocalRandom', 'java.util.SplittableRandom', 'RandomStringUtils.random', 'RandomStringUtils.randomAlphanumeric', 'lodash.random', 'uuid.v1']);
+export const NON_CSPRNG = new Set(['java.util.Random', 'Math.random', 'ThreadLocalRandom', 'java.util.SplittableRandom', 'RandomStringUtils.random', 'RandomStringUtils.randomAlphanumeric', 'lodash.random', 'uuid.v1', 'python.random', 'math/rand', 'System.Random']);
 
 const SECRET_WORDS = new Set(['password', 'passwd', 'pwd', 'pass', 'passphrase', 'secret', 'token', 'otp', 'totp', 'hotp', 'nonce', 'salt', 'iv', 'session', 'sid', 'reset', 'remember', 'csrf', 'xsrf', 'apikey', 'key', 'keys', 'credential', 'credentials', 'pin', 'seed', 'verification', 'activation', 'invite', 'magic', 'jti', 'challenge', 'captcha', 'unlock', 'recovery']);
 /** Whether identifiers or text name something secret: split into words (camelCase, snake_case, kebab) and match whole words. */
@@ -249,4 +249,4 @@ export function algorithmName(a: { algorithm?: string | null; key_size?: number 
 }
 
 /** Test code: excluded from CBOM imports and detectors by default. */
-export const isTestPath = (p: string) => /(^|\/)(src\/test|test|tests|__tests__|testsuite|testing|spec|e2e|it|fixtures?)(\/|$)|\.(test|spec)\.[jt]sx?$|Test(s|Case|Util)?\.java$/.test(p);
+export const isTestPath = (p: string) => /(^|\/)(src\/test|test|tests|__tests__|testsuite|testing|spec|e2e|it|fixtures?)(\/|$)|\.(test|spec)\.[jt]sx?$|Test(s|Case|Util)?\.java$|(^|\/)(test_[^/]*|[^/]*_test)\.py$|(^|\/)conftest\.py$|_test\.go$|(^|\/)[^/]*\.(Tests?|UnitTests|IntegrationTests)(\/|$)|Tests?\.cs$/.test(p);

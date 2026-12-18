@@ -1,0 +1,6 @@
+def get_current_user():
+    ...
+
+
+def require_admin():
+    ...

@@ -1,10 +1,13 @@
-/** The scan: Java and Node services, endpoints, calls and datastores, infrastructure routing facts, and crypto assets. */
+/** The scan: Java, Node, Python, Go and C# services, endpoints, calls and datastores, infrastructure routing facts, and crypto assets. */
 import path from 'node:path';
 import { execSync } from 'node:child_process';
 import { Ctx } from './common.ts';
 import { gitChanges, changedServices } from './diff.ts';
 import { scanJava } from './java.ts';
 import { scanNode } from './node.ts';
+import { scanPython } from './python.ts';
+import { scanGo } from './golang.ts';
+import { scanCSharp } from './csharp.ts';
 import { scanCrypto } from './crypto.ts';
 import { scanCompose, scanDotEnv, scanNginx, findNginxServices } from './infra.ts';
 
@@ -62,6 +65,13 @@ export async function scan(root: string, repoName?: string, branchName?: string,
   merge(java);
   const node = await scanNode(ctx, new Set(bundle.services.map((s: any) => path.resolve(root, s.repo_path))));
   merge(node);
+  const taken = () => new Set<string>(bundle.services.map((s: any) => path.resolve(root, s.repo_path)));
+  const py = await scanPython(ctx, taken());
+  merge(py);
+  const go = await scanGo(ctx, taken());
+  merge(go);
+  const cs = await scanCSharp(ctx, taken());
+  merge(cs);
 
   // nginx-based edge services (e.g. a UI container that proxies /api to a gateway)
   const known = new Set<string>(bundle.services.map((s: any) => s.name));
@@ -77,10 +87,12 @@ export async function scan(root: string, repoName?: string, branchName?: string,
   // Cryptography (CBOM): detectors run over every service folder once endpoints and calls are known, so uses bind.
   merge(await scanCrypto(ctx, bundle.services, bundle.endpoints, bundle.outbound_calls, {
     reach: {
-      methods: [...(java?.reach.methods ?? []), ...(node?.reach.methods ?? [])],
+      methods: [java, node, py, go, cs].flatMap((p) => p?.reach.methods ?? []),
       beans: java?.reach.beans ?? [],
       type_uses: java?.reach.type_uses ?? {},
     },
+    // Folders whose code belongs to a service without sitting under it (C# class libraries a web project references).
+    extraDirs: cs?.library_dirs ?? [],
   }));
   bundle.routing_facts.push(...scanCompose(ctx, known));
   bundle.routing_facts.push(...scanDotEnv(ctx, root, null));

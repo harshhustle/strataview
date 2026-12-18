@@ -8,7 +8,7 @@ const require = createRequire(import.meta.url);
 let inited = false;
 const langs = new Map<string, Parser.Language>();
 
-export async function parserFor(lang: 'java' | 'javascript' | 'typescript' | 'tsx'): Promise<Parser> {
+export async function parserFor(lang: 'java' | 'javascript' | 'typescript' | 'tsx' | 'python' | 'go' | 'c_sharp'): Promise<Parser> {
   if (!inited) {
     await Parser.init();
     inited = true;
