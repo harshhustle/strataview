@@ -67,7 +67,7 @@ async function runFixture(name: string, org: string, extra?: (root: string) => s
   const m = await cache.get(org);
   const got = new Map<string, any>();
   for (const f of m.findings.filter((f: any) => CRYPTO_RULES.has(f.rule))) for (const c of f.citations) got.set(`${c.file_path}:${c.line_start}:${f.rule}`, f);
-  const want = new Set([...expectations(root, walkRel(root).filter((f) => /\.(js|java|properties)$/.test(f))), ...extraExpect]);
+  const want = new Set([...expectations(root, walkRel(root).filter((f) => /\.(js|java|properties|py|go|cs)$/.test(f))), ...extraExpect]);
   const missed = [...want].filter((k) => !got.has(k));
   // A finding is a false positive when none of its citations is expected.
   const fps = m.findings.filter((f: any) => CRYPTO_RULES.has(f.rule) && !f.citations.some((c: any) => want.has(`${c.file_path}:${c.line_start}:${f.rule}`)));
@@ -103,6 +103,29 @@ test('Java regression set: every labeled case found, no false positives', async 
   assert.deepEqual(otp?.bound_to, { kind: 'endpoint', key: 'shop|POST|/api/otp' });
   assert.ok(!JSON.stringify(bundle.crypto_assets).includes('change-me-please'));
 });
+
+for (const [name, lang, min, random, bound] of [
+  ['crypto-python', 'python', 14, 'python.random', 'Python'],
+  ['crypto-go', 'go', 13, 'math/rand', 'Go'],
+  ['crypto-csharp', 'csharp', 12, 'System.Random', 'C#'],
+] as const) {
+  test(`${bound} regression set: every labeled case found, no false positives, fixes in ${lang}`, async () => {
+    const { want, missed, fps, m, bundle } = await runFixture(name, `reg-${lang}`);
+    assert.ok(want.size >= min, `labeled cases: ${want.size}`);
+    assert.deepEqual(missed, [], `missed: ${missed.join(', ')}`);
+    assert.deepEqual(fps.map((f: any) => `${f.rule} ${f.target_key}`), []);
+    // A weak generator only counts when it makes a secret; the jitter / shuffle uses are not in the inventory.
+    assert.equal(bundle.crypto_assets.filter((a: any) => a.algorithm === random).length, 1);
+    // ETag hashes are non-security: in the inventory, no finding.
+    assert.ok([...m.crypto.values()].some((a: any) => /^(MD5|SHA-1)$/.test(a.algorithm) && a.purpose === 'non_security'));
+    for (const f of m.findings.filter((f: any) => CRYPTO_RULES.has(f.rule))) {
+      assert.equal(f.explanation.fix.lang, lang, `${f.id} fix is in ${lang}`);
+      assert.ok(f.explanation.fix.snippet, f.id);
+    }
+    const text = JSON.stringify(bundle.crypto_assets);
+    for (const secret of ['0123456789abcdef', 'hard-coded-jwt-secret', 'hardcoded-jwt-secret', 'this-is-a-hardcoded-signing-key', 'webhook-signing-key', '8bytekey', 'django-insecure']) assert.ok(!text.includes(secret), `snippet leaks ${secret}`);
+  });
+}
 
 test('every crypto finding explains itself with a fix', async () => {
   const m = await cache.get('reg-java');

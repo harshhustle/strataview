@@ -53,8 +53,100 @@ function confidenceOf(value: any, source: string | null | undefined, what: strin
 const stack = (m: Model, service: string) => {
   const d = m.services.get(service)?.data ?? {};
   const s = `${d.framework ?? ''} ${d.language ?? ''}`;
-  return /spring|java|kotlin/i.test(s) ? 'spring' : /express|node|javascript|typescript|nest|koa|fastify/i.test(s) ? 'node' : 'other';
+  return /spring|java|kotlin/i.test(s) ? 'spring'
+    : /flask|django|fastapi|starlette|python/i.test(s) ? 'python'
+      : /asp\.net|c#|csharp|\.net\b/i.test(s) ? 'dotnet'
+        : /\bgo\b|golang|\bgin\b|\becho\b|\bchi\b|fiber|gorilla|net\/http/i.test(s) ? 'go'
+          : /express|node|javascript|typescript|nest|koa|fastify/i.test(s) ? 'node' : 'other';
 };
+type Snip = { summary: string; lang: string; snippet: string };
+const route = (p: string, st: string) => (st === 'go' || st === 'dotnet' ? p : p.replace(/\{([^}]+)\}/g, '<$1>'));
+/** Fix snippets for Python, Go and .NET services (Spring and Node snippets live with each rule). */
+function stackFix(rule: string, st: string, ctx: Ctx): Snip | null {
+  const d = ctx.ep?.data;
+  const verb = (d?.method ?? 'GET').toLowerCase();
+  const p = d?.path ?? '/';
+  const fn = d?.handler?.symbol?.split('.').pop() ?? 'handler';
+  const admin = /admin/i.test(p);
+  const S = (summary: string, py: string, go: string, cs: string): Snip => (st === 'python' ? { summary, lang: 'python', snippet: py } : st === 'go' ? { summary, lang: 'go', snippet: go } : { summary, lang: 'csharp', snippet: cs });
+  switch (rule) {
+    case 'R01':
+      return S('Require an authenticated user for this route, or document why it is intentionally anonymous.',
+        `@app.${verb}("${route(p, st)}")\n@login_required  # FastAPI: def ${fn}(user = Depends(get_current_user))\ndef ${fn}(...): ...`,
+        `api := r.Group("/", authMiddleware)\napi.${d?.method ?? 'GET'}("${p.replace(/\{([^}]+)\}/g, ':$1')}", ${fn})`,
+        `[Authorize]\n[Http${(d?.method ?? 'GET').charAt(0)}${(d?.method ?? 'GET').slice(1).toLowerCase()}("${p}")]\npublic IActionResult ${fn}(...)  // minimal API: .RequireAuthorization()`);
+    case 'R02':
+      return S('Check a role, scope or policy that fits the operation.',
+        `@app.${verb}("${route(p, st)}")\n@roles_required("${admin ? 'admin' : 'user'}")  # DRF: permission_classes = [IsAdminUser]\ndef ${fn}(...): ...`,
+        `r.${d?.method ?? 'GET'}("${p.replace(/\{([^}]+)\}/g, ':$1')}", authMiddleware, requireRole("${admin ? 'admin' : 'user'}"), ${fn})`,
+        `[Authorize(Roles = "${admin ? 'Admin' : 'User'}")] // or [Authorize(Policy = "...")]\npublic IActionResult ${fn}(...)`);
+    case 'R03': {
+      const id = ctx.idParams?.[0] ?? 'id';
+      const ent = entityOf(id);
+      return S(`After loading the ${ent}, check that it belongs to the caller (or their tenant). Return 404 rather than 403 so ids can't be probed.`,
+        `${ent} = repo.get(${id})\nif ${ent} is None or ${ent}.user_id != current_user.id:\n    abort(404)`,
+        `${ent}, err := repo.Find(ctx, ${id})\nif err != nil || ${ent}.UserID != currentUser(c).ID {\n\tc.AbortWithStatus(http.StatusNotFound)\n\treturn\n}`,
+        `var ${ent} = await db.Set<Entity>().FindAsync(${id});\nif (${ent} is null || ${ent}.UserId != User.FindFirstValue(ClaimTypes.NameIdentifier)) return NotFound();`);
+    }
+    case 'R04': {
+      const fs = (d?.request_schema ?? []).filter((f: any) => (f.location ?? 'body') === 'body').map((f: any) => f.name);
+      const f0 = fs[0] ?? 'field';
+      return S('Validate the body against a schema with explicit constraints, and reject unknown fields.',
+        `class Body(BaseModel):  # pydantic; Django: a DRF Serializer\n    model_config = ConfigDict(extra="forbid")\n    ${f0}: constr(max_length=64)`,
+        `type Body struct {\n\t${f0.charAt(0).toUpperCase() + f0.slice(1)} string \`json:"${f0}" binding:"required,max=64"\`\n}\nif err := c.ShouldBindJSON(&body); err != nil { c.AbortWithStatus(400); return }`,
+        `public record Body([Required, MaxLength(64)] string ${f0.charAt(0).toUpperCase() + f0.slice(1)});\n// [ApiController] returns 400 when validation fails`);
+    }
+    case 'R05':
+      return S('Return an explicit allow-list of fields instead of the whole object.',
+        `class View(BaseModel):  # response_model=View\n    id: int  # leave out: ${(ctx.leaked ?? []).slice(0, 3).map((l) => l.path).join(', ')}`,
+        `type view struct {\n\tID int \`json:"id"\` // leave out: ${(ctx.leaked ?? []).slice(0, 3).map((l) => l.path).join(', ')}\n}`,
+        `public record View(int Id); // leave out: ${(ctx.leaked ?? []).slice(0, 3).map((l) => l.path).join(', ')}\nreturn Ok(new View(entity.Id));`);
+    case 'R07':
+      return S("Forward the user's token (or exchange it for a downstream token) so the target can authorize per user.",
+        `requests.get(url, headers={"Authorization": request.headers["Authorization"]})`,
+        `req, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)\nreq.Header.Set("Authorization", c.GetHeader("Authorization"))`,
+        `var token = await HttpContext.GetTokenAsync("access_token");\n_http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);`);
+    case 'R09':
+      return S('Encrypt these fields in the application, and hash passwords with a slow hash.',
+        `from cryptography.fernet import Fernet\nrow.field = Fernet(os.environ["FIELD_KEY"]).encrypt(value.encode())`,
+        `aead, _ := cipher.NewGCM(block) // key from KMS\nnonce := make([]byte, aead.NonceSize()); rand.Read(nonce)\nrow.Field = aead.Seal(nonce, nonce, []byte(value), nil)`,
+        `var protector = provider.CreateProtector("fields"); // IDataProtectionProvider\nentity.Field = protector.Protect(value);`);
+    case 'R10':
+      return S('Read the value from a secret manager or an injected secret, and fail at start-up if it is missing.',
+        `password = os.environ["DB_PASSWORD"]  # no default`,
+        `password, ok := os.LookupEnv("DB_PASSWORD")\nif !ok { log.Fatal("DB_PASSWORD not set") }`,
+        `// appsettings.json: no password; set ConnectionStrings__Default from Key Vault / user-secrets\nbuilder.Configuration.AddAzureKeyVault(vaultUri, new DefaultAzureCredential());`);
+  }
+  return null;
+}
+/** Crypto fix snippets for Python, Go and .NET, by rule and asset. */
+function cryptoStackFix(rule: string, st: string, a: any): Snip | null {
+  const S = (summary: string, py: string, go: string, cs: string): Snip => (st === 'python' ? { summary, lang: 'python', snippet: py } : st === 'go' ? { summary, lang: 'go', snippet: go } : { summary, lang: 'csharp', snippet: cs });
+  const pw = a.purpose === 'password_hash';
+  switch (rule) {
+    case 'R15':
+      if (a.primitive === 'hash' && pw) return S('Hash passwords with a slow, salted algorithm.', 'from argon2 import PasswordHasher\nhash = PasswordHasher().hash(password)  # or bcrypt.hashpw(pw, bcrypt.gensalt(12))', 'hash, err := bcrypt.GenerateFromPassword([]byte(password), 12) // or argon2.IDKey', 'var hash = new PasswordHasher<User>().HashPassword(user, password); // PBKDF2-SHA512, 100k iterations');
+      if (a.primitive === 'hash') return S(`Replace ${a.algorithm} with SHA-256 or SHA-3.`, 'hashlib.sha256(data).hexdigest()', 'sum := sha256.Sum256(data)', 'var digest = SHA256.HashData(data);');
+      if (a.primitive === 'signature') return S('Sign with SHA-256 or better.', 'key.sign(data, padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=padding.PSS.MAX_LENGTH), hashes.SHA256())', 'h := sha256.Sum256(data)\nsig, err := rsa.SignPSS(rand.Reader, key, crypto.SHA256, h[:], nil)', 'var sig = rsa.SignData(data, HashAlgorithmName.SHA256, RSASignaturePadding.Pss);');
+      if (a.padding === 'pkcs1v15' && a.primitive === 'pke') return S('Encrypt with RSA-OAEP, or use hybrid encryption.', 'public_key.encrypt(data, padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None))', 'ct, err := rsa.EncryptOAEP(sha256.New(), rand.Reader, pub, data, nil)', 'var ct = rsa.Encrypt(data, RSAEncryptionPadding.OaepSHA256);');
+      return S('Use AES-GCM with a fresh random 12-byte nonce for every message.', 'from cryptography.hazmat.primitives.ciphers.aead import AESGCM\nnonce = os.urandom(12)\nct = AESGCM(key).encrypt(nonce, data, None)', 'aead, _ := cipher.NewGCM(block)\nnonce := make([]byte, aead.NonceSize())\nrand.Read(nonce)\nct := aead.Seal(nonce, nonce, data, nil)', 'var nonce = RandomNumberGenerator.GetBytes(12);\nusing var gcm = new AesGcm(key, 16);\ngcm.Encrypt(nonce, data, ct, tag);');
+    case 'R16':
+      if (a.primitive === 'mac') return S('Use a random key at least as long as the hash output (32 bytes for HS256), kept outside the code.', 'key = base64.b64decode(os.environ["JWT_SECRET"])  # secrets.token_bytes(32)', 'key, _ := base64.StdEncoding.DecodeString(os.Getenv("JWT_SECRET")) // 32 random bytes', 'var key = Convert.FromBase64String(builder.Configuration["Jwt:Key"]!); // RandomNumberGenerator.GetBytes(32)');
+      return S('Generate longer keys.', 'rsa.generate_private_key(public_exponent=65537, key_size=3072)', 'key, err := rsa.GenerateKey(rand.Reader, 3072)', 'using var rsa = RSA.Create(3072);');
+    case 'R17':
+      return S('Use a slow, salted password hash with current parameters.', 'from argon2 import PasswordHasher\nhash = PasswordHasher().hash(password)  # Django: PASSWORD_HASHERS = ["...Argon2PasswordHasher", ...]', 'hash, err := bcrypt.GenerateFromPassword([]byte(password), 12)\n// PBKDF2: pbkdf2.Key(pw, salt, 600000, 32, sha256.New)', 'var hash = Rfc2898DeriveBytes.Pbkdf2(password, salt, 600_000, HashAlgorithmName.SHA256, 32);\n// Identity: options.IterationCount = 600_000');
+    case 'R18':
+      return S('Verify the signature with a fixed algorithm list.', 'claims = jwt.decode(token, key, algorithms=["RS256"])', 'tok, err := jwt.Parse(s, keyFunc, jwt.WithValidMethods([]string{"RS256"}))', 'new TokenValidationParameters { ValidateIssuerSigningKey = true, IssuerSigningKey = key, ValidAlgorithms = new[] { SecurityAlgorithms.RsaSha256 } }');
+    case 'R19':
+      if (a.certificate_validation === false || a.hostname_verification === false) return S('Remove the trust-all code; trust a specific CA if the server uses a private one.', 'requests.get(url, verify="/etc/ssl/private-ca.pem")  # never verify=False', 'pool := x509.NewCertPool()\npool.AppendCertsFromPEM(caPEM)\ncfg := &tls.Config{RootCAs: pool} // no InsecureSkipVerify', '// remove ServerCertificateCustomValidationCallback; for a private CA install it in the trust store\n// or check chain.ChainPolicy.CustomTrustStore');
+      return S('Require TLS 1.2 or later.', 'ctx = ssl.create_default_context()\nctx.minimum_version = ssl.TLSVersion.TLSv1_2', 'cfg := &tls.Config{MinVersion: tls.VersionTLS12}', '// leave SslProtocols at None (OS default) or set SslProtocols.Tls12 | SslProtocols.Tls13');
+    case 'R20':
+      return S('Use a cryptographically secure generator.', 'token = secrets.token_urlsafe(32)', 'b := make([]byte, 32)\nif _, err := rand.Read(b); err != nil { ... } // crypto/rand', 'var token = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));');
+    case 'R21':
+      return S('Load the key at run time from a secret manager or KMS, then rotate it.', 'key = os.environ["JWT_SECRET"]  # injected from Vault / a K8s secret, no default', 'key := []byte(os.Getenv("JWT_SECRET")) // fail at start-up if empty', 'var key = builder.Configuration["Jwt:Key"] ?? throw new InvalidOperationException("Jwt:Key not set"); // Key Vault / user-secrets');
+  }
+  return null;
+}
 
 /** Entity name from an id parameter: orderId -> order, user_id -> user. */
 const entityOf = (p: string) => p.replace(/(_?id|Id|_?number|No)$/i, '') || 'resource';
@@ -145,7 +237,7 @@ function explainCrypto(m: Model, rule: string, ctx: Ctx, ex: Explanation, st: st
 
   const spring = st === 'spring';
   const node = st === 'node';
-  const fix = (summary: string, j?: string, n?: string) => (ex.fix = spring && j ? { summary, lang: 'java', snippet: j } : node && n ? { summary, lang: 'js', snippet: n } : { summary });
+  const fix = (summary: string, j?: string, n?: string) => (ex.fix = spring && j ? { summary, lang: 'java', snippet: j } : node && n ? { summary, lang: 'js', snippet: n } : (st === 'python' || st === 'go' || st === 'dotnet') && cryptoStackFix(rule, st, a) ? cryptoStackFix(rule, st, a)! : { summary });
   switch (rule) {
     case 'R15':
       if (a.primitive === 'hash') {
@@ -433,6 +525,7 @@ export function explain(m: Model, rule: string, ctx: Ctx, generic: string): { co
       break;
     }
   }
+  if ((st === 'python' || st === 'go' || st === 'dotnet') && !/^R1[5-9]$|^R2[01]$/.test(rule)) ex.fix = stackFix(rule, st, ctx) ?? ex.fix;
   ex.confidence_reason = conf.reason;
   // Show each piece of evidence once: a later fact that cites the same lines keeps its text but drops the citation.
   const seen = new Set<string>();

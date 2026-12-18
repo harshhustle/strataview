@@ -71,7 +71,7 @@ export const RULES: Record<string, RuleDef> = {
   R17: { title: 'Weak password storage', bucket: 'cryptography', owasp: 'A02:2021 Cryptographic Failures', cwe: ['CWE-916', 'CWE-759'], remediation: 'Hash passwords with Argon2id, scrypt, bcrypt (cost 10 or more) or PBKDF2 at OWASP iteration counts; never a plain or single-round digest.' },
   R18: { title: 'JWT not safely verified', bucket: 'cryptography', owasp: 'API2:2023 Broken Authentication', cwe: ['CWE-347', 'CWE-345'], remediation: 'Verify every token signature with an explicit algorithms allow-list and never accept alg "none".' },
   R19: { title: 'TLS weakened', bucket: 'cryptography', owasp: 'A02:2021 Cryptographic Failures', cwe: ['CWE-295', 'CWE-757'], remediation: 'Keep certificate and hostname verification on and require TLS 1.2 or later.' },
-  R20: { title: 'Predictable randomness for secrets', bucket: 'cryptography', owasp: 'A02:2021 Cryptographic Failures', cwe: ['CWE-338'], remediation: 'Generate tokens, codes and keys with a CSPRNG: SecureRandom in Java, crypto.randomBytes / crypto.randomUUID in Node.' },
+  R20: { title: 'Predictable randomness for secrets', bucket: 'cryptography', owasp: 'A02:2021 Cryptographic Failures', cwe: ['CWE-338'], remediation: 'Generate tokens, codes and keys with a CSPRNG: SecureRandom in Java, crypto.randomBytes / crypto.randomUUID in Node, the secrets module in Python, crypto/rand in Go, RandomNumberGenerator in .NET.' },
   R21: { title: 'Cryptographic key in source or repository', bucket: 'cryptography', owasp: 'A02:2021 Cryptographic Failures', cwe: ['CWE-321', 'CWE-798'], remediation: 'Load keys from a secret manager or KMS at run time, remove them from the repository and its history, and rotate them.' },
 };
 
@@ -100,7 +100,7 @@ export const CRYPTO_THRESHOLDS = {
   broken_hashes: ['MD2', 'MD4', 'MD5', 'SHA-1', 'RIPEMD-160'],
   /** Purposes for which a broken hash does not matter. */
   non_security_purposes: ['non_security', 'id_generation'],
-  weak_random: ['java.util.Random', 'Math.random', 'ThreadLocalRandom', 'RandomStringUtils.random', 'pseudoRandomBytes', 'SplittableRandom'],
+  weak_random: ['java.util.Random', 'Math.random', 'ThreadLocalRandom', 'RandomStringUtils.random', 'pseudoRandomBytes', 'SplittableRandom', 'python.random', 'math/rand', 'System.Random'],
 };
 const SEV = ['Info', 'Low', 'Medium', 'High', 'Critical'] as const;
 const raise = (s: Finding['severity'], max: Finding['severity'] = 'High'): Finding['severity'] => SEV[Math.min(SEV.indexOf(s) + 1, SEV.indexOf(max))] ?? s;
