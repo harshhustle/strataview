@@ -58,7 +58,8 @@ export async function scan(root: string, repoName?: string, branchName?: string,
     for (const k of ['services', 'endpoints', 'outbound_calls', 'datastores', 'routing_facts', 'crypto_assets']) bundle[k].push(...(r[k] ?? []));
     Object.assign(stats, r.stats ?? {});
   };
-  merge(await scanJava(ctx));
+  const java = await scanJava(ctx);
+  merge(java);
   merge(await scanNode(ctx, new Set(bundle.services.map((s: any) => path.resolve(root, s.repo_path)))));
 
   // nginx-based edge services (e.g. a UI container that proxies /api to a gateway)
@@ -73,7 +74,7 @@ export async function scan(root: string, repoName?: string, branchName?: string,
     bundle.routing_facts.push(...scanNginx(ctx, n.file, name));
   }
   // Cryptography (CBOM): detectors run over every service folder once endpoints and calls are known, so uses bind.
-  merge(await scanCrypto(ctx, bundle.services, bundle.endpoints, bundle.outbound_calls));
+  merge(await scanCrypto(ctx, bundle.services, bundle.endpoints, bundle.outbound_calls, { reach: java?.reach }));
   bundle.routing_facts.push(...scanCompose(ctx, known));
   bundle.routing_facts.push(...scanDotEnv(ctx, root, null));
   // de-duplicate facts by key

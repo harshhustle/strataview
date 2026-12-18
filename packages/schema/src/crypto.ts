@@ -170,10 +170,26 @@ export interface BindTarget { kind: 'endpoint' | 'outbound_call'; key: string }
 interface Span { file: string; start: number; end: number; target: BindTarget }
 
 /**
+ * What the language pack saw while following each endpoint's call chain (handler -> service -> helper ...):
+ *  - methods: every method a chain reached, with the endpoints whose chains reach it;
+ *  - beans: @Bean factory methods and the type they provide;
+ *  - type_uses: per type, the endpoints whose chains call a method on a value of that type.
+ * Lets a crypto use in a helper method or a bean bind to the endpoint that uses it.
+ */
+export interface Reach {
+  methods: { file: string; start: number; end: number; endpoints: string[] }[];
+  beans: { file: string; start: number; end: number; type: string }[];
+  type_uses: Record<string, string[]>;
+}
+
+/**
  * Index of code spans an occurrence can bind to: outbound call sites (their cited lines, +-1) and endpoint handler
  * methods (handler.line_start..line_end when the scanner recorded the span). File paths are scan-root relative.
+ * With `reach`, an occurrence outside any handler binds through the call chains: to the endpoint reaching the
+ * narrowest enclosing method, or, inside a @Bean method, to the endpoint that uses the bean's type. Code reached
+ * by more than one endpoint is shared plumbing and stays unbound.
  */
-export function bindingIndex(endpoints: any[], calls: any[]) {
+export function bindingIndex(endpoints: any[], calls: any[], reach?: Reach | null) {
   const spans: Span[] = [];
   for (const c of calls ?? [])
     for (const ci of c.citations ?? [])
@@ -182,15 +198,42 @@ export function bindingIndex(endpoints: any[], calls: any[]) {
     const h = e.handler;
     if (h?.file && h.line_start && h.line_end) spans.push({ file: h.file, start: h.line_start, end: h.line_end, target: { kind: 'endpoint', key: e.key } });
   }
-  const byFile = new Map<string, Span[]>();
-  for (const s of spans) (byFile.get(s.file) ?? byFile.set(s.file, []).get(s.file)!).push(s);
+  const byFile = <T extends { file: string }>(xs: T[]) => {
+    const m = new Map<string, T[]>();
+    for (const x of xs) (m.get(x.file) ?? m.set(x.file, []).get(x.file)!).push(x);
+    return m;
+  };
+  const direct = byFile(spans);
+  const methods = byFile(reach?.methods ?? []);
+  const beans = byFile(reach?.beans ?? []);
+  const only = (eps: string[] | undefined): BindTarget | null => {
+    const u = [...new Set(eps ?? [])];
+    return u.length === 1 ? { kind: 'endpoint', key: u[0] } : null;
+  };
+  /** Endpoints calling methods on a bean's type, or on an interface it implements by name (BCryptPasswordEncoder -> PasswordEncoder). */
+  const beanUsers = (type: string) => {
+    const [svc, name] = [type.slice(0, type.lastIndexOf('|')), type.slice(type.lastIndexOf('|') + 1)];
+    const eps: string[] = [];
+    for (const [t, e] of Object.entries(reach?.type_uses ?? {})) {
+      const [s2, n2] = [t.slice(0, t.lastIndexOf('|')), t.slice(t.lastIndexOf('|') + 1)];
+      if (s2 === svc && (n2 === name || (/^[A-Z]/.test(n2) && n2.length >= 6 && name.endsWith(n2)))) eps.push(...e);
+    }
+    return eps;
+  };
+  const narrowest = <T extends { start: number; end: number }>(xs: T[] | undefined, line: number) =>
+    (xs ?? []).filter((s) => line >= s.start && line <= s.end).sort((a, b) => a.end - a.start - (b.end - b.start))[0] ?? null;
   return {
-    /** The narrowest span containing file:line; calls win over handlers. */
+    /** The narrowest span containing file:line; calls win over handlers; then call chains; then bean users. */
     bind(file: string, line: number): BindTarget | null {
-      const hits = (byFile.get(file) ?? []).filter((s) => line >= s.start && line <= s.end);
-      if (!hits.length) return null;
-      hits.sort((a, b) => (a.target.kind === b.target.kind ? a.end - a.start - (b.end - b.start) : a.target.kind === 'outbound_call' ? -1 : 1));
-      return hits[0].target;
+      const hits = (direct.get(file) ?? []).filter((s) => line >= s.start && line <= s.end);
+      if (hits.length) {
+        hits.sort((a, b) => (a.target.kind === b.target.kind ? a.end - a.start - (b.end - b.start) : a.target.kind === 'outbound_call' ? -1 : 1));
+        return hits[0].target;
+      }
+      const bean = narrowest(beans.get(file), line);
+      if (bean) return only(beanUsers(bean.type));
+      const m = narrowest(methods.get(file), line);
+      return m ? only(m.endpoints) : null;
     },
   };
 }

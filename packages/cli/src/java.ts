@@ -14,6 +14,7 @@ import path from 'node:path';
 import YAML from 'yaml';
 import { Ctx, parserFor, read, walkFiles, exists, unwrapType, genericArgs, flatten, parseProperties, springPlaceholders, literalOrDefault, joinPath, normPath, type Node, type Citation } from './common.ts';
 import type { Fact } from './infra.ts';
+import type { Reach } from '@strataview/schema';
 
 interface Ann { name: string; args: Map<string, Node>; node: Node }
 interface JParam { name: string; type: string; annotations: Ann[] }
@@ -80,6 +81,8 @@ export interface JavaScanResult {
   datastores: any[];
   routing_facts: Fact[];
   stats: Record<string, number>;
+  /** What endpoint call chains reach, so crypto uses in helpers and beans can bind (see bindingIndex). */
+  reach: Reach;
 }
 
 export async function scanJava(ctx: Ctx): Promise<JavaScanResult | null> {
@@ -124,7 +127,10 @@ export async function scanJava(ctx: Ctx): Promise<JavaScanResult | null> {
   };
 
   const appModules = new Set(classes.filter((c) => hasAnn(c.annotations, 'SpringBootApplication', 'EnableAutoConfiguration')).map((c) => c.module));
-  const result: JavaScanResult = { services: [], endpoints: [], outbound_calls: [], datastores: [], routing_facts: [], stats: { java_files: javaFiles.length, classes: classes.length } };
+  const result: JavaScanResult = { services: [], endpoints: [], outbound_calls: [], datastores: [], routing_facts: [], stats: { java_files: javaFiles.length, classes: classes.length }, reach: { methods: [], beans: [], type_uses: {} } };
+  // Methods each endpoint's call chain reaches (file:line -> span and endpoint keys) and the types it calls methods on.
+  const reachedBy = new Map<string, { file: string; start: number; end: number; eps: Set<string> }>();
+  const typeUses = new Map<string, Set<string>>();
 
   for (const mod of appModules) {
     const config = loadSpringConfig(mod);
@@ -197,6 +203,11 @@ export async function scanJava(ctx: Ctx): Promise<JavaScanResult | null> {
     let expected = 0;
     const seenKeys = new Set<string>();
     const ctxt = { ctx, svc, mod, findClass, implsOf, repoEntity, stores, result };
+    // @Bean factory methods: a crypto object built here belongs to whoever uses the bean.
+    for (const cls of modClasses)
+      for (const m of cls.methods)
+        if (hasAnn(m.annotations, 'Bean') && m.returnType)
+          result.reach.beans.push({ file: ctx.rel(cls.file), start: m.node.startPosition.row + 1, end: m.node.endPosition.row + 1, type: `${svc}|${baseName(m.returnType)}` });
     for (const cls of controllers) {
       const prefixAnn = hasAnn(cls.annotations, 'RequestMapping');
       const prefixes = prefixAnn ? annStrings(prefixAnn, ['value', 'path'], cls) : [''];
@@ -262,6 +273,8 @@ export async function scanJava(ctx: Ctx): Promise<JavaScanResult | null> {
     for (const s of stores.values()) result.datastores.push(s);
   }
   result.stats.services = result.services.length;
+  result.reach.methods = [...reachedBy.values()].map((r) => ({ file: r.file, start: r.start, end: r.end, endpoints: [...r.eps] }));
+  result.reach.type_uses = Object.fromEntries([...typeUses].map(([t, eps]) => [t, [...eps]]));
   return result;
 
   // ---------- helpers bound to the index ----------
@@ -507,6 +520,12 @@ export async function scanJava(ctx: Ctx): Promise<JavaScanResult | null> {
     const sig = `${m.cls.name}.${m.name}/${m.params.length}`;
     if (visiting.has(sig)) return;
     visiting.add(sig);
+    if (epKey) {
+      const file = ctx.rel(m.cls.file), start = m.node.startPosition.row + 1;
+      const id = `${file}:${start}`;
+      const r = reachedBy.get(id) ?? reachedBy.set(id, { file, start, end: m.node.endPosition.row + 1, eps: new Set() }).get(id)!;
+      r.eps.add(epKey);
+    }
     const scope = { cls: m.cls, method: m };
     for (const inv of descendants(m.body, 'method_invocation')) {
       const name = inv.childForFieldName('name')!.text;
@@ -515,6 +534,10 @@ export async function scanJava(ctx: Ctx): Promise<JavaScanResult | null> {
       const objText = obj?.text ?? '';
       const recvType = obj ? typeOf(obj, scope) : null;
       const recvBase = recvType ? baseName(recvType) : '';
+      if (epKey && recvBase) {
+        const t = `${cx.svc}|${recvBase}`;
+        (typeUses.get(t) ?? typeUses.set(t, new Set()).get(t)!).add(epKey);
+      }
       const cite = ctx.cite(m.cls.file, inv);
 
       // RestTemplate
