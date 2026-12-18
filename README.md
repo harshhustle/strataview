@@ -42,6 +42,7 @@ were drawn. StrataView builds the model from the code instead, and keeps it curr
 | **Request flows** | End-to-end flow of a request across services and data stores, exportable as a Markdown security dossier. |
 | **Cross-repo linker** | Resolves outbound calls to target endpoints using routing facts: env vars, Spring config, Docker Compose and nginx gateway routes. |
 | **Findings** | Deterministic rules (IDOR/BOLA, missing auth, confused deputy, static secrets…) grouped into categories with OWASP API / CWE tags. Every finding has a stable ID (`SV-12-3`) and its own page explaining the attack scenario, reach path, evidence, confidence and a stack-specific fix. A sortable, filterable table lists them; triage persists across re-scans. |
+| **Cryptography (CBOM)** | `crypto_asset` entities (algorithms, protocols, certificates, key material) tied to the service and, where known, the endpoint, call or store that uses them. Exports a CycloneDX 1.6 CBOM. Detectors and crypto rules are on the roadmap. |
 | **Coverage** | Shows how much of each service the extraction actually described, so gaps are visible rather than silent. |
 | **Multi-tenant** | Organizations, per-org roles (viewer, editor, admin), OIDC single sign-on and scoped personal access tokens. |
 
@@ -167,6 +168,26 @@ one, find the files a change touches across repositories before it opens code.
 The agent works within fixed rules: every value needs a citation, secret values are never sent, and design
 documents can point it to the code but cannot by themselves mark a control as present.
 
+## Cryptography (CBOM)
+
+A bundle can carry `crypto_assets`: one per algorithm use, protocol setting, certificate or piece of key material.
+Fields follow CycloneDX 1.6 `cryptoProperties` (`asset_type`, `primitive`, `algorithm`, `mode`, `padding`,
+`key_size`, `curve`, `protocol`, `version`, `certificate`, `material`, `library`), plus StrataView context:
+`purpose` (`password_hash`, `token_signing`, `transport`, `field_encryption`, `integrity`, `non_security`, `Unknown`)
+and `bound_to` (`{ kind: "endpoint" | "outbound_call" | "datastore", key }`). Assets ingest, diff, lock and go stale
+like any other entity. An asset with `source: "llm"` or `"human"` is judged as a whole: a later parser or import
+ingest only fills its empty or `Unknown` fields.
+
+```bash
+npx tsx packages/cli/src/index.ts cbom --org default --out cbom.json        # whole org
+npx tsx packages/cli/src/index.ts cbom --service orders-svc                 # one service, to stdout
+```
+
+or `GET /api/v1/orgs/:org/cbom?format=cyclonedx-1.6[&service=]`. The export has one `application` component per
+service, one `cryptographic-asset` per asset with `evidence.occurrences` from its citations (snippets are never
+exported), `library` components that `provide` the assets, and StrataView context as `strataview:` properties.
+`GET /api/v1/orgs/:org/crypto` returns the inventory as rows.
+
 ## Security rules
 
 Findings are grouped into categories, and each rule is tagged with the matching
@@ -256,6 +277,7 @@ docs/             Guides
 npm run dev:server     # API with reload
 npm run dev:web        # Vite on :5173, proxies /api and /mcp
 npm run typecheck
+npm test               # node:test suites in packages/*/test
 ```
 
 StrataView has been exercised against open-source reference systems such as

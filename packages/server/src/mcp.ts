@@ -71,7 +71,7 @@ const TOOLS = [
   {
     name: 'strataview_upsert',
     description:
-      'Upsert any of services, endpoints, outbound_calls, datastores, routing_facts (natural keys; see resource strataview://docs/extraction). mode "partial" (default) merges; "full" marks missing entities of the listed services removed. Set source on judged objects (authn, authz, input_validation, auth) to "llm". Returns counts and errors only.',
+      'Upsert any of services, endpoints, outbound_calls, datastores, routing_facts, crypto_assets (natural keys; see resource strataview://docs/extraction). mode "partial" (default) merges; "full" marks missing entities of the listed services removed. Set source on judged objects (authn, authz, input_validation, auth) and on crypto_assets you judged to "llm". Returns counts and errors only.',
     inputSchema: {
       type: 'object',
       properties: { bundle: strip(IngestBundle), dry_run: { type: 'boolean' } },

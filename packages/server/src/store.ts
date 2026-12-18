@@ -7,6 +7,8 @@
  *    by an incoming object of lower precedence. A re-scan therefore never erases
  *    an agent's or architect's richer answer.
  *  - An incoming empty array does not erase a non-empty one.
+ *  - An entity with a top-level `source` (crypto_asset) is judged as a whole: an incoming entity of lower
+ *    precedence only fills fields that are empty or "Unknown".
  *  - mode "full": entities of the bundle's services that are absent from the bundle are marked removed.
  */
 import { TypeCompiler } from '@sinclair/typebox/compiler';
@@ -15,7 +17,7 @@ import type { Db } from './db.ts';
 import { applyChanges, type StaleFact } from './stale.ts';
 
 const checker = TypeCompiler.Compile(IngestBundle);
-export const KINDS = ['service', 'endpoint', 'outbound_call', 'datastore', 'routing_fact'] as const;
+export const KINDS = ['service', 'endpoint', 'outbound_call', 'datastore', 'routing_fact', 'crypto_asset'] as const;
 export type Kind = (typeof KINDS)[number];
 const BUNDLE_FIELD: Record<Kind, string> = {
   service: 'services',
@@ -23,8 +25,10 @@ const BUNDLE_FIELD: Record<Kind, string> = {
   outbound_call: 'outbound_calls',
   datastore: 'datastores',
   routing_fact: 'routing_facts',
+  crypto_asset: 'crypto_assets',
 };
-const PREC: Record<string, number> = { parser: 0, llm: 1, human: 2 };
+const PREC: Record<string, number> = { parser: 0, import: 0, llm: 1, human: 2 };
+const isEmpty = (v: any) => v == null || v === 'Unknown' || (Array.isArray(v) && v.length === 0);
 
 export interface EntityRow {
   kind: Kind;
@@ -90,6 +94,9 @@ function serviceOf(kind: Kind, d: any): string | null {
   return kind === 'service' ? d.name : kind === 'routing_fact' ? d.scope ?? null : d.service ?? null;
 }
 
+/** JSON with object keys sorted: JSONB stores keys in its own order, so plain JSON.stringify comparisons see changes that aren't there. */
+export const canon = (v: any): string =>
+  JSON.stringify(v, (_k, x) => (x && typeof x === 'object' && !Array.isArray(x) ? Object.fromEntries(Object.keys(x).sort().map((k) => [k, x[k]])) : x));
 const sameSha = (a: string, b: string) => a === b || a.startsWith(b) || b.startsWith(a);
 const getPtr = (o: any, ptr: string) => ptr.split('/').filter(Boolean).reduce((a, k) => (a == null ? a : a[k]), o);
 function setPtr(o: any, ptr: string, v: any) {
@@ -105,7 +112,13 @@ function setPtr(o: any, ptr: string, v: any) {
 
 export function mergeEntity(existing: any, incoming: any, locked: string[], skipped: string[]): any {
   const out = { ...existing };
+  // Whole-entity judgment: a parser/import re-scan of an asset an agent or person judged only fills its gaps.
+  const outranked = typeof existing.source === 'string' && (PREC[existing.source] ?? -1) > (PREC[typeof incoming.source === 'string' ? incoming.source : ''] ?? -1);
   for (const [k, v] of Object.entries(incoming)) {
+    if (outranked) {
+      if (k !== 'source' && isEmpty(existing[k]) && !isEmpty(v)) out[k] = v;
+      continue;
+    }
     const old = existing[k];
     if (old && v && typeof old === 'object' && typeof v === 'object' && !Array.isArray(v)) {
       const po = PREC[old.source] ?? -1;
@@ -121,7 +134,7 @@ export function mergeEntity(existing: any, incoming: any, locked: string[], skip
   for (const p of locked) {
     const before = getPtr(existing, p);
     const after = getPtr(out, p);
-    if (JSON.stringify(before) !== JSON.stringify(after)) {
+    if (canon(before) !== canon(after)) {
       skipped.push(p);
       setPtr(out, p, structuredClone(before));
     }
@@ -131,7 +144,7 @@ export function mergeEntity(existing: any, incoming: any, locked: string[], skip
 
 function changedFields(a: any, b: any): string[] {
   const keys = new Set([...Object.keys(a ?? {}), ...Object.keys(b ?? {})]);
-  return [...keys].filter((k) => JSON.stringify(a?.[k]) !== JSON.stringify(b?.[k]));
+  return [...keys].filter((k) => canon(a?.[k]) !== canon(b?.[k]));
 }
 
 export class Store {

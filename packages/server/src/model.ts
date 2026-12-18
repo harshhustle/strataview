@@ -27,6 +27,7 @@ export interface Svc {
   lifecycle_status: string;
   endpoint_keys: string[];
   datastore_keys: string[];
+  crypto_keys: string[];
   locked_fields: string[];
 }
 export interface Ep {
@@ -45,6 +46,8 @@ export interface Model {
   endpoints: Map<string, Ep>;
   calls: Map<string, any>;
   datastores: Map<string, any>;
+  /** Cryptographic assets (CBOM), keyed by entity key. */
+  crypto: Map<string, any>;
   facts: any[];
   edges: Edge[];
   edgesByEndpoint: Map<string, Edge[]>; // outgoing, keyed by source endpoint
@@ -143,6 +146,7 @@ export function buildModel(org: string, version: number, taxonomy: Taxonomy, row
   const endpoints = new Map<string, Ep>();
   const calls = new Map<string, any>();
   const datastores = new Map<string, any>();
+  const crypto = new Map<string, any>();
   const facts: any[] = [];
 
   const ensureSvc = (name: string, data: any = { name }, locked: string[] = []) => {
@@ -164,6 +168,7 @@ export function buildModel(org: string, version: number, taxonomy: Taxonomy, row
         lifecycle_status: data.lifecycle_status ?? 'ACTIVE',
         endpoint_keys: [],
         datastore_keys: [],
+        crypto_keys: [],
         locked_fields: locked,
       };
       services.set(name, s);
@@ -189,6 +194,10 @@ export function buildModel(org: string, version: number, taxonomy: Taxonomy, row
       datastores.set(r.key, d);
       ensureSvc(d.service)!.datastore_keys.push(r.key);
     } else if (r.kind === 'routing_fact') facts.push(d);
+    else if (r.kind === 'crypto_asset') {
+      crypto.set(r.key, d);
+      ensureSvc(d.service)!.crypto_keys.push(r.key);
+    }
   }
   // Grouping precedence per field: stored grouping (human, then llm) > bundle value > taxonomy rule > naming heuristic.
   const derived = deriveDomains([...services.keys()]);
@@ -237,7 +246,7 @@ export function buildModel(org: string, version: number, taxonomy: Taxonomy, row
   }
 
   const model: Model = {
-    org, version, taxonomy, services, endpoints, calls, datastores, facts,
+    org, version, taxonomy, services, endpoints, calls, datastores, crypto, facts,
     edges: [], edgesByEndpoint: new Map(), inboundByEndpoint: new Map(), inboundByService: new Map(),
     findings: [], repos: new Map(repos.map((r) => [r.repo, r])), builtAt: new Date().toISOString(),
   };

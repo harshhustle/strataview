@@ -3,6 +3,7 @@
  * strataview CLI
  *   strataview scan <repoDir> [--out file.json] [--repo name] [--branch name] [--since <commit>|model]   deterministic skeleton (an ingest bundle)
  *   strataview push <file.json> [--server url] [--org id] [--token t] [--dry-run] [--allow-other-branch]
+ *   strataview cbom [--out cbom.json] [--service name] [--server url] [--org id] [--token t]           CycloneDX 1.6 CBOM export
  */
 import { writeFileSync, readFileSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
@@ -145,6 +146,26 @@ async function push(file: string) {
   if (!res.ok) process.exit(1);
 }
 
+async function cbom() {
+  const { server, org, token } = serverOpts();
+  const q = new URLSearchParams({ format: 'cyclonedx-1.6' });
+  const svc = arg('service');
+  if (svc) q.set('service', svc);
+  const res = await fetch(`${server}/api/v1/orgs/${encodeURIComponent(org)}/cbom?${q}`, { headers: token ? { authorization: `Bearer ${token}` } : {} });
+  const text = await res.text();
+  if (!res.ok) {
+    console.error(`${res.status}: ${text.slice(0, 300)}`);
+    process.exit(1);
+  }
+  const out = arg('out');
+  if (!out) return void process.stdout.write(text + '\n');
+  mkdirSync(path.dirname(path.resolve(out)), { recursive: true });
+  writeFileSync(out, JSON.stringify(JSON.parse(text), null, 1));
+  const bom = JSON.parse(text);
+  const assets = bom.components.filter((c: any) => c.type === 'cryptographic-asset').length;
+  console.log(JSON.stringify({ out, spec: bom.specVersion, services: bom.components.filter((c: any) => c.type === 'application').length, assets }));
+}
+
 const [cmd, target] = process.argv.slice(2);
 if (cmd === 'scan' && target) {
   let since = arg('since');
@@ -158,7 +179,8 @@ if (cmd === 'scan' && target) {
   if (s.commit_sha && !s.branch) console.error('warning: detached HEAD and no CI branch variable; pass --branch so the server can check it against the tracked branch');
   console.log(JSON.stringify({ out, branch: s.branch, commit: s.commit_sha, ...stats }));
 } else if (cmd === 'push' && target) await push(target);
+else if (cmd === 'cbom') await cbom();
 else {
-  console.log('usage:\n  strataview scan <repoDir> [--out file.json] [--repo name] [--branch name] [--since <commit>|model]\n  strataview push <file.json> [--server url] [--org id] [--token t] [--dry-run] [--allow-other-branch]');
+  console.log('usage:\n  strataview scan <repoDir> [--out file.json] [--repo name] [--branch name] [--since <commit>|model]\n  strataview push <file.json> [--server url] [--org id] [--token t] [--dry-run] [--allow-other-branch]\n  strataview cbom [--out cbom.json] [--service name] [--server url] [--org id] [--token t]');
   process.exit(cmd ? 1 : 0);
 }

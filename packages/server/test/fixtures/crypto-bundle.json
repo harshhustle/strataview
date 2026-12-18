@@ -1,0 +1,51 @@
+{
+ "source": { "connector": "manual_ui", "agent_name": "hand-written", "repo": "demo", "commit_sha": "aaaaaaa" },
+ "mode": "full",
+ "services": [
+  { "name": "orders-svc", "repo": "demo", "repo_path": "orders", "language": "Java", "framework": "Spring Boot" },
+  { "name": "auth-svc", "repo": "demo", "repo_path": "auth", "language": "TypeScript", "framework": "Express" }
+ ],
+ "endpoints": [
+  { "key": "auth-svc|POST|/login", "service": "auth-svc", "method": "POST", "path": "/login" }
+ ],
+ "crypto_assets": [
+  {
+   "key": "orders-svc|algorithm|AES-128-ECB|OrderCrypto.java:42", "service": "orders-svc", "asset_type": "algorithm",
+   "primitive": "block-cipher", "algorithm": "AES", "mode": "ECB", "padding": "PKCS5", "key_size": 128,
+   "crypto_functions": ["encrypt", "decrypt"], "library": "javax.crypto", "purpose": "field_encryption", "quantum_safe": true,
+   "citations": [{ "file_path": "orders/src/main/java/OrderCrypto.java", "line_start": 42, "snippet": "Cipher.getInstance(\"AES/ECB/PKCS5Padding\")" }]
+  },
+  {
+   "key": "orders-svc|algorithm|MD5|Etag.java:17", "service": "orders-svc", "asset_type": "algorithm",
+   "primitive": "hash", "algorithm": "MD5", "crypto_functions": ["digest"], "library": "java.security", "purpose": "Unknown",
+   "citations": [{ "file_path": "orders/src/main/java/Etag.java", "line_start": 17 }]
+  },
+  {
+   "key": "auth-svc|algorithm|HS256|tokens.ts:9", "service": "auth-svc", "asset_type": "algorithm",
+   "primitive": "mac", "algorithm": "HMAC-SHA256", "crypto_functions": ["tag", "verify"], "library": "jsonwebtoken",
+   "purpose": "token_signing", "bound_to": { "kind": "endpoint", "key": "auth-svc|POST|/login" },
+   "citations": [{ "file_path": "auth/src/tokens.ts", "line_start": 9 }]
+  },
+  {
+   "key": "auth-svc|algorithm|RSA-1024|keys.ts:3", "service": "auth-svc", "asset_type": "algorithm",
+   "primitive": "signature", "algorithm": "RSA", "padding": "PSS", "key_size": 1024, "library": "node:crypto",
+   "purpose": "token_signing", "quantum_safe": false,
+   "citations": [{ "file_path": "auth/src/keys.ts", "line_start": 3 }]
+  },
+  {
+   "key": "auth-svc|protocol|tls|server.ts:20", "service": "auth-svc", "asset_type": "protocol",
+   "protocol": "TLS", "version": "1.0", "cipher_suites": ["TLS_RSA_WITH_AES_128_CBC_SHA"], "purpose": "transport",
+   "citations": [{ "file_path": "auth/src/server.ts", "line_start": 20 }]
+  },
+  {
+   "key": "auth-svc|certificate|api.example.test|certs/api.pem:1", "service": "auth-svc", "asset_type": "certificate",
+   "certificate": { "subject": "CN=api.example.test", "issuer": "CN=Example CA", "not_before": "2026-01-01", "not_after": "2027-01-10T00:00:00Z", "signature_algorithm": "sha256WithRSAEncryption", "format": "X.509" },
+   "citations": [{ "file_path": "auth/certs/api.pem", "line_start": 1 }]
+  },
+  {
+   "key": "auth-svc|material|jwt-secret|.env:4", "service": "auth-svc", "asset_type": "related-crypto-material",
+   "material": { "type": "secret-key", "size": 64, "stored_in": "literal" }, "purpose": "token_signing",
+   "citations": [{ "file_path": "auth/.env", "line_start": 4 }]
+  }
+ ]
+}

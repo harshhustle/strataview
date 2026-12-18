@@ -136,6 +136,12 @@ When: first onboarding of an org, or when `strataview_get_grouping_context {only
 }
 ```
 
+Cryptography goes in `crypto_assets` (key `"<service>|<asset type>|<name>|<file>:<line>"`): `asset_type`
+(`algorithm` | `protocol` | `certificate` | `related-crypto-material`), the algorithm details, `library`, `purpose`
+(`password_hash`, `token_signing`, `transport`, `field_encryption`, `integrity`, `id_generation`, `non_security`,
+`Unknown`) and `bound_to` (`{"kind": "endpoint", "key": "…"}`) when you can see what it protects. Set `source: "llm"`
+on assets you judged. MD5 for an ETag is `non_security`; MD5 on a password is not. Never send key or secret values.
+
 `strataview://schema/ingest` has the full JSON schema; `strataview_get_org_schema` returns the org's taxonomy
 (trust boundaries, sensitivity tags, consumer types, tiers, domains in use). Unknown enum values are accepted, but prefer the listed ones.
 

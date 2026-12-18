@@ -11,6 +11,7 @@ import type { ModelCache, Model } from './model.ts';
 import { highestSensitivity } from './model.ts';
 import { buildFlow, flowDossier } from './flows.ts';
 import { RULES, BUCKETS, isSecurity } from './rules.ts';
+import { toCycloneDx, cryptoRows } from './cbom.ts';
 
 const searchCache = new WeakMap<Model, { type: string; label: string; sub: string; key: string; service: string }[]>();
 function searchIndex(m: Model) {
@@ -345,4 +346,15 @@ export function registerApi(app: FastifyInstance, store: Store, cache: ModelCach
   app.get<Q>(`${P}/runs`, async (req) => store.listRuns(req.params.org));
   app.get<Q>(`${P}/run`, async (req) => store.getRun(req.params.org, Number(req.query.id)));
   app.get<Q>(`${P}/facts`, async (req) => (await model(req.params.org)).facts);
+  // Cryptography: inventory rows, and the CycloneDX 1.6 CBOM export (?service= narrows both).
+  app.get<Q>(`${P}/crypto`, async (req) => cryptoRows(await model(req.params.org), req.query.service || undefined));
+  app.get<Q>(`${P}/cbom`, async (req, reply) => {
+    const format = req.query.format ?? 'cyclonedx-1.6';
+    if (format !== 'cyclonedx-1.6') return reply.code(400).send({ error: `unsupported format "${format}"; use cyclonedx-1.6` });
+    const m = await model(req.params.org);
+    if (req.query.service && !m.services.has(req.query.service)) return reply.code(404).send({ error: `unknown service ${req.query.service}` });
+    reply.header('content-type', 'application/vnd.cyclonedx+json; version=1.6');
+    if (req.query.download === 'true') reply.header('content-disposition', `attachment; filename="${req.params.org}${req.query.service ? `-${req.query.service}` : ''}.cbom.json"`);
+    return toCycloneDx(m, { service: req.query.service || undefined });
+  });
 }

@@ -14,7 +14,8 @@
     "start": "tsx packages/server/src/main.ts",
     "scan": "tsx packages/cli/src/index.ts scan",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "push": "tsx packages/cli/src/index.ts push"
+    "push": "tsx packages/cli/src/index.ts push",
+    "test": "tsx --test packages/server/test/*.test.ts"
   },
   "devDependencies": {
     "@types/node": "^22.20.8",
