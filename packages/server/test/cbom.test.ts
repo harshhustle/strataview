@@ -80,12 +80,14 @@ test('an agent-judged asset is only gap-filled by a parser re-scan', async () =>
   assert.equal(a.oid, '1.2.840.113549.2.5'); // gap filled
 });
 
-test('full mode removes an asset the scan no longer finds', async () => {
+test('full mode removes a parser asset the scan no longer finds, but keeps a judged one', async () => {
   const b = fixture();
-  b.crypto_assets = b.crypto_assets.filter((a: any) => a.key !== MD5);
+  b.crypto_assets = b.crypto_assets.filter((a: any) => a.key !== MD5 && a.key !== AES);
   const r = await store.ingest(ORG, b);
   assert.equal(r.counts.crypto_asset.removed, 1);
-  assert.equal((await cache.get(ORG)).crypto.has(MD5), false);
+  const m = await cache.get(ORG);
+  assert.equal(m.crypto.has(AES), false);
+  assert.equal(m.crypto.has(MD5), true, 'MD5 was judged by the agent: not the parser\'s to remove');
   await store.ingest(ORG, fixture()); // restore for the export tests
 });
 

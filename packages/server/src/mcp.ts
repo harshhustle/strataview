@@ -15,6 +15,7 @@ import type { ModelCache } from './model.ts';
 import type { AuthKit, Role } from './auth.ts';
 import { groupingContext, setGrouping, domainsInUse } from './grouping.ts';
 import { isSecurity } from './rules.ts';
+import { cryptoGaps } from './cbom.ts';
 import { TIERS } from '@strataview/schema';
 import { findEndpoints, endpointContext, flowOutline, dataUsage, checkout } from './nav.ts';
 
@@ -67,6 +68,12 @@ const TOOLS = [
     name: 'strataview_get_service',
     description: 'Compact view of one service: endpoints with which judged fields (authn/authz/validation/response) are still Unknown or parser-only. Use it to decide what to extract next.',
     inputSchema: { type: 'object', properties: { name: { type: 'string' } }, required: ['name'] },
+  },
+  {
+    name: 'strataview_list_crypto_gaps',
+    description:
+      'Crypto assets with facts still to judge: Unknown algorithm, key size (keys, ciphers and signatures only), purpose (password_hash, token_signing, token_verification, transport, field_encryption, integrity, secret_generation, id_generation, non_security) or binding (the endpoint or call it protects). Each row has the asset key, what is missing, the parser\'s current values and the code locations to read. Read the code at the repo\'s model_commit and upsert the asset with the same key, the resolved fields, citations and source "llm".',
+    inputSchema: { type: 'object', properties: { service: { type: 'string' }, missing: { type: 'string', enum: ['algorithm', 'key_size', 'purpose', 'bound_to'] }, limit: { type: 'integer' } } },
   },
   {
     name: 'strataview_upsert',
@@ -197,11 +204,24 @@ function buildServer(org: string, store: Store, cache: ModelCache, role: Role) {
         return text({
           name: s.name, repo: s.data.repo, checkout: checkout(m, s.data.repo), coverage: s.data.coverage,
           stale_facts: (await store.listStale(org, s.name, 500)).length,
+          crypto: (() => {
+            const all = [...m.crypto.values()].filter((c) => c.service === s.name);
+            return { assets: all.length, with_gaps: cryptoGaps(m, s.name).length, findings: m.findings.filter((f) => f.service === s.name && f.bucket === 'cryptography' && f.status === 'Open').length };
+          })(),
           endpoints_columns: ['key', 'authn', 'authz', 'validation', 'response_schema'],
           endpoints: s.endpoint_keys.map((k) => {
             const d = m.endpoints.get(k)!.data;
             return [k, st(d.authn), st(d.authz), st(d.input_validation), d.response_schema?.length ? 'yes' : 'no'];
           }),
+        });
+      }
+      case 'strataview_list_crypto_gaps': {
+        const rows = cryptoGaps(m, a.service).filter((g) => !a.missing || g.missing.includes(a.missing));
+        return text({
+          total: rows.length,
+          checkouts: Object.fromEntries([...new Set(rows.map((g) => m.services.get(g.service)?.data.repo).filter(Boolean))].map((repo) => [repo, checkout(m, repo)])),
+          columns: ['key', 'missing', 'asset_type', 'primitive', 'algorithm', 'key_size', 'purpose', 'library', 'source', 'locations'],
+          rows: rows.slice(0, Math.min(a.limit ?? 100, 500)).map((g) => [g.key, g.missing, g.asset_type, g.primitive, g.algorithm, g.key_size, g.purpose, g.library, g.source, g.locations]),
         });
       }
       case 'strataview_upsert': {

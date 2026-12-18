@@ -1,0 +1,12 @@
+{
+  "name": "crypto-node-fixture",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Hand-labeled Node crypto cases for the StrataView R15-R21 regression set. Lines ending in `expect: Rxx` must produce that finding; every other finding is a false positive.",
+  "main": "src/server.js",
+  "dependencies": {
+    "bcrypt": "^5.1.1",
+    "express": "^4.19.2",
+    "jsonwebtoken": "^9.0.2"
+  }
+}

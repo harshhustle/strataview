@@ -31,6 +31,9 @@ export interface Ctx {
   unresolved?: Edge[];
   svc?: Svc;
   unknownAuth?: string[];
+  asset?: any;
+  reasons?: string[];
+  exposed?: boolean;
 }
 
 const unknown = (x: any) => x == null || x === 'Unknown';
@@ -117,12 +120,105 @@ function epFacts(ep: Ep, which: ('handler' | 'exposure' | 'authn' | 'authz' | 'o
   return out;
 }
 
+const PURPOSE: Record<string, string> = {
+  password_hash: 'password storage', token_signing: 'signing tokens', token_verification: 'verifying tokens', transport: 'transport security',
+  field_encryption: 'encrypting stored data', integrity: 'integrity checks', secret_generation: 'generating a secret', id_generation: 'generating ids', non_security: 'a non-security use',
+};
+/** Explanation for the cryptography rules R15-R21: the asset, where it is used, why it is weak, and a fix for the stack. */
+function explainCrypto(m: Model, rule: string, ctx: Ctx, ex: Explanation, st: string): { confidence: Confidence; reason: string } {
+  const a = ctx.asset;
+  const reasons = ctx.reasons ?? [];
+  const label = a.name ?? a.algorithm ?? a.asset_type;
+  const lib = a.library ? ` via ${code(a.library)}` : '';
+  const cites = a.citations ?? [];
+  ex.facts.push({ text: `${a.service} uses ${code(label)}${lib}${cites.length > 1 ? ` in ${cites.length} places${new Set(cites.map((c: any) => c.file_path)).size > 1 ? "" : " in this file"}` : ''} (${a.source === 'import' ? `from a ${a.tool ?? 'CBOM'} import` : srcLabel(a.source)}).`, citation: first(cites) });
+  for (const r of reasons) ex.facts.push({ text: r.charAt(0).toUpperCase() + r.slice(1) + '.' });
+  ex.facts.push({ text: unknown(a.purpose) ? 'Purpose: not yet determined.' : `Purpose: ${PURPOSE[a.purpose] ?? a.purpose}.` });
+  if (a.bound_to?.key) {
+    const ep = a.bound_to.kind === 'endpoint' ? m.endpoints.get(a.bound_to.key) : null;
+    ex.facts.push({ text: ep ? `Used while handling ${code(`${ep.data.method} ${ep.data.path}`)}${ctx.exposed ? ', which is reachable from outside' : ''}.` : `Used by ${code(a.bound_to.key)}.` });
+  }
+  if (a.notes) ex.facts.push({ text: a.notes });
+  const target = a.bound_to?.kind === 'endpoint' && m.endpoints.get(a.bound_to.key) ? `${m.endpoints.get(a.bound_to.key)!.data.method} ${m.endpoints.get(a.bound_to.key)!.data.path}` : a.bound_to?.key;
+  ex.path = [a.service, ...(target ? [target] : []), label];
+  if (ctx.exposed) ex.impact.push('The weak use sits on an endpoint reachable from outside, which raised the severity one level.');
+
+  const spring = st === 'spring';
+  const node = st === 'node';
+  const fix = (summary: string, j?: string, n?: string) => (ex.fix = spring && j ? { summary, lang: 'java', snippet: j } : node && n ? { summary, lang: 'js', snippet: n } : { summary });
+  switch (rule) {
+    case 'R15':
+      if (a.primitive === 'hash') {
+        ex.scenario = a.purpose === 'password_hash'
+          ? `Stored ${a.algorithm} password hashes fall to precomputed tables and GPU cracking within hours.`
+          : `An attacker can craft two inputs with the same ${a.algorithm} digest, so anything trusted because its hash matched can be swapped.`;
+        if (a.purpose === 'password_hash') fix('Hash passwords with a slow, salted algorithm.', 'PasswordEncoder encoder = PasswordEncoderFactories.createDelegatingPasswordEncoder(); // bcrypt; upgrades old hashes on login', "const hash = await bcrypt.hash(password, 12); // or argon2.hash(password)");
+        else fix(`Replace ${a.algorithm} with SHA-256 or SHA-3.`, 'MessageDigest md = MessageDigest.getInstance("SHA-256");', "crypto.createHash('sha256').update(data).digest('hex');");
+      } else if (a.primitive === 'signature') {
+        ex.scenario = `Signatures over ${a.hash} can be forged with a chosen-prefix collision, so a signed artifact can be replaced.`;
+        fix('Sign with SHA-256 or better.', 'Signature s = Signature.getInstance("SHA256withRSA"); // or RSASSA-PSS / Ed25519', "crypto.sign('sha256', data, privateKey);");
+      } else if (a.padding === 'pkcs1v15' && a.primitive === 'pke') {
+        ex.scenario = 'A service that reports decryption errors lets an attacker decrypt ciphertexts with a padding oracle (Bleichenbacher).';
+        fix('Encrypt with RSA-OAEP, or use hybrid encryption.', 'Cipher c = Cipher.getInstance("RSA/ECB/OAEPWithSHA-256AndMGF1Padding");', "crypto.publicEncrypt({ key, padding: crypto.constants.RSA_PKCS1_OAEP_PADDING, oaepHash: 'sha256' }, data);");
+      } else {
+        ex.scenario = a.static_iv && !CRYPTO_BROKEN_CIPHERS.has(a.algorithm) && a.mode !== 'ecb'
+          ? 'With a fixed IV the same plaintext always gives the same ciphertext, and in CTR or GCM mode a reused nonce exposes the plaintext and the key stream.'
+          : a.mode === 'ecb' && !CRYPTO_BROKEN_CIPHERS.has(a.algorithm)
+            ? 'ECB encrypts equal blocks to equal ciphertext, so structure in the data (repeated fields, images) shows through.'
+            : `${a.algorithm} keys can be brute-forced or its output distinguished with practical effort, so data it protects should be treated as readable.`;
+        fix('Use AES-GCM with a fresh random 12-byte nonce for every message.', 'byte[] iv = new byte[12]; new SecureRandom().nextBytes(iv);\nCipher c = Cipher.getInstance("AES/GCM/NoPadding");\nc.init(Cipher.ENCRYPT_MODE, key, new GCMParameterSpec(128, iv));', "const iv = crypto.randomBytes(12);\nconst c = crypto.createCipheriv('aes-256-gcm', key, iv);");
+      }
+      break;
+    case 'R16':
+      if (ctx.asset?.primitive === 'mac') {
+        ex.scenario = 'Anyone holding one token or MAC can guess the key offline; with the key they mint valid tokens for any user or role.';
+        fix('Use a random key at least as long as the hash output (32 bytes for HS256), kept outside the code.',
+          'byte[] keyBytes = Base64.getDecoder().decode(System.getenv("JWT_SECRET")); // 32+ random bytes\nSecretKey key = Keys.hmacShaKeyFor(keyBytes);',
+          "const key = Buffer.from(process.env.JWT_SECRET, 'base64'); // crypto.randomBytes(32), stored in a secret manager");
+      } else {
+        ex.scenario = 'Keys this short can be factored or solved with well-funded effort today, and anything recorded now can be decrypted later.';
+        fix('Generate longer keys.', 'KeyPairGenerator kpg = KeyPairGenerator.getInstance("RSA");\nkpg.initialize(3072);', "crypto.generateKeyPairSync('rsa', { modulusLength: 3072 });");
+      }
+      break;
+    case 'R17':
+      ex.scenario = 'If the user table leaks, weakly hashed passwords are cracked offline at billions of guesses a second, and reused passwords open other accounts.';
+      fix('Use a slow, salted password hash with current parameters.', 'PasswordEncoder encoder = new BCryptPasswordEncoder(12); // or Argon2PasswordEncoder.defaultsForSpringSecurity_v5_8()', "const hash = await bcrypt.hash(password, 12); // or argon2.hash(password, { type: argon2.argon2id })");
+      break;
+    case 'R18':
+      ex.scenario = a.jwt?.accepts_none || a.algorithm === 'none' || a.jwt?.verifies === false
+        ? 'Anyone can write a token with any claims (user id, roles) and the service will believe it.'
+        : 'Without an allow-list a library may accept an algorithm the issuer never uses, such as HS256 signed with the public RSA key.';
+      fix('Verify the signature with a fixed algorithm list.', 'Jwts.parser().verifyWith(key).build().parseSignedClaims(token); // rejects unsigned tokens', "jwt.verify(token, key, { algorithms: ['RS256'] });");
+      break;
+    case 'R19':
+      ex.scenario = a.certificate_validation === false || a.hostname_verification === false
+        ? 'Anyone on the network path can present their own certificate and read or change the traffic.'
+        : 'Old protocol versions allow downgrade and known attacks (BEAST, POODLE) against the connection.';
+      if (a.certificate_validation === false || a.hostname_verification === false)
+        fix('Remove the trust-all code; trust a specific CA if the server uses a private one.', '// delete the custom TrustManager / HostnameVerifier; for a private CA:\nSSLContext ctx = SSLContexts.custom().loadTrustMaterial(trustStore, null).build();', "// remove rejectUnauthorized: false; for a private CA:\nhttps.request(url, { ca: fs.readFileSync('ca.pem') });");
+      else fix('Require TLS 1.2 or later.', 'server.ssl.enabled-protocols=TLSv1.3,TLSv1.2', "tls.connect({ host, port, minVersion: 'TLSv1.2' });");
+      break;
+    case 'R20':
+      ex.scenario = `${a.algorithm} output can be predicted from a few observed values, so tokens or codes made with it can be guessed.`;
+      fix('Use a cryptographically secure generator.', 'SecureRandom rnd = new SecureRandom();\nbyte[] token = new byte[32]; rnd.nextBytes(token);', "const token = crypto.randomBytes(32).toString('base64url');");
+      break;
+    case 'R21':
+      ex.scenario = `Anyone who can read the repository, a build artifact or its history has the key${a.purpose === 'token_signing' || a.purpose === 'token_verification' ? ' and can mint valid tokens for any user' : ' and can decrypt or sign as the service'}. Removing it from the code does not remove it from git history.`;
+      fix('Load the key at run time from a secret manager or KMS, then rotate it.', '@Value("${jwt.secret}") String secret; // injected from Vault / K8s secret, no default', "const key = process.env.JWT_SECRET ?? fail('JWT_SECRET not set');");
+      break;
+  }
+  if (unknown(a.purpose) && (rule === 'R15' && a.primitive === 'hash')) return { confidence: 'unassessed', reason: 'Whether this use is security-relevant has not been assessed; an agent or a person should set its purpose.' };
+  if (a.source === 'import') return { confidence: 'scanner', reason: `From a ${a.tool ?? 'CBOM'} import; the tool's detection was not reviewed.` };
+  return confidenceOf(a.algorithm ?? a.asset_type, a.source, 'This cryptographic use');
+}
+const CRYPTO_BROKEN_CIPHERS = new Set(['DES', '3DES', 'RC4', 'RC2', 'Blowfish', 'IDEA']);
+
 const bodyFields = (d: any) => (d.request_schema ?? []).filter((f: any) => (f.location ?? 'body') === 'body').map((f: any) => f.name);
 
 export function explain(m: Model, rule: string, ctx: Ctx, generic: string): { confidence: Confidence; explanation: Explanation } {
   const ep = ctx.ep;
   const d = ep?.data;
-  const st = stack(m, ep?.service ?? ctx.edge?.from_service ?? ctx.ds?.service ?? ctx.svc?.name ?? '');
+  const st = stack(m, ctx.asset?.service ?? ep?.service ?? ctx.edge?.from_service ?? ctx.ds?.service ?? ctx.svc?.name ?? '');
   const ex: Explanation = { facts: [], path: [], scenario: '', impact: [], confidence_reason: '', fix: { summary: generic } };
   let conf: { confidence: Confidence; reason: string } = { confidence: 'scanner', reason: 'Found by the scanner.' };
   const op = d ? `${d.method} ${d.path}` : '';
@@ -316,6 +412,16 @@ export function explain(m: Model, rule: string, ctx: Ctx, generic: string): { co
       ex.path = [s.name];
       ex.scenario = 'Rules only see what was extracted. Problems in missing endpoints, or in endpoints whose authentication is unknown, are invisible here.';
       conf = { confidence: 'scanner', reason: 'Counts come from the scanner and the extraction run.' };
+      break;
+    }
+    case 'R15':
+    case 'R16':
+    case 'R17':
+    case 'R18':
+    case 'R19':
+    case 'R20':
+    case 'R21': {
+      conf = explainCrypto(m, rule, ctx, ex, st);
       break;
     }
     case 'R14': {

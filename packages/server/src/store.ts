@@ -351,7 +351,22 @@ export class Store {
         }
         if (r.status !== 'active' || r.kind === 'service' || !r.service || !(svcs.has(r.service) || gone.has(r.service))) continue;
         if (seen.has(`${r.kind}\u0000${r.key}`)) continue;
+        // Crypto assets from an import, an agent or a person are not the parser's to remove (replace_import and stale facts cover them).
+        if (r.kind === 'crypto_asset' && r.data?.source && r.data.source !== 'parser') continue;
         result.counts[r.kind].removed++;
+        result.diff.push({ kind: r.kind, key: r.key, change: 'removed' });
+        writes.push({ kind: r.kind, key: r.key, service: r.service, data: r.data, status: 'removed', isNew: false });
+      }
+    }
+
+    // A CBOM import replaces that tool's earlier import for the repo.
+    const ri = bundle.replace_import;
+    if (ri?.tool && ri?.repo) {
+      const svcRepo = new Map(existingRows.filter((r) => r.kind === 'service').map((r) => [r.key, r.data?.repo as string | undefined]));
+      for (const r of existingRows) {
+        if (r.kind !== 'crypto_asset' || r.status !== 'active' || r.data?.source !== 'import' || r.data?.tool !== ri.tool) continue;
+        if (svcRepo.get(r.service ?? '') !== ri.repo || seen.has(`${r.kind}\u0000${r.key}`)) continue;
+        result.counts.crypto_asset.removed++;
         result.diff.push({ kind: r.kind, key: r.key, change: 'removed' });
         writes.push({ kind: r.kind, key: r.key, service: r.service, data: r.data, status: 'removed', isNew: false });
       }

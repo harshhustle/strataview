@@ -101,7 +101,11 @@ function assetComponent(m: Model, a: any) {
   }
   if (a.oid) cp.oid = String(a.oid);
 
-  if (known(a.algorithm) && cp.assetType !== 'algorithm') props.push({ name: 'strataview:algorithm', value: String(a.algorithm) });
+  if (known(a.algorithm) && (cp.assetType !== 'algorithm' || String(a.algorithm) !== assetName(a))) props.push({ name: 'strataview:algorithm', value: String(a.algorithm) });
+  // Facts CycloneDX has no field for, so a re-import keeps what the rules need.
+  for (const f of ['hash', 'iterations', 'cost', 'static_iv', 'certificate_validation', 'hostname_verification', 'notes'] as const)
+    if (a[f] != null && a[f] !== '' && a[f] !== 'Unknown') props.push({ name: `strataview:${f}`, value: String(a[f]) });
+  if (a.jwt) props.push({ name: 'strataview:jwt', value: JSON.stringify(a.jwt) });
   props.push({ name: 'strataview:service', value: a.service });
   props.push({ name: 'strataview:purpose', value: a.purpose ?? 'Unknown' });
   if (a.bound_to?.kind && a.bound_to?.key) props.push({ name: 'strataview:bound_to', value: `${a.bound_to.kind}:${a.bound_to.key}` });
@@ -185,4 +189,36 @@ export function cryptoRows(m: Model, service?: string) {
       quantum_safe: a.quantum_safe ?? 'Unknown', source: a.source ?? 'parser', citations: a.citations ?? [],
     }))
     .sort((a, b) => a.service.localeCompare(b.service) || a.key.localeCompare(b.key));
+}
+
+/** Primitives where a key size is a real fact (not hashes, KDFs or random generators). */
+const KEYED = new Set(['block-cipher', 'stream-cipher', 'ae', 'pke', 'signature', 'mac', 'key-agree', 'kem']);
+const unk = (v: unknown) => v == null || v === '' || v === 'Unknown';
+
+/**
+ * Crypto assets with facts an agent can judge from code: Unknown algorithm, key size (keyed primitives only),
+ * purpose, or binding. Human-locked assets are left out; their gaps are a person's call.
+ */
+export function cryptoGaps(m: Model, service?: string) {
+  const out: { key: string; service: string; missing: string[]; asset_type: string; primitive: string | null; algorithm: string | null; key_size: number | null;
+    purpose: string; library: string | null; source: string; locations: string[] }[] = [];
+  for (const a of m.crypto.values()) {
+    if (service && a.service !== service) continue;
+    if (a.source === 'human') continue;
+    const missing: string[] = [];
+    if (a.asset_type === 'algorithm' && unk(a.algorithm)) missing.push('algorithm');
+    if (a.asset_type === 'algorithm' && KEYED.has(String(a.primitive)) && unk(a.key_size) && !/^(EC|ECDSA|ECDH|Ed25519|Ed448|X25519|X448)$/.test(String(a.algorithm)) && !a.curve) missing.push('key_size');
+    if (unk(a.purpose)) missing.push('purpose');
+    // A judged asset with no binding was looked at and left unbound (shared plumbing).
+    if (!a.bound_to && a.purpose !== 'non_security' && a.source !== 'llm') missing.push('bound_to');
+    if (!missing.length) continue;
+    out.push({
+      key: a.key, service: a.service, missing, asset_type: a.asset_type, primitive: a.primitive ?? null, algorithm: a.algorithm ?? null, key_size: a.key_size ?? null,
+      purpose: a.purpose ?? 'Unknown', library: a.library ?? null, source: a.source ?? 'parser',
+      locations: (a.citations ?? []).slice(0, 5).map((c: any) => `${c.file_path}:${c.line_start}`),
+    });
+  }
+  // Purpose and algorithm drive the rules; list those first.
+  const rank = (g: (typeof out)[number]) => (g.missing.includes('algorithm') ? 0 : g.missing.includes('purpose') ? 1 : g.missing.includes('key_size') ? 2 : 3);
+  return out.sort((x, y) => rank(x) - rank(y) || x.key.localeCompare(y.key));
 }
