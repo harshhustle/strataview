@@ -60,7 +60,7 @@ export async function scan(root: string, repoName?: string, branchName?: string,
   const ctx = new Ctx(root, repo, sha);
   const t0 = Date.now();
   const bundle: any = {
-    source: { connector: 'ci_cli', agent_name: 'strataview-cli', agent_version: '0.1.0', repo, ...g },
+    source: { connector: 'ci_cli', agent_name: 'strataview-cli', agent_version: '0.2.0', repo, ...g },
     mode: 'full', services: [], endpoints: [], outbound_calls: [], datastores: [], routing_facts: [],
   };
   const stats: Record<string, any> = {};
