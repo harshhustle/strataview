@@ -232,6 +232,11 @@ export const IngestBundle = Open({
     agent_version: OptStr,
     repo: OptStr,
     commit_sha: OptStr,
+    branch: OptStr, // branch the scanned commit is on; checked against the repo's tracked branch
+    remote_url: OptStr, // origin remote, without credentials
+    default_branch: OptStr, // the remote's default branch (origin/HEAD)
+    dirty: OptBool, // working tree had uncommitted changes when scanned
+    path_prefix: OptStr, // scan root inside the git repo; git path = path_prefix + "/" + citation file_path
   }),
   /** full: entities of the listed services missing from the bundle are marked removed. partial: merge only. */
   mode: Type.Optional(Type.Union([Type.Literal('full'), Type.Literal('partial')])),
@@ -240,6 +245,22 @@ export const IngestBundle = Open({
   outbound_calls: Type.Optional(Type.Array(OutboundCall)),
   datastores: Type.Optional(Type.Array(DataStore)),
   routing_facts: Type.Optional(Type.Array(RoutingFact)),
+  /** Committed changes since base_commit (scan --since): file names and hunk line ranges only, never content. */
+  changes: Type.Optional(
+    Open({
+      base_commit: Str,
+      head_commit: Str,
+      deleted_dirs: Type.Optional(Type.Array(Str)), // folders gone at head: services there are removed
+      files: Type.Array(
+        Open({
+          path: Str,
+          status: Str, // added | modified | deleted | renamed
+          old_path: OptStr,
+          hunks: Type.Union([Type.Array(Type.Tuple([Type.Integer(), Type.Integer(), Type.Integer(), Type.Integer()])), Type.Null()]),
+        }),
+      ),
+    }),
+  ),
 });
 export type IngestBundle = Static<typeof IngestBundle>;
 

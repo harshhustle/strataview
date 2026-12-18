@@ -4,3 +4,10 @@ data/
 samples/
 .strataview/
 *.log
+
+# Internal planning and review docs (not published)
+docs/PRD-v2.md
+docs/REVIEW-M5.md
+docs/PLAN-CBOM.md
+docs/PLAN-THREAT-MODEL.md
+docs/PLAN-PR-REVIEW.md

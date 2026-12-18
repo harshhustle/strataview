@@ -2,7 +2,8 @@ import { useEffect, useState } from 'react';
 import { Command } from 'cmdk';
 import { api, go, href, useApi, useRoute } from './api.ts';
 import { Logo, cx } from './ui.tsx';
-import { Overview, Findings, Services, ServicePage, Endpoints, EndpointPage, DatastorePage, Coverage, Settings } from './pages.tsx';
+import { Findings, FindingPage } from './findings.tsx';
+import { Overview, Services, ServicePage, Endpoints, EndpointPage, DatastorePage, Coverage, Settings } from './pages.tsx';
 import { FlowPage } from './flow.tsx';
 import { MapPage } from './map.tsx';
 import { GroupingPage } from './grouping.tsx';
@@ -56,7 +57,7 @@ function Shell({ me }: { me: Me }) {
   }, []);
 
   const org = r.org;
-  const section = ['service'].includes(r.page) ? 'services' : ['endpoint', 'flow'].includes(r.page) ? 'endpoints' : r.page === 'datastore' ? 'services' : r.page;
+  const section = ['service'].includes(r.page) ? 'services' : ['endpoint', 'flow'].includes(r.page) ? 'endpoints' : r.page === 'datastore' ? 'services' : r.page === 'finding' ? 'findings' : r.page;
   return (
     <div className="flex h-full">
       <aside className="flex w-56 shrink-0 flex-col bg-bedrock text-zinc-300">
@@ -120,7 +121,8 @@ function Shell({ me }: { me: Me }) {
 function Page({ org, page, params }: { org: string; page: string; params: URLSearchParams }) {
   switch (page) {
     case 'overview': return <Overview org={org} />;
-    case 'findings': return <Findings org={org} params={params} />;
+    case 'findings': return <Findings key={params.toString()} org={org} params={params} />;
+    case 'finding': return <FindingPage org={org} refId={params.get('ref')!} />;
     case 'services': return <Services org={org} />;
     case 'service': return <ServicePage org={org} name={params.get('name')!} />;
     case 'endpoints': return <Endpoints org={org} params={params} />;

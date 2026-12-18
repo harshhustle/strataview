@@ -186,3 +186,31 @@ export function Logo({ size = 22, onDark }: { size?: number; onDark?: boolean })
     </svg>
   );
 }
+
+/** How sure the model is about a finding. Neutral colours on purpose: confidence is not severity. */
+const CONF: Record<string, { label: string; cls: string; hint: string }> = {
+  confirmed: { label: 'Confirmed', cls: 'bg-zinc-900 text-white', hint: 'A person confirmed the deciding fact.' },
+  agent: { label: 'Agent-judged', cls: 'bg-ray-100 text-ray-800', hint: 'An agent read the code and decided. Worth a quick check.' },
+  scanner: { label: 'Scanner-detected', cls: 'bg-zinc-100 text-zinc-700', hint: 'Found by the deterministic scanner.' },
+  unassessed: { label: 'Not yet assessed', cls: 'border border-dashed border-zinc-400 text-zinc-600', hint: 'Nobody has checked the deciding fact yet.' },
+};
+export const confidenceLabel = (c: string) => CONF[c]?.label ?? c;
+export function Confidence({ c, title }: { c: string; title?: string }) {
+  const v = CONF[c] ?? CONF.scanner;
+  return <span title={title ?? v.hint} className={cx('inline-flex items-center whitespace-nowrap rounded-full px-2 py-0.5 text-[11px] font-medium', v.cls)}>{v.label}</span>;
+}
+
+/** A reach path drawn as a chain of nodes: Internet → gateway route → service · endpoint. */
+export function PathChain({ nodes }: { nodes: string[] }) {
+  if (!nodes?.length) return null;
+  return (
+    <div className="flex flex-wrap items-center gap-1 text-[12px]">
+      {nodes.map((n, i) => (
+        <span key={i} className="inline-flex items-center gap-1">
+          {i > 0 && <span aria-hidden className="text-zinc-400">→</span>}
+          <span className={cx('rounded-md border px-1.5 py-0.5', i === nodes.length - 1 ? 'border-zinc-300 bg-surface font-medium text-zinc-900' : 'border-zinc-200 bg-zinc-50 text-zinc-600')}>{n}</span>
+        </span>
+      ))}
+    </div>
+  );
+}

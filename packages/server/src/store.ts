@@ -12,6 +12,7 @@
 import { TypeCompiler } from '@sinclair/typebox/compiler';
 import { IngestBundle, DEFAULT_TAXONOMY, type Taxonomy } from '@strataview/schema';
 import type { Db } from './db.ts';
+import { applyChanges, type StaleFact } from './stale.ts';
 
 const checker = TypeCompiler.Compile(IngestBundle);
 export const KINDS = ['service', 'endpoint', 'outbound_call', 'datastore', 'routing_fact'] as const;
@@ -41,6 +42,40 @@ export interface IngestResult {
   locked_skipped: { kind: string; key: string; path: string }[];
   diff: { kind: string; key: string; change: 'added' | 'changed' | 'removed'; fields?: string[] }[];
   errors?: string[];
+  /** Non-blocking problems, e.g. a dirty scan or citations from another commit than the model's. */
+  warnings?: string[];
+  /** With `changes`: entities whose citations moved to the new commit, and judged facts whose cited code changed. */
+  entities_reanchored?: number;
+  stale_added?: number;
+  /** Stale facts this bundle re-judged and so cleared. */
+  stale_cleared?: number;
+}
+
+export interface RepoRow {
+  repo: string;
+  remote_url: string | null;
+  default_branch: string | null;
+  tracked_branch: string | null;
+  strict_commits: boolean;
+  last_branch: string | null;
+  last_commit: string | null;
+  last_dirty: boolean | null;
+  path_prefix: string | null;
+  last_run: number | null;
+  scanned_at: string | null;
+}
+/** The branch that feeds the live model: a person's choice, else the remote's default, else the first one scanned. */
+export const trackedBranch = (r: Pick<RepoRow, 'tracked_branch' | 'default_branch' | 'last_branch'> | undefined) =>
+  r ? r.tracked_branch ?? r.default_branch ?? r.last_branch : null;
+
+/** Every citation in a bundle entity, with the repo it belongs to when the citation names one. */
+function citationsIn(o: any, out: any[] = []): any[] {
+  if (Array.isArray(o)) o.forEach((x) => citationsIn(x, out));
+  else if (o && typeof o === 'object') {
+    if (typeof o.file_path === 'string' && 'line_start' in o) out.push(o);
+    for (const v of Object.values(o)) if (v && typeof v === 'object') citationsIn(v, out);
+  }
+  return out;
 }
 
 export function validateBundle(b: unknown): string[] {
@@ -55,6 +90,7 @@ function serviceOf(kind: Kind, d: any): string | null {
   return kind === 'service' ? d.name : kind === 'routing_fact' ? d.scope ?? null : d.service ?? null;
 }
 
+const sameSha = (a: string, b: string) => a === b || a.startsWith(b) || b.startsWith(a);
 const getPtr = (o: any, ptr: string) => ptr.split('/').filter(Boolean).reduce((a, k) => (a == null ? a : a[k]), o);
 function setPtr(o: any, ptr: string, v: any) {
   const parts = ptr.split('/').filter(Boolean);
@@ -137,7 +173,89 @@ export class Store {
     );
   }
 
-  async ingest(org: string, bundle: any, opts: { dryRun?: boolean } = {}): Promise<IngestResult> {
+  async listRepos(org: string): Promise<RepoRow[]> {
+    return this.db.query<RepoRow>(
+      `SELECT repo, remote_url, default_branch, tracked_branch, strict_commits, last_branch, last_commit, last_dirty, path_prefix, last_run, scanned_at
+       FROM repos WHERE org_id=$1 ORDER BY repo`,
+      [org],
+    );
+  }
+  /** Human settings for a repo: the branch that feeds the live model (null = automatic) and whether off-commit citations are rejected. */
+  async setRepoSettings(org: string, repo: string, b: { tracked_branch?: string | null; strict_commits?: boolean }) {
+    await this.ensureOrg(org);
+    await this.db.query(`INSERT INTO repos(org_id, repo) VALUES ($1,$2) ON CONFLICT DO NOTHING`, [org, repo]);
+    if ('tracked_branch' in b) await this.db.query(`UPDATE repos SET tracked_branch=$3 WHERE org_id=$1 AND repo=$2`, [org, repo, b.tracked_branch || null]);
+    if (b.strict_commits != null) await this.db.query(`UPDATE repos SET strict_commits=$3 WHERE org_id=$1 AND repo=$2`, [org, repo, !!b.strict_commits]);
+    this.bump(org);
+    return (await this.listRepos(org)).find((r) => r.repo === repo);
+  }
+
+  /**
+   * Branch and commit checks before an ingest. A bundle that names its branch must come from the repo's tracked
+   * branch (other branches belong in a what-if review, not the live model) unless allowUntrackedBranch. Partial
+   * bundles (agent enrichment) whose citations point at another commit than the repo's latest full scan get a
+   * warning, or are rejected when the repo has strict_commits.
+   */
+  private async checkProvenance(org: string, bundle: any, existingRows: EntityRow[], opts: { allowUntrackedBranch?: boolean }) {
+    const errors: string[] = [];
+    const warnings: string[] = [];
+    const s = bundle.source ?? {};
+    const repos = new Map((await this.listRepos(org)).map((r) => [r.repo, r]));
+    if (s.repo && s.branch) {
+      const tracked = trackedBranch(repos.get(s.repo)) ?? s.default_branch ?? null;
+      if (tracked && s.branch !== tracked && !opts.allowUntrackedBranch)
+        errors.push(
+          `branch "${s.branch}" is not the tracked branch "${tracked}" of repo "${s.repo}", so it would overwrite the live model. ` +
+            `Scan "${tracked}" instead, set another tracked branch (PUT /repos), or push with allow_untracked_branch=true.`,
+        );
+    }
+    if (s.dirty) warnings.push(`repo "${s.repo ?? '?'}" was scanned with uncommitted changes; cited lines may not match commit ${String(s.commit_sha ?? '?').slice(0, 7)}`);
+    if (bundle.mode !== 'full') {
+      const svcRepo = new Map(existingRows.filter((r) => r.kind === 'service').map((r) => [r.key, r.data?.repo as string | undefined]));
+      for (const s2 of bundle.services ?? []) if (s2.repo) svcRepo.set(s2.name, s2.repo);
+      const off = new Map<string, Map<string, number>>(); // repo -> cited commit -> count
+      for (const kind of KINDS)
+        for (const item of (bundle[BUNDLE_FIELD[kind]] ?? []) as any[]) {
+          const entityRepo = svcRepo.get(serviceOf(kind, item) ?? '') ?? s.repo;
+          for (const c of citationsIn(item)) {
+            const repo = c.repo ?? entityRepo;
+            const at = repos.get(repo)?.last_commit;
+            if (!repo || !at || !c.commit_sha || c.commit_sha === at || at.startsWith(c.commit_sha) || c.commit_sha.startsWith(at)) continue;
+            const m = off.get(repo) ?? new Map<string, number>();
+            m.set(c.commit_sha, (m.get(c.commit_sha) ?? 0) + 1);
+            off.set(repo, m);
+          }
+        }
+      for (const [repo, shas] of off) {
+        const r = repos.get(repo)!;
+        const msg = `repo "${repo}": the model is at ${r.last_commit!.slice(0, 7)} (branch ${r.last_branch ?? '?'}), but ${[...shas]
+          .map(([sha, n]) => `${n} citation${n > 1 ? 's use' : ' uses'} ${sha.slice(0, 7)}`)
+          .join(', ')}. Check out ${r.last_commit!.slice(0, 7)} and re-read, or rescan the tracked branch first.`;
+        (r.strict_commits ? errors : warnings).push(msg);
+      }
+    }
+    return { errors, warnings };
+  }
+
+  /** After a successful ingest: remember where the repo's code came from; a full scan also moves its model commit. */
+  private async recordRepo(org: string, bundle: any, runId: number) {
+    const s = bundle.source ?? {};
+    if (!s.repo || !(s.commit_sha || s.remote_url || s.branch)) return;
+    await this.db.query(`INSERT INTO repos(org_id, repo) VALUES ($1,$2) ON CONFLICT DO NOTHING`, [org, s.repo]);
+    await this.db.query(
+      // With no remote default branch known, the first branch a full scan comes from becomes the default.
+      `UPDATE repos SET remote_url=COALESCE($3, remote_url), default_branch=COALESCE($4, default_branch, $6), path_prefix=COALESCE($5, path_prefix)
+       WHERE org_id=$1 AND repo=$2`,
+      [org, s.repo, s.remote_url ?? null, s.default_branch ?? null, s.path_prefix ?? null, bundle.mode === 'full' ? s.branch ?? null : null],
+    );
+    if (bundle.mode === 'full' && s.commit_sha)
+      await this.db.query(
+        `UPDATE repos SET last_branch=$3, last_commit=$4, last_dirty=$5, last_run=$6, scanned_at=now() WHERE org_id=$1 AND repo=$2`,
+        [org, s.repo, s.branch ?? null, s.commit_sha, s.dirty ?? null, runId],
+      );
+  }
+
+  async ingest(org: string, bundle: any, opts: { dryRun?: boolean; allowUntrackedBranch?: boolean } = {}): Promise<IngestResult> {
     const errors = validateBundle(bundle);
     const result: IngestResult = { run_id: null, dry_run: !!opts.dryRun, counts: {}, locked_skipped: [], diff: [] };
     if (errors.length) return { ...result, errors };
@@ -147,9 +265,33 @@ export class Store {
       `SELECT kind, key, service, data, locked_fields, status FROM entities WHERE org_id=$1`,
       [org],
     );
+    const prov = await this.checkProvenance(org, bundle, existingRows, opts);
+    if (prov.warnings.length) result.warnings = prov.warnings;
+    if (prov.errors.length) return { ...result, errors: prov.errors };
     const existing = new Map(existingRows.map((r) => [`${r.kind}\u0000${r.key}`, r]));
     const writes: { kind: Kind; key: string; service: string | null; data: any; status: string; isNew: boolean }[] = [];
     const seen = new Set<string>();
+
+    // A diff since the model's commit: move still-valid citations to the new commit, collect judged facts whose code changed.
+    const original = new Map<string, any>();
+    let stale: StaleFact[] = [];
+    const src = bundle.source ?? {};
+    if (bundle.changes && src.repo) {
+      const repoRow = (await this.listRepos(org)).find((r) => r.repo === src.repo);
+      if (repoRow?.last_commit && !sameSha(repoRow.last_commit, bundle.changes.base_commit))
+        (result.warnings ??= []).push(
+          `changes start at ${bundle.changes.base_commit.slice(0, 7)} but the model of "${src.repo}" is at ${repoRow.last_commit.slice(0, 7)}; citations made at ${repoRow.last_commit.slice(0, 7)} were not checked. Use scan --since model.`,
+        );
+      const svcRepo = new Map(existingRows.filter((r) => r.kind === 'service').map((r) => [r.key, r.data?.repo as string | undefined]));
+      const r = applyChanges(existingRows, bundle.changes, src.repo, svcRepo);
+      stale = r.stale;
+      for (const [id, data] of r.updated) {
+        const row = existing.get(id)!;
+        original.set(id, row.data);
+        row.data = data;
+      }
+      result.stale_added = stale.length;
+    }
 
     for (const kind of KINDS) {
       const c = (result.counts[kind] = { added: 0, changed: 0, unchanged: 0, removed: 0 });
@@ -168,7 +310,7 @@ export class Store {
         const skipped: string[] = [];
         const merged = mergeEntity(prev.status === 'active' ? prev.data : {}, item, prev.locked_fields ?? [], skipped);
         skipped.forEach((p) => result.locked_skipped.push({ kind, key, path: p }));
-        const fields = changedFields(prev.data, merged);
+        const fields = changedFields(original.get(id) ?? prev.data, merged);
         if (fields.length || prev.status !== 'active') {
           c.changed++;
           result.diff.push({ kind, key, change: 'changed', fields });
@@ -179,14 +321,52 @@ export class Store {
 
     if (bundle.mode === 'full') {
       const svcs = new Set<string>((bundle.services ?? []).map((s: any) => s.name));
+      // An incremental scan cannot list a service whose whole folder was deleted: remove it and everything it owns.
+      const gone = new Set<string>();
+      const deletedDirs: string[] = (bundle.changes?.deleted_dirs ?? []).map((d: string) => d.replace(/\/$/, ''));
+      if (deletedDirs.length && src.repo)
+        for (const r of existingRows) {
+          if (r.kind !== 'service' || r.status !== 'active' || r.data?.repo !== src.repo || svcs.has(r.key)) continue;
+          const dir = String(r.data?.repo_path ?? '.').replace(/\/$/, '');
+          if (dir !== '.' && deletedDirs.some((d) => dir === d || dir.startsWith(`${d}/`))) gone.add(r.key);
+        }
       for (const r of existingRows) {
-        if (r.status !== 'active' || r.kind === 'service' || !r.service || !svcs.has(r.service)) continue;
+        if (r.kind === 'service' && gone.has(r.key)) {
+          result.counts.service.removed++;
+          result.diff.push({ kind: 'service', key: r.key, change: 'removed' });
+          writes.push({ kind: 'service', key: r.key, service: r.key, data: r.data, status: 'removed', isNew: false });
+        }
+        if (r.status !== 'active' || r.kind === 'service' || !r.service || !(svcs.has(r.service) || gone.has(r.service))) continue;
         if (seen.has(`${r.kind}\u0000${r.key}`)) continue;
         result.counts[r.kind].removed++;
         result.diff.push({ kind: r.kind, key: r.key, change: 'removed' });
         writes.push({ kind: r.kind, key: r.key, service: r.service, data: r.data, status: 'removed', isNew: false });
       }
     }
+
+    // Entities the bundle did not mention but whose citations moved.
+    const written = new Set(writes.map((w) => `${w.kind}\u0000${w.key}`));
+    for (const id of original.keys()) {
+      if (written.has(id)) continue;
+      const r = existing.get(id)!;
+      writes.push({ kind: r.kind, key: r.key, service: r.service, data: r.data, status: 'active', isNew: false });
+    }
+    if (bundle.changes) result.entities_reanchored = original.size;
+
+    // Stale facts this bundle re-judges: an agent or person sending a value at a stale fact's pointer clears it.
+    const openStale = await this.db.query<{ kind: string; key: string; pointer: string }>(`SELECT kind, key, pointer FROM stale_facts WHERE org_id=$1`, [org]);
+    const clear: typeof openStale = [];
+    if (src.connector !== 'ci_cli') {
+      const incoming = new Map<string, any>();
+      for (const kind of KINDS) for (const item of (bundle[BUNDLE_FIELD[kind]] ?? []) as any[]) incoming.set(`${kind}\u0000${keyOf(kind, item)}`, item);
+      for (const st of openStale) {
+        const item = incoming.get(`${st.kind}\u0000${st.key}`);
+        if (item && getPtr(item, st.pointer) !== undefined) clear.push(st);
+      }
+    }
+    const removedIds = new Set(writes.filter((w) => w.status === 'removed').map((w) => `${w.kind}\u0000${w.key}`));
+    for (const st of openStale) if (removedIds.has(`${st.kind}\u0000${st.key}`)) clear.push(st);
+    result.stale_cleared = clear.length || undefined;
 
     if (opts.dryRun) return result;
 
@@ -208,8 +388,27 @@ export class Store {
         [org, w.kind, w.key, w.service, JSON.stringify(w.data), w.status, runId],
       );
     }
+    for (const st of clear) await this.db.query(`DELETE FROM stale_facts WHERE org_id=$1 AND kind=$2 AND key=$3 AND pointer=$4`, [org, st.kind, st.key, st.pointer]);
+    for (const st of stale.filter((x) => !removedIds.has(`${x.kind}\u0000${x.key}`)))
+      await this.db.query(
+        `INSERT INTO stale_facts(org_id, kind, key, pointer, service, source, reason, file, line_start, line_end, snippet, base_commit, head_commit, run_id)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+         ON CONFLICT (org_id, kind, key, pointer) DO UPDATE SET reason=$7, file=$8, line_start=$9, line_end=$10, snippet=$11, base_commit=$12, head_commit=$13, run_id=$14, created_at=now()`,
+        [org, st.kind, st.key, st.pointer, st.service, st.source, st.reason, st.file, st.line_start, st.line_end, st.snippet,
+          bundle.changes.base_commit, bundle.changes.head_commit, runId],
+      );
+    await this.recordRepo(org, bundle, runId);
     this.bump(org);
     return result;
+  }
+
+  /** Judged facts whose cited code changed since they were judged, oldest first. */
+  async listStale(org: string, service?: string, limit = 200) {
+    return this.db.query(
+      `SELECT kind, key, service, pointer, source, reason, file, line_start, line_end, snippet, base_commit, head_commit, created_at
+       FROM stale_facts WHERE org_id=$1 ${service ? 'AND service=$3' : ''} ORDER BY created_at, kind, key LIMIT $2`,
+      service ? [org, limit, service] : [org, limit],
+    );
   }
 
   /** Human edit: sets values at JSON pointers and locks them against future ingests. */
@@ -223,6 +422,10 @@ export class Store {
       if (ch.lock !== false) locks.add(ch.path);
       else locks.delete(ch.path);
     }
+    // A person editing at or inside a stale fact has re-judged it.
+    for (const st of await this.db.query<{ pointer: string }>(`SELECT pointer FROM stale_facts WHERE org_id=$1 AND kind=$2 AND key=$3`, [org, kind, key]))
+      if (changes.some((ch) => ch.path === st.pointer || ch.path.startsWith(st.pointer + '/') || st.pointer.startsWith(ch.path + '/')))
+        await this.db.query(`DELETE FROM stale_facts WHERE org_id=$1 AND kind=$2 AND key=$3 AND pointer=$4`, [org, kind, key, st.pointer]);
     await this.db.query(`UPDATE entities SET data=$4, locked_fields=$5, updated_at=now() WHERE org_id=$1 AND kind=$2 AND key=$3`, [
       org, kind, key, JSON.stringify(data), JSON.stringify([...locks]),
     ]);
@@ -254,6 +457,47 @@ export class Store {
       [org, findingId, status, note ?? null],
     );
     this.bump(org);
+  }
+
+  /**
+   * SV ids for findings: one group number per rule + service, one item number per occurrence in it. New groups
+   * and items are numbered in the order given (worst first), after the highest number already used.
+   */
+  async findingRefs(org: string, findings: { id: string; group_key: string }[]): Promise<Map<string, { group: number; item: number }>> {
+    const groups = new Map(
+      (await this.db.query<{ group_key: string; seq: number }>(`SELECT group_key, seq FROM finding_groups WHERE org_id=$1`, [org])).map((r) => [r.group_key, Number(r.seq)]),
+    );
+    const refs = new Map(
+      (await this.db.query<{ finding_id: string; group_key: string; item: number }>(`SELECT finding_id, group_key, item FROM finding_refs WHERE org_id=$1`, [org])).map((r) => [r.finding_id, r]),
+    );
+    let nextGroup = Math.max(0, ...groups.values()) + 1;
+    const nextItem = new Map<string, number>();
+    for (const r of refs.values()) nextItem.set(r.group_key, Math.max(nextItem.get(r.group_key) ?? 1, Number(r.item) + 1));
+    const newGroups: [string, number][] = [];
+    const newRefs: [string, string, number][] = [];
+    for (const f of findings) {
+      if (!groups.has(f.group_key)) { groups.set(f.group_key, nextGroup); newGroups.push([f.group_key, nextGroup++]); }
+      if (refs.has(f.id)) continue;
+      const item = nextItem.get(f.group_key) ?? 1;
+      nextItem.set(f.group_key, item + 1);
+      refs.set(f.id, { finding_id: f.id, group_key: f.group_key, item });
+      newRefs.push([f.id, f.group_key, item]);
+    }
+    const insert = async (sql: string, cols: number, rows: unknown[][]) => {
+      for (let i = 0; i < rows.length; i += 200) {
+        const chunk = rows.slice(i, i + 200);
+        const values = chunk.map((_, r) => `($1,${Array.from({ length: cols }, (_, c) => `$${2 + r * cols + c}`).join(',')})`).join(',');
+        await this.db.query(`${sql} VALUES ${values} ON CONFLICT DO NOTHING`, [org, ...chunk.flat()]);
+      }
+    };
+    await insert(`INSERT INTO finding_groups(org_id, group_key, seq)`, 2, newGroups);
+    await insert(`INSERT INTO finding_refs(org_id, finding_id, group_key, item)`, 3, newRefs);
+    const out = new Map<string, { group: number; item: number }>();
+    for (const f of findings) {
+      const r = refs.get(f.id)!;
+      out.set(f.id, { group: groups.get(r.group_key)!, item: Number(r.item) });
+    }
+    return out;
   }
 
   async getGrouping(org: string): Promise<Map<string, GroupingEntry>> {

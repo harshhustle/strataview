@@ -6,11 +6,11 @@ import type { AuthKit } from './auth.ts';
 import { TIERS } from '@strataview/schema';
 import { groupingContext, setGrouping, setDomainDepth, setDomainColor, depthMap, colorMap, type Assignment } from './grouping.ts';
 import type { Store, Kind } from './store.ts';
-import { KINDS } from './store.ts';
+import { KINDS, trackedBranch } from './store.ts';
 import type { ModelCache, Model } from './model.ts';
 import { highestSensitivity } from './model.ts';
 import { buildFlow, flowDossier } from './flows.ts';
-import { RULES } from './rules.ts';
+import { RULES, BUCKETS, isSecurity } from './rules.ts';
 
 const searchCache = new WeakMap<Model, { type: string; label: string; sub: string; key: string; service: string }[]>();
 function searchIndex(m: Model) {
@@ -39,7 +39,7 @@ function searchIndex(m: Model) {
 
 function serviceSummary(m: Model, name: string) {
   const s = m.services.get(name)!;
-  const f = m.findings.filter((x) => x.service === name && x.status === 'Open');
+  const f = m.findings.filter((x) => x.service === name && x.status === 'Open' && isSecurity(x));
   return {
     name: s.name,
     domain_cluster: s.domain_cluster,
@@ -62,7 +62,7 @@ function serviceSummary(m: Model, name: string) {
 function endpointRow(m: Model, key: string) {
   const e = m.endpoints.get(key)!;
   const d = e.data;
-  const f = m.findings.filter((x) => x.target_key === key && x.status === 'Open');
+  const f = m.findings.filter((x) => x.target_key === key && x.status === 'Open' && isSecurity(x));
   return {
     key, service: e.service, method: d.method, path: d.path, protocol: d.protocol, visibility: e.visibility, exposure: e.exposure,
     authn: d.authn?.mechanism ?? 'Unknown', authz: d.authz?.model ?? 'Unknown', validation: d.input_validation?.library ?? 'Unknown',
@@ -86,21 +86,24 @@ export function registerApi(app: FastifyInstance, store: Store, cache: ModelCach
       .filter((o) => o.role);
   });
   app.get('/api/v1/rules', async () => RULES);
+  app.get('/api/v1/buckets', async () => BUCKETS);
 
   app.post<Q & { Body: any }>(`${P}/ingest`, async (req, reply) => {
-    const r = await store.ingest(req.params.org, req.body, { dryRun: req.query.dry_run === 'true' });
+    const r = await store.ingest(req.params.org, req.body, { dryRun: req.query.dry_run === 'true', allowUntrackedBranch: req.query.allow_untracked_branch === 'true' });
     if (r.errors) reply.code(400);
     return r;
   });
 
   app.get<Q>(`${P}/overview`, async (req) => {
     const m = await model(req.params.org);
-    const open = m.findings.filter((f) => f.status === 'Open');
+    const open = m.findings.filter((f) => f.status === 'Open' && isSecurity(f));
     const bySev: Record<string, number> = {};
     const byRule: Record<string, number> = {};
+    const byBucket: Record<string, number> = {};
     for (const f of open) {
       bySev[f.severity] = (bySev[f.severity] ?? 0) + 1;
       byRule[f.rule] = (byRule[f.rule] ?? 0) + 1;
+      byBucket[f.bucket] = (byBucket[f.bucket] ?? 0) + 1;
     }
     const eps = [...m.endpoints.values()];
     return {
@@ -113,6 +116,8 @@ export function registerApi(app: FastifyInstance, store: Store, cache: ModelCach
       edges_by_status: m.edges.reduce((a: any, e) => ((a[e.status] = (a[e.status] ?? 0) + 1), a), {}),
       findings_by_severity: bySev,
       findings_by_rule: byRule,
+      findings_by_bucket: byBucket,
+      coverage_gaps: m.findings.filter((f) => f.status === 'Open' && !isSecurity(f)).length,
       built_at: m.builtAt,
     };
   });
@@ -167,8 +172,21 @@ export function registerApi(app: FastifyInstance, store: Store, cache: ModelCach
     const m = await model(req.params.org);
     const q = req.query;
     return m.findings.filter(
-      (f) => (!q.severity || f.severity === q.severity) && (!q.rule || f.rule === q.rule) && (!q.service || f.service === q.service) && (!q.status || f.status === q.status),
+      (f) =>
+        (!q.severity || f.severity === q.severity) && (!q.rule || f.rule === q.rule) && (!q.service || f.service === q.service) && (!q.status || f.status === q.status) &&
+        // Coverage gaps only when asked for by bucket or rule; they are not security findings.
+        (q.bucket ? f.bucket === q.bucket : q.rule ? true : isSecurity(f)),
     );
+  });
+  // One finding (SV-12-3) or one issue (SV-12): the finding, plus every occurrence of the same rule in the same service.
+  app.get<Q>(`${P}/finding`, async (req, reply) => {
+    const m = await model(req.params.org);
+    const ref = (req.query.ref ?? '').toUpperCase();
+    const finding = m.findings.find((f) => f.ref === ref || f.id === req.query.ref) ?? null;
+    const group = finding?.group_ref ?? ref;
+    const items = m.findings.filter((f) => f.group_ref === group);
+    if (!items.length) return reply.code(404).send({ error: `no finding ${req.query.ref}` });
+    return { ref: finding?.ref ?? group, group_ref: group, finding, items };
   });
   app.put<Q & { Body: { finding_id: string; status: string; note?: string } }>(`${P}/triage`, async (req) => {
     const ok = ['Open', 'Accepted_Risk', 'False_Positive', 'Fixed'];
@@ -179,13 +197,13 @@ export function registerApi(app: FastifyInstance, store: Store, cache: ModelCach
   app.get<Q>(`${P}/flow`, async (req, reply) => {
     const m = await model(req.params.org);
     if (!m.endpoints.has(req.query.key)) return reply.code(404).send({ error: 'not found' });
-    const flow = buildFlow(m, req.query.key, Number(req.query.depth ?? 10));
+    const flow = buildFlow(m, req.query.key, Number(req.query.depth ?? 10), { upstream: true });
     const endpoints = Object.fromEntries(flow.hops.filter((h) => h.endpoint_key).map((h) => [h.endpoint_key, endpointRow(m, h.endpoint_key!)]));
-    return { ...flow, endpoints, findings: m.findings.filter((f) => flow.hops.some((h) => h.endpoint_key === f.target_key || h.edge_key === f.target_key)) };
+    return { ...flow, endpoints, findings: m.findings.filter((f) => isSecurity(f) && flow.hops.some((h) => h.endpoint_key === f.target_key || h.edge_key === f.target_key)) };
   });
   app.get<Q>(`${P}/flow/dossier.md`, async (req, reply) => {
     const m = await model(req.params.org);
-    const md = flowDossier(m, buildFlow(m, req.query.key));
+    const md = flowDossier(m, buildFlow(m, req.query.key, 10, { upstream: true }));
     reply.header('content-type', 'text/markdown; charset=utf-8').header('content-disposition', 'attachment; filename="flow-dossier.md"');
     return md;
   });
@@ -312,6 +330,18 @@ export function registerApi(app: FastifyInstance, store: Store, cache: ModelCach
     if (!KINDS.includes(req.body.kind)) throw Object.assign(new Error('bad kind'), { statusCode: 400 });
     return store.patchEntity(req.params.org, req.body.kind, req.body.key, req.body.changes);
   });
+  // Repos: remote, tracked branch and the commit the model is at. PUT sets the tracked branch (null = automatic) and strict_commits.
+  app.get<Q>(`${P}/repos`, async (req) => {
+    const m = await model(req.params.org);
+    return [...m.repos.values()].map((r) => ({ ...r, effective_tracked_branch: trackedBranch(r) }));
+  });
+  app.put<Q & { Body: { repo: string; tracked_branch?: string | null; strict_commits?: boolean } }>(`${P}/repos`, async (req, reply) => {
+    const b = req.body ?? ({} as any);
+    if (!b.repo) return reply.code(400).send({ error: 'repo is required' });
+    const r = await store.setRepoSettings(req.params.org, b.repo, b);
+    return { ...r, effective_tracked_branch: trackedBranch(r) };
+  });
+  app.get<Q>(`${P}/stale`, async (req) => store.listStale(req.params.org, req.query.service || undefined, Math.min(Number(req.query.limit) || 200, 1000)));
   app.get<Q>(`${P}/runs`, async (req) => store.listRuns(req.params.org));
   app.get<Q>(`${P}/run`, async (req) => store.getRun(req.params.org, Number(req.query.id)));
   app.get<Q>(`${P}/facts`, async (req) => (await model(req.params.org)).facts);

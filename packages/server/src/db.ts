@@ -62,6 +62,22 @@ const MIGRATIONS = [
      updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
      PRIMARY KEY (org_id, finding_id)
    )`,
+  // Stable, human-readable finding ids: SV-<group> for a rule in a service, SV-<group>-<item> for one occurrence.
+  // Assigned the first time a finding appears and never reused, so ids survive re-scans.
+  `CREATE TABLE IF NOT EXISTS finding_groups (
+     org_id TEXT NOT NULL REFERENCES orgs(id),
+     group_key TEXT NOT NULL,
+     seq INT NOT NULL,
+     PRIMARY KEY (org_id, group_key),
+     UNIQUE (org_id, seq)
+   )`,
+  `CREATE TABLE IF NOT EXISTS finding_refs (
+     org_id TEXT NOT NULL REFERENCES orgs(id),
+     finding_id TEXT NOT NULL,
+     group_key TEXT NOT NULL,
+     item INT NOT NULL,
+     PRIMARY KEY (org_id, finding_id)
+   )`,
   // Org-wide grouping decisions (tier + domain per service). source 'human' always wins over 'llm'.
   `CREATE TABLE IF NOT EXISTS groupings (
      org_id TEXT NOT NULL REFERENCES orgs(id),
@@ -103,6 +119,42 @@ const MIGRATIONS = [
      added_by TEXT,
      created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
      PRIMARY KEY (email, org_id)
+   )`,
+  // Where each repo's code comes from and which branch feeds the live model. tracked_branch is a person's override;
+  // without it the remote's default branch, then the first branch scanned, is tracked. last_* is the latest full scan.
+  `CREATE TABLE IF NOT EXISTS repos (
+     org_id TEXT NOT NULL REFERENCES orgs(id),
+     repo TEXT NOT NULL,
+     remote_url TEXT,
+     default_branch TEXT,
+     tracked_branch TEXT,
+     strict_commits BOOLEAN NOT NULL DEFAULT false,
+     last_branch TEXT,
+     last_commit TEXT,
+     last_dirty BOOLEAN,
+     path_prefix TEXT,
+     last_run INT,
+     scanned_at TIMESTAMPTZ,
+     PRIMARY KEY (org_id, repo)
+   )`,
+  // Judged facts (llm/human) whose cited code changed in a scanned diff; cleared when someone re-judges the fact.
+  `CREATE TABLE IF NOT EXISTS stale_facts (
+     org_id TEXT NOT NULL REFERENCES orgs(id),
+     kind TEXT NOT NULL,
+     key TEXT NOT NULL,
+     pointer TEXT NOT NULL,
+     service TEXT,
+     source TEXT NOT NULL,
+     reason TEXT NOT NULL,
+     file TEXT,
+     line_start INT,
+     line_end INT,
+     snippet TEXT,
+     base_commit TEXT,
+     head_commit TEXT,
+     run_id INT,
+     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+     PRIMARY KEY (org_id, kind, key, pointer)
    )`,
 ];
 

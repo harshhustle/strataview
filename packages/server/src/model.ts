@@ -5,7 +5,7 @@
  * a few milliseconds and keeps every query simple.
  */
 import { SENSITIVITY_RANK, type Field, type Taxonomy } from '@strataview/schema';
-import type { Store, EntityRow, GroupingEntry } from './store.ts';
+import type { Store, EntityRow, GroupingEntry, RepoRow } from './store.ts';
 
 export type GroupSource = 'human' | 'llm' | 'bundle' | 'rule' | 'heuristic';
 import { link, type Edge } from './linker.ts';
@@ -51,6 +51,8 @@ export interface Model {
   inboundByEndpoint: Map<string, Edge[]>;
   inboundByService: Map<string, Edge[]>;
   findings: Finding[];
+  /** Per repo: remote, tracked branch and the commit the model was last scanned at. */
+  repos: Map<string, RepoRow>;
   builtAt: string;
 }
 
@@ -133,7 +135,7 @@ function heuristicTier(s: Svc): string {
   return 'Backend';
 }
 
-export function buildModel(org: string, version: number, taxonomy: Taxonomy, rows: EntityRow[], triage: Map<string, any>, grouping: Map<string, GroupingEntry> = new Map()): Model {
+export function buildModel(org: string, version: number, taxonomy: Taxonomy, rows: EntityRow[], triage: Map<string, any>, grouping: Map<string, GroupingEntry> = new Map(), repos: RepoRow[] = []): Model {
   const tag = makeTagger(taxonomy);
   const rank = new Map(taxonomy.trust_boundaries.map((b) => [b.id, b.rank]));
   const rules = (taxonomy.assignment_rules ?? []).map((r) => ({ ...r, re: new RegExp(r.pattern, 'i') }));
@@ -237,7 +239,7 @@ export function buildModel(org: string, version: number, taxonomy: Taxonomy, row
   const model: Model = {
     org, version, taxonomy, services, endpoints, calls, datastores, facts,
     edges: [], edgesByEndpoint: new Map(), inboundByEndpoint: new Map(), inboundByService: new Map(),
-    findings: [], builtAt: new Date().toISOString(),
+    findings: [], repos: new Map(repos.map((r) => [r.repo, r])), builtAt: new Date().toISOString(),
   };
   model.edges = link(model);
   for (const e of model.edges) {
@@ -262,8 +264,16 @@ export class ModelCache {
     const v = this.store.versionOf(org);
     const hit = this.cache.get(org);
     if (hit && hit.version === v) return hit;
-    const [tax, rows, triage, grouping] = await Promise.all([this.store.getTaxonomy(org), this.store.loadEntities(org), this.store.triage(org), this.store.getGrouping(org)]);
-    const m = buildModel(org, v, tax, rows, triage, grouping);
+    const [tax, rows, triage, grouping, repos] = await Promise.all([
+      this.store.getTaxonomy(org), this.store.loadEntities(org), this.store.triage(org), this.store.getGrouping(org), this.store.listRepos(org),
+    ]);
+    const m = buildModel(org, v, tax, rows, triage, grouping, repos);
+    const refs = await this.store.findingRefs(org, m.findings.map((f) => ({ id: f.id, group_key: `${f.rule}|${f.service}` })));
+    for (const f of m.findings) {
+      const r = refs.get(f.id)!;
+      f.group_ref = `SV-${r.group}`;
+      f.ref = `SV-${r.group}-${r.item}`;
+    }
     this.cache.set(org, m);
     return m;
   }

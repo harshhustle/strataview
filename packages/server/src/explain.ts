@@ -1,0 +1,341 @@
+/**
+ * Turns a raw rule hit into an explanation a reader can act on: the specific facts behind it (each with its
+ * citation), how the target is reached, what an attacker could do, how sure we are, and a fix for the stack
+ * the service actually uses. Everything here is derived from the model; nothing is guessed.
+ */
+import type { Model, Ep, Svc } from './model.ts';
+import type { Edge } from './linker.ts';
+
+export type Confidence = 'confirmed' | 'agent' | 'scanner' | 'unassessed';
+export interface Fact { text: string; citation?: any }
+export interface Fix { summary: string; snippet?: string; lang?: string }
+export interface Explanation {
+  facts: Fact[];
+  path: string[];
+  scenario: string;
+  impact: string[];
+  confidence_reason: string;
+  fix: Fix;
+}
+export interface Ctx {
+  ep?: Ep;
+  idParams?: string[];
+  leaked?: { path: string; tag: string }[];
+  edge?: Edge;
+  target?: Svc | null;
+  targetEp?: Ep | null;
+  ds?: any;
+  container?: any;
+  fields?: any[];
+  secret?: any;
+  unresolved?: Edge[];
+  svc?: Svc;
+  unknownAuth?: string[];
+}
+
+const unknown = (x: any) => x == null || x === 'Unknown';
+const WRITE = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+const first = (a?: any[]) => (a && a.length ? a[0] : undefined);
+const list = (xs: string[], n = 6) => (xs.length > n ? `${xs.slice(0, n).join(', ')} and ${xs.length - n} more` : xs.join(', '));
+const code = (s: string) => `\`${s}\``;
+const srcLabel = (s?: string | null) => (s === 'human' ? 'set by a person' : s === 'llm' ? 'judged by an agent' : 'found by the scanner');
+
+function confidenceOf(value: any, source: string | null | undefined, what: string): { confidence: Confidence; reason: string } {
+  if (unknown(value)) return { confidence: 'unassessed', reason: `${what} has not been assessed yet; nothing in the model says one way or the other.` };
+  if (source === 'human') return { confidence: 'confirmed', reason: `${what} was confirmed by a person.` };
+  if (source === 'llm') return { confidence: 'agent', reason: `${what} was judged by an agent that read the code. Worth a quick check.` };
+  return { confidence: 'scanner', reason: `${what} comes from the scanner, which can miss custom filters or code it cannot follow.` };
+}
+
+const stack = (m: Model, service: string) => {
+  const d = m.services.get(service)?.data ?? {};
+  const s = `${d.framework ?? ''} ${d.language ?? ''}`;
+  return /spring|java|kotlin/i.test(s) ? 'spring' : /express|node|javascript|typescript|nest|koa|fastify/i.test(s) ? 'node' : 'other';
+};
+
+/** Entity name from an id parameter: orderId -> order, user_id -> user. */
+const entityOf = (p: string) => p.replace(/(_?id|Id|_?number|No)$/i, '') || 'resource';
+
+function endpointPath(m: Model, ep: Ep): string[] {
+  const self = `${ep.service} · ${ep.data.method} ${ep.data.path}`;
+  if (ep.visibility === 'Public_Internet' || ep.visibility === 'Partner_External') {
+    const who = ep.visibility === 'Partner_External' ? 'Partner network' : 'Internet';
+    const ex = ep.exposure ?? '';
+    if (ex.startsWith('via ')) return [who, ex.slice(4), self];
+    return [ex ? `${who} (${ex})` : who, self];
+  }
+  const callers = [...new Set((m.inboundByEndpoint.get(ep.key) ?? []).map((e) => e.from_service))];
+  return callers.length ? [list(callers, 3), self] : [`${ep.visibility.replace(/_/g, ' ')}`, self];
+}
+
+function edgePath(m: Model, e: Edge): string[] {
+  const from = e.from_endpoint ? `${e.from_service} · ${m.endpoints.get(e.from_endpoint)?.data.path ?? ''}` : e.from_service;
+  const via = `${e.protocol === 'REST' ? (e.tls === false ? 'HTTP (plaintext)' : 'HTTP') : e.protocol}${e.path ? ` ${e.path}` : ''}`;
+  const to = e.to_endpoint ? `${e.to_service} · ${m.endpoints.get(e.to_endpoint)?.data.method} ${m.endpoints.get(e.to_endpoint)?.data.path}` : e.to_service ?? e.external_name ?? '?';
+  return [from, via, to];
+}
+
+/** Facts every endpoint finding can use. */
+function epFacts(ep: Ep, which: ('handler' | 'exposure' | 'authn' | 'authz' | 'ownership' | 'validation')[]): Fact[] {
+  const d = ep.data;
+  const out: Fact[] = [];
+  for (const w of which) {
+    if (w === 'handler' && d.handler?.symbol) out.push({ text: `Handled by ${code(d.handler.symbol)}${d.handler.file ? ` in ${d.handler.file}` : ''}.`, citation: first(d.citations) });
+    if (w === 'exposure') {
+      if (ep.visibility === 'Public_Internet') out.push({ text: `Reachable from the internet${ep.exposure ? ` (${ep.exposure})` : ''}.` });
+      else if (ep.visibility === 'Partner_External') out.push({ text: `Reachable by partners${ep.exposure ? ` (${ep.exposure})` : ''}.` });
+      else out.push({ text: `Visibility: ${ep.visibility.replace(/_/g, ' ')}.` });
+    }
+    if (w === 'authn') {
+      const a = d.authn;
+      if (!a || unknown(a.mechanism)) out.push({ text: 'Authentication: not yet determined.' });
+      else out.push({ text: `Authentication: ${a.mechanism === 'None' ? 'none' : code(a.mechanism)}${a.issuer_or_verifier ? `, verified by ${a.issuer_or_verifier}` : ''} (${srcLabel(a.source)}).${a.notes ? ` ${a.notes}` : ''}`, citation: first(a.citations) });
+    }
+    if (w === 'authz') {
+      const a = d.authz;
+      if (!a || unknown(a.model)) out.push({ text: 'Authorization: not yet determined.' });
+      else {
+        const model = a.model === 'Authenticated_Only' ? 'any authenticated user is allowed' : a.model === 'None' ? 'none' : code(a.model);
+        out.push({
+          text: `Authorization: ${model}${a.rules?.length ? ` (${a.rules.slice(0, 3).join('; ')})` : ''}${a.enforcement_point ? `, enforced at ${a.enforcement_point}` : ''} (${srcLabel(a.source)}).${a.notes ? ` ${a.notes}` : ''}`,
+          citation: first(a.citations),
+        });
+      }
+    }
+    if (w === 'ownership') {
+      const o = d.authz?.ownership_check;
+      out.push({ text: o === false ? `No check that the caller owns the object (${srcLabel(d.authz?.source)}).` : o === true ? 'Ownership is checked.' : 'Ownership check: not yet assessed.', citation: o === false ? first(d.authz?.citations) : undefined });
+    }
+    if (w === 'validation') {
+      const v = d.input_validation;
+      out.push({
+        text: !v || unknown(v.library) ? 'Input validation: none detected, not yet assessed.' : v.library === 'None' ? `Input validation: none (${srcLabel(v.source)}).` : `Input validation: ${code(v.library)}${v.validated_surfaces?.length ? ` on ${v.validated_surfaces.join(', ')}` : ''}.`,
+        citation: first(v?.citations),
+      });
+    }
+  }
+  return out;
+}
+
+const bodyFields = (d: any) => (d.request_schema ?? []).filter((f: any) => (f.location ?? 'body') === 'body').map((f: any) => f.name);
+
+export function explain(m: Model, rule: string, ctx: Ctx, generic: string): { confidence: Confidence; explanation: Explanation } {
+  const ep = ctx.ep;
+  const d = ep?.data;
+  const st = stack(m, ep?.service ?? ctx.edge?.from_service ?? ctx.ds?.service ?? ctx.svc?.name ?? '');
+  const ex: Explanation = { facts: [], path: [], scenario: '', impact: [], confidence_reason: '', fix: { summary: generic } };
+  let conf: { confidence: Confidence; reason: string } = { confidence: 'scanner', reason: 'Found by the scanner.' };
+  const op = d ? `${d.method} ${d.path}` : '';
+  const admin = d ? /admin/i.test(d.path) : false;
+
+  switch (rule) {
+    case 'R01': {
+      const leaked = ctx.leaked ?? [];
+      ex.facts = epFacts(ep!, ['exposure', 'authn', 'handler']);
+      ex.path = endpointPath(m, ep!);
+      ex.scenario = admin
+        ? `Anyone on the internet can call the admin operation ${code(op)} without logging in.`
+        : WRITE.has(d.method)
+          ? `Anyone on the internet can call ${code(op)} without logging in and change data through it${bodyFields(d).length ? ` (${list(bodyFields(d), 5)})` : ''}.`
+          : `Anyone on the internet can call ${code(op)} without logging in and read what it returns${leaked.length ? `, including ${list(leaked.map((l) => `${l.path} (${l.tag})`), 4)}` : ''}.`;
+      conf = confidenceOf(d.authn?.mechanism, d.authn?.source, 'The absence of authentication');
+      ex.fix = st === 'spring'
+        ? { summary: 'Require an authenticated principal for this route in the security filter chain, or document why it is intentionally anonymous.', lang: 'java', snippet: `http.authorizeHttpRequests(a -> a\n    .requestMatchers(HttpMethod.${d.method}, "${d.path.replace(/\{[^}]+\}/g, '*')}").authenticated());` }
+        : st === 'node'
+          ? { summary: 'Put the auth middleware in front of this route, or document why it is intentionally anonymous.', lang: 'js', snippet: `router.${d.method.toLowerCase()}('${d.path.replace(/\{([^}]+)\}/g, ':$1')}', requireAuth, handler);` }
+          : ex.fix;
+      break;
+    }
+    case 'R02': {
+      const mech = d.authn?.mechanism;
+      const unk = unknown(d.authz?.model);
+      ex.facts = epFacts(ep!, ['exposure', 'authn', 'authz', 'handler']);
+      ex.path = endpointPath(m, ep!);
+      ex.scenario = unk
+        ? `Callers must log in (${mech}), but nothing in the model shows a role, scope or policy check on ${code(op)}. If there is none, any logged-in user can call it${admin ? ', including this admin operation' : ''}.`
+        : `Any user who can log in (${mech}) can call ${code(op)}; nothing checks their role, scope or permissions${admin ? ', so an ordinary user can perform this admin operation' : ''}.`;
+      conf = confidenceOf(d.authz?.model, d.authz?.source, 'The authorization model');
+      ex.fix = st === 'spring'
+        ? { summary: 'Check a role, scope or policy that fits the operation.', lang: 'java', snippet: `@PreAuthorize("hasRole('${admin ? 'ADMIN' : 'USER'}')") // or hasAuthority('SCOPE_...')\npublic ... ${d.handler?.symbol?.split('.').pop() ?? 'handler'}(...)` }
+        : st === 'node'
+          ? { summary: 'Check a role, scope or policy that fits the operation.', lang: 'js', snippet: `router.${d.method.toLowerCase()}('${d.path.replace(/\{([^}]+)\}/g, ':$1')}', requireAuth, requireRole('${admin ? 'admin' : 'user'}'), handler);` }
+          : ex.fix;
+      break;
+    }
+    case 'R03': {
+      const ps = ctx.idParams ?? [];
+      const p = ps[0] ?? 'id';
+      const ent = entityOf(p);
+      const who = d.authn?.mechanism === 'None' ? 'Anyone' : 'Any logged-in user';
+      const act = d.method === 'DELETE' ? `delete another user's ${ent}` : WRITE.has(d.method) ? `change another user's ${ent}` : `read another user's ${ent}`;
+      ex.facts = [{ text: `Takes ${ps.map((x) => code(`{${x}}`)).join(', ')} from the URL, so the caller chooses which object to act on.` }, ...epFacts(ep!, ['handler', 'ownership', 'authz', 'authn', 'exposure'])];
+      ex.path = endpointPath(m, ep!);
+      ex.scenario = `${who} can put a different ${code(p)} into ${code(op)} and ${act}. Ids that are sequential or appear in other responses make this easy to try.`;
+      conf = d.authz?.ownership_check === false
+        ? confidenceOf(false, d.authz?.source, 'The missing ownership check')
+        : { confidence: 'unassessed', reason: 'Nobody has checked yet whether the handler compares the object owner with the caller. Ask your agent to assess it, or confirm it yourself.' };
+      ex.fix = st === 'spring'
+        ? { summary: `After loading the ${ent}, check that it belongs to the caller (or their tenant) before using it. Return 404 rather than 403 so ids can't be probed.`, lang: 'java', snippet: `var ${ent} = repo.findById(${p}).orElseThrow(NotFoundException::new);\nif (!${ent}.getUserId().equals(currentUser.getId())) throw new NotFoundException();` }
+        : st === 'node'
+          ? { summary: `After loading the ${ent}, check that it belongs to the caller (or their tenant) before using it. Return 404 rather than 403 so ids can't be probed.`, lang: 'js', snippet: `const ${ent} = await repo.findById(req.params.${p});\nif (!${ent} || ${ent}.userId !== req.user.id) return res.sendStatus(404);` }
+          : { summary: `Verify that the caller owns (or may access) the ${ent} identified by ${code(p)} before acting on it.` };
+      break;
+    }
+    case 'R04': {
+      const fs = bodyFields(d);
+      ex.facts = [{ text: `Accepts a request body with ${fs.length} field(s): ${list(fs, 8)}.` }, ...epFacts(ep!, ['validation', 'handler', 'exposure'])];
+      ex.path = endpointPath(m, ep!);
+      ex.scenario = `A caller can send wrong types, oversized strings or unexpected fields to ${code(op)}. Without validation they reach business logic and queries as sent, which is where injection and mass-assignment bugs start.`;
+      conf = confidenceOf(d.input_validation?.library, d.input_validation?.source, 'The missing validation');
+      ex.fix = st === 'spring'
+        ? { summary: 'Validate the body with Bean Validation and explicit constraints on each field.', lang: 'java', snippet: `public ... ${d.handler?.symbol?.split('.').pop() ?? 'handler'}(@Valid @RequestBody Request body)\n// in Request: @NotBlank @Size(max = 64) String ${fs[0] ?? 'field'};` }
+        : st === 'node'
+          ? { summary: 'Validate the body with a schema and reject unknown fields.', lang: 'js', snippet: `const Body = z.object({ ${fs.slice(0, 3).map((f: string) => `${f}: z.string().max(64)`).join(', ')} }).strict();\nconst body = Body.parse(req.body);` }
+          : ex.fix;
+      break;
+    }
+    case 'R05': {
+      const leaked = ctx.leaked ?? [];
+      ex.facts = [{ text: `The response contains ${list(leaked.map((l) => `${code(l.path)} (${l.tag})`), 8)}.` }, { text: 'No masking or response filtering is documented for this endpoint.' }, ...epFacts(ep!, ['exposure', 'authn', 'handler'])];
+      ex.path = endpointPath(m, ep!);
+      ex.scenario = `Every caller of ${code(op)} gets these fields, whether or not the screen that calls it shows them. Anyone who can call the endpoint, or read its responses in logs or caches, sees the data.`;
+      ex.impact = [`${leaked.length} sensitive field(s) leave the service: ${list([...new Set(leaked.map((l) => l.tag))])}.`];
+      conf = { confidence: 'scanner', reason: 'Field sensitivity is inferred from field names using the sensitivity dictionary; a person or agent can correct it.' };
+      ex.fix = st === 'spring'
+        ? { summary: 'Map the entity to a response DTO that leaves out or masks these fields.', lang: 'java', snippet: `record View(${leaked.filter((l) => l.tag === 'PII').slice(0, 1).map((l) => `String ${l.path.split('.').pop()}Masked`).join('') || '...'}) {}\nreturn View.from(entity); // omit: ${leaked.slice(0, 4).map((l) => l.path).join(', ')}` }
+        : st === 'node'
+          ? { summary: 'Return an explicit allow-list of fields instead of the whole object.', lang: 'js', snippet: `res.json(pick(entity, ['id', /* not: ${leaked.slice(0, 4).map((l) => l.path).join(', ')} */]));` }
+          : ex.fix;
+      break;
+    }
+    case 'R06': {
+      if (ctx.edge) {
+        const e = ctx.edge;
+        ex.facts = [{ text: `${e.from_service} calls ${e.to_service ?? e.external_name} over plain ${e.protocol === 'REST' ? 'HTTP' : e.protocol}.`, citation: first(e.citations) }];
+        if (e.highest_sensitivity) ex.facts.push({ text: `The call carries ${e.highest_sensitivity} data.` });
+        if (e.crosses_trust_boundary) ex.facts.push({ text: 'The call crosses a trust boundary.' });
+        if (e.status === 'external') ex.facts.push({ text: 'The target is outside the estate.' });
+        ex.path = edgePath(m, e);
+        ex.scenario = `Anyone on the network path between ${e.from_service} and ${e.to_service ?? e.external_name} can read ${e.highest_sensitivity ? `the ${e.highest_sensitivity} data` : 'the traffic'} and change it in transit, including any credentials in headers.`;
+        ex.fix = { summary: 'Call the target over https, or run both services in a mesh with mutual TLS.' };
+      } else {
+        const ds = ctx.ds;
+        ex.facts = [{ text: `${ds.service} connects to ${ds.engine}${ds.instance_name ? ` (${ds.instance_name})` : ''} with TLS turned off.`, citation: first(ds.connection?.citations) }];
+        ex.path = [ds.service, `${ds.engine}${ds.instance_name ? ` · ${ds.instance_name}` : ''}`];
+        ex.scenario = `Anyone on the network between ${ds.service} and the database can read query results and the database credentials.`;
+        ex.fix = { summary: `Enable TLS on the ${ds.engine} connection (driver option or connection-string flag) and require it on the server.` };
+      }
+      conf = { confidence: 'scanner', reason: 'Taken from the connection URL or configuration, which is reliable unless TLS is added by a proxy or mesh the scanner cannot see.' };
+      break;
+    }
+    case 'R07': {
+      const e = ctx.edge!;
+      const prop = e.auth?.identity_propagation;
+      const tEp = ctx.targetEp;
+      const tAuth = tEp?.data.authn?.mechanism;
+      ex.facts = [
+        ...epFacts(ep!, ['authn']),
+        { text: `Its call to ${e.to_service ?? e.external_name}${tEp ? ` ${tEp.data.method} ${tEp.data.path}` : ''} sends ${prop === 'none' ? 'no credentials' : 'a service credential'}, not the user's token (${srcLabel(e.auth?.source)}).`, citation: first(e.citations) },
+      ];
+      if (tEp) ex.facts.push({ text: `The downstream endpoint expects ${tAuth && tAuth !== 'None' ? code(tAuth) : 'no authentication'}${tEp.data.authz?.model && !unknown(tEp.data.authz.model) ? ` and authorizes with ${code(tEp.data.authz.model)}` : ''}.` });
+      ex.path = [...endpointPath(m, ep!), ...edgePath(m, e).slice(1)];
+      ex.scenario = `${e.to_service ?? e.external_name} sees ${prop === 'none' ? 'an anonymous call' : `${e.from_service}`}, not the end user, so it cannot tell whose request it is serving. A user who can reach ${code(op)} can get ${e.to_service ?? e.external_name} to act with ${e.from_service}'s rights, for example on another user's data.`;
+      conf = confidenceOf(prop, e.auth?.source, 'How the identity is passed on');
+      ex.fix = st === 'spring'
+        ? { summary: "Forward the user's token (or exchange it for a downstream token) so the target can authorize per user.", lang: 'java', snippet: 'webClient.get().uri(...)\n    .headers(h -> h.setBearerAuth(currentUserToken()))' }
+        : st === 'node'
+          ? { summary: "Forward the user's token (or exchange it for a downstream token) so the target can authorize per user.", lang: 'js', snippet: "await http.get(url, { headers: { authorization: req.headers.authorization } });" }
+          : ex.fix;
+      break;
+    }
+    case 'R09': {
+      const ds = ctx.ds;
+      const c = ctx.container;
+      const fs = ctx.fields ?? [];
+      const hasPw = fs.some((f: any) => /pass(word)?|pwd/i.test(f.name));
+      ex.facts = [
+        { text: `${c.kind} ${code(c.name)} in ${ds.engine} stores ${list(fs.map((f: any) => `${code(f.name)} (${f.sensitivity})`), 8)} with no field-level encryption detected.`, citation: first(c.citations) },
+        { text: ds.encryption_at_rest?.enabled ? 'At-rest encryption is recorded for the store.' : 'No at-rest encryption is recorded for the store.' },
+      ];
+      ex.path = [ds.service, `${ds.engine} · ${c.name}`];
+      ex.scenario = `Anyone who gets read access to ${code(c.name)} (a backup, a replica, a reporting user, a leaked database password) reads these fields in plain text.${hasPw ? ' Stored passwords can be reused against other systems.' : ''}`;
+      conf = { confidence: 'scanner', reason: 'Field sensitivity is inferred from column names; encryption done in application code the scanner did not follow would be missed.' };
+      ex.fix = st === 'spring'
+        ? { summary: `Encrypt these fields in the application${hasPw ? ', and hash passwords with a slow hash' : ''}.`, lang: 'java', snippet: `${hasPw ? '// passwords: passwordEncoder.encode(raw) with BCrypt/Argon2\n' : ''}@Convert(converter = EncryptedStringConverter.class)\nprivate String ${fs.find((f: any) => !/pass/i.test(f.name))?.name ?? 'field'};` }
+        : ex.fix;
+      break;
+    }
+    case 'R10': {
+      if (ctx.ds) {
+        const ds = ctx.ds;
+        const lit = ds.connection?.has_literal_default_password;
+        ex.facts = [{ text: `${ds.service} connects to ${ds.engine}${ds.instance_name ? ` (${ds.instance_name})` : ''} with ${lit ? 'a literal default password' : 'credentials'} written in configuration.`, citation: first(ds.connection?.citations ?? ds.citations) }];
+        ex.path = [ds.service, `${ds.engine}${ds.instance_name ? ` · ${ds.instance_name}` : ''}`];
+        ex.scenario = `Anyone who can read the repository, an image or the deployed config has the ${ds.engine} credentials${lit ? ', and a default password is often the same in every environment' : ''}. Rotating them needs a code change.`;
+      } else {
+        const s = ctx.secret;
+        ex.facts = [{ text: `${ctx.svc!.name} has a literal default for ${code(s.name ?? s.secret_type)} (${s.secret_type}) in configuration.`, citation: first(s.citations) }];
+        ex.path = [ctx.svc!.name];
+        ex.scenario = `Anyone who can read the repository or the built image has this ${s.secret_type}. If the default is not overridden in production, it is the live value.`;
+      }
+      conf = { confidence: 'scanner', reason: 'The literal value was found in configuration.' };
+      ex.fix = st === 'spring'
+        ? { summary: 'Read the value from a secret manager or an injected secret, and remove the literal default.', lang: 'properties', snippet: 'spring.datasource.password=${DB_PASSWORD}   # no default; injected from Vault / K8s secret' }
+        : st === 'node'
+          ? { summary: 'Read the value from a secret manager or an injected secret, and fail at start-up if it is missing.', lang: 'js', snippet: "const password = process.env.DB_PASSWORD ?? fail('DB_PASSWORD not set');" }
+          : ex.fix;
+      break;
+    }
+    case 'R11': {
+      const e = ctx.edge!;
+      const t = ctx.target!;
+      ex.facts = [{ text: `${e.from_service} publishes ${e.highest_sensitivity} data to ${code(e.path ?? '?')}.`, citation: first(e.citations) }, { text: `${t.name} consumes it and sits in ${t.trust_boundary}${t.data.is_shared_infra ? ' (shared infrastructure)' : ''}, a less-trusted zone than ${e.from_service}.` }];
+      ex.path = edgePath(m, e);
+      ex.scenario = `Every consumer of ${code(e.path ?? '?')}, including ${t.name}, receives the ${e.highest_sensitivity} data whether it needs it or not. A compromise of the weaker consumer exposes it.`;
+      conf = { confidence: 'scanner', reason: 'Message fields and trust zones come from the model.' };
+      ex.fix = { summary: 'Drop or tokenize the sensitive fields before publishing, or limit who may subscribe to the topic.' };
+      break;
+    }
+    case 'R12': {
+      const e = ctx.edge!;
+      const t = ctx.target!;
+      ex.facts = [{ text: `${e.from_service} calls ${t.name}, which is marked ${t.lifecycle_status}.`, citation: first(e.citations) }];
+      ex.path = edgePath(m, e);
+      ex.scenario = t.lifecycle_status === 'DECOMMISSIONED'
+        ? `${t.name} is decommissioned. The call either fails or reaches something nobody maintains or patches.`
+        : `When ${t.name} is retired, this call breaks. Until then it depends on a service that may no longer get security fixes.`;
+      conf = { confidence: 'scanner', reason: 'Lifecycle status comes from the service catalog in the model.' };
+      break;
+    }
+    case 'R13': {
+      const s = ctx.svc!;
+      const cov = s.data.coverage;
+      const ua = ctx.unknownAuth ?? [];
+      ex.facts = [{ text: `${cov.extracted_endpoints ?? s.endpoint_keys.length} of ${cov.expected_endpoints} expected endpoints were extracted${cov.estimated ? ' (expected count is estimated)' : ''}.` }];
+      if (ua.length) ex.facts.push({ text: `${ua.length} endpoint(s) have unknown authentication: ${list(ua, 6)}.` });
+      ex.path = [s.name];
+      ex.scenario = 'Rules only see what was extracted. Problems in missing endpoints, or in endpoints whose authentication is unknown, are invisible here.';
+      conf = { confidence: 'scanner', reason: 'Counts come from the scanner and the extraction run.' };
+      break;
+    }
+    case 'R14': {
+      const us = ctx.unresolved ?? [];
+      ex.facts = us.slice(0, 8).map((e) => ({ text: `${e.method ?? e.protocol} ${e.path ?? ''}: ${e.resolution.at(-1)}`, citation: first(e.citations) }));
+      ex.path = [ctx.svc?.name ?? us[0]?.from_service ?? ''];
+      ex.scenario = 'Calls that cannot be linked are left out of flows and attack paths, so data reaching other services through them is not traced.';
+      conf = { confidence: 'scanner', reason: 'Reported by the linker.' };
+      break;
+    }
+  }
+  ex.confidence_reason = conf.reason;
+  // Show each piece of evidence once: a later fact that cites the same lines keeps its text but drops the citation.
+  const seen = new Set<string>();
+  ex.facts = ex.facts.filter((f) => f.text).map((f) => {
+    if (!f.citation) return f;
+    const k = `${f.citation.file_path}:${f.citation.line_start}`;
+    if (seen.has(k)) return { text: f.text };
+    seen.add(k);
+    return f;
+  });
+  return { confidence: conf.confidence, explanation: ex };
+}

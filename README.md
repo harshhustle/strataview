@@ -41,7 +41,7 @@ were drawn. StrataView builds the model from the code instead, and keeps it curr
 | **Endpoint passports** | Per-endpoint view of authentication, authorization, ownership checks, input validation, sensitive fields and execution steps, each with citations. |
 | **Request flows** | End-to-end flow of a request across services and data stores, exportable as a Markdown security dossier. |
 | **Cross-repo linker** | Resolves outbound calls to target endpoints using routing facts: env vars, Spring config, Docker Compose and nginx gateway routes. |
-| **Findings** | 14 deterministic rules (IDOR/BOLA, missing auth, confused deputy, crown-jewel reachability, static secrets…) with triage states that persist across re-scans. |
+| **Findings** | Deterministic rules (IDOR/BOLA, missing auth, confused deputy, static secrets…) grouped into categories with OWASP API / CWE tags. Every finding has a stable ID (`SV-12-3`) and its own page explaining the attack scenario, reach path, evidence, confidence and a stack-specific fix. A sortable, filterable table lists them; triage persists across re-scans. |
 | **Coverage** | Shows how much of each service the extraction actually described, so gaps are visible rather than silent. |
 | **Multi-tenant** | Organizations, per-org roles (viewer, editor, admin), OIDC single sign-on and scoped personal access tokens. |
 
@@ -116,33 +116,98 @@ also served as the MCP resource `strataview://docs/extraction`, so any MCP clien
 | `strataview_get_service` | Current model of a service, including `Unknown` fields |
 | `strataview_list_unresolved_calls` | Outbound calls whose target could not be resolved |
 | `strataview_upsert` | Write partial changes; supports `dry_run` |
-| `strataview_list_findings` | Findings for a service, to check the result |
+| `strataview_list_findings` | Findings for a service or category, to check the result |
+| `strataview_get_finding` | One finding by SV id (e.g. `SV-12-3`) with its full explanation |
 | `strataview_get_grouping_context` / `strataview_set_grouping` | Org-wide tier and domain assignment |
+| `strataview_list_stale` | Agent or human facts whose cited code changed since they were judged: the agent's re-check queue |
+| `strataview_list_repos` | Per repo: remote, tracked branch and the exact commit the model was built from, so the agent reads the same code |
+| `strataview_find_endpoints` | Navigation: where a route is handled, by path, method, service or text, with code location |
+| `strataview_get_endpoint_context` | Navigation: an endpoint's handler, steps, outbound calls, callers and data access, each with a code location |
+| `strataview_get_flow` | Navigation: a request's end-to-end path across services and data stores, one row per hop |
+| `strataview_find_data_usage` | Navigation: which tables, collections or fields exist where, and which endpoints read or write them |
+
+### Branches and commits
+
+The live model follows **one tracked branch per repo**: a branch an editor set (`PUT /api/v1/orgs/:org/repos`), else
+the remote's default branch, else the first branch a full scan came from. A monorepo has one tracked branch for all its
+services.
+
+- `strataview scan` records the commit, branch (from CI variables on a detached HEAD, or `--branch`), the origin remote
+  without credentials, the remote's default branch, whether the working tree was dirty, and the scan folder's path
+  inside the git repo. Citation file paths are relative to that folder.
+- The server rejects a push from another branch, because it would overwrite the live model. Use
+  `push --allow-other-branch` only on purpose; branch and PR changes belong in a what-if review.
+- Agent upserts whose citations point at a different commit than the repo's latest full scan get a warning. With
+  `strict_commits: true` on the repo they are rejected.
+- MCP tools return a `checkout` (remote, tracked branch, model commit, path prefix) so the agent reads code at the
+  commit the model describes.
+
+### Incremental scans and stale facts
+
+```bash
+npm run scan -- /path/to/repo --repo my-org/my-repo --since model --org my-org --token sv_…
+npm run push -- /path/to/repo/.strataview/skeleton.json --org my-org
+```
+
+`--since <commit>` (or `model`, the commit the server last scanned) runs `git diff` locally and rescans only the
+services whose folders changed. The bundle carries changed file names and hunk line ranges, never file contents. The
+server then maps every citation made at the base commit through the diff:
+
+- cited lines that did not change get their line numbers shifted and move to the new commit, in every service,
+  rescanned or not;
+- agent or human facts whose cited lines were edited, or whose file was deleted, become **stale**.
+
+`strataview_list_stale` (or `GET /api/v1/orgs/:org/stale`) is the agent's work queue: it re-judges only those facts,
+so agent cost follows the size of the change, not the size of the repo. Upserting a fresh value for a stale fact, or a
+person editing it, clears it.
+
+The navigation tools are read-only and work for viewer credentials. They let any coding agent, not just a security
+one, find the files a change touches across repositories before it opens code.
 
 The agent works within fixed rules: every value needs a citation, secret values are never sent, and design
 documents can point it to the code but cannot by themselves mark a control as present.
 
 ## Security rules
 
-| ID | Rule | Category |
-|---|---|---|
-| R01 | Public endpoint without authentication | AuthN |
-| R02 | Public endpoint without authorization | AuthZ |
-| R03 | Possible IDOR / BOLA: object id without ownership check | AuthZ |
-| R04 | Request body without input validation | Input validation |
-| R05 | Sensitive fields returned without masking | Data exposure |
-| R06 | Unencrypted transport | Encryption in transit |
-| R07 | Confused deputy: user identity not propagated | AuthZ |
-| R08 | Crown-jewel data reachable from a weak public entry point | Attack path |
-| R09 | Sensitive data stored without field-level encryption | Encryption at rest |
-| R10 | Static credentials in configuration | Secret management |
-| R11 | Sensitive data published to a less-trusted consumer | Data lineage |
-| R12 | Call to a deprecated or decommissioned service | Lifecycle |
-| R13 | Incomplete extraction coverage | Coverage |
-| R14 | Unresolved outbound calls | Coverage |
+Findings are grouped into categories, and each rule is tagged with the matching
+[OWASP API Security Top 10 (2023)](https://owasp.org/API-Security/editions/2023/en/0x11-t10/) entry and CWE.
 
-Each finding links to the entities and citations that triggered it and can be triaged as `Open`, `Accepted_Risk`,
-`False_Positive` or `Fixed`. Triage survives re-scans.
+| Category | ID | Rule | OWASP API / CWE |
+|---|---|---|---|
+| Authentication & Authorization | R01 | Public endpoint without authentication | API2 · CWE-306 |
+| | R02 | Public endpoint without authorization | API5 · CWE-862 |
+| | R07 | Confused deputy: user identity not propagated | CWE-441 |
+| Resource-Level Authorization | R03 | Possible IDOR / BOLA: object id without ownership check | API1 · CWE-639 |
+| Sensitive data exposure | R05 | Sensitive fields returned without masking | API3 · CWE-213 |
+| | R09 | Sensitive data stored without field-level encryption | CWE-311, CWE-312 |
+| | R11 | Sensitive data published to a less-trusted consumer | CWE-359 |
+| Transport & secrets | R06 | Unencrypted transport | CWE-319 |
+| | R10 | Static credentials in configuration | CWE-798 |
+| Input handling | R04 | Request body without input validation | CWE-20 |
+| Architecture & lifecycle | R12 | Call to a deprecated or decommissioned service | API9 · CWE-1104 |
+
+Crown-jewel reachability is not a separate rule: when a public endpoint with R01 or R03 reaches PII, PCI or secret
+data downstream, that path is added to the finding's impact and raises its severity (R01 to Critical, R03 to at
+least High).
+
+Every finding carries a structured explanation built from the model, not a generic sentence:
+
+- **What could go wrong**: an attack scenario with the real endpoint, parameters and fields.
+- **How it is reached**: the path, e.g. Internet → gateway route → service endpoint.
+- **What we found**: the specific facts, each with its citation.
+- **How sure we are**: *Confirmed* (set by a person), *Agent-judged*, *Scanner-detected* or *Not yet assessed*
+  (the deciding fact is still `Unknown`).
+- **How to fix**: a fix for the service's stack (Spring or Node.js) where it is known.
+
+**Finding IDs.** Each issue (one rule in one service) gets a number, `SV-12`, and each place it occurs gets a
+second number, `SV-12-3`. IDs are stored, so they stay the same across re-scans; new issues and occurrences get
+the next free number. The Findings page is a table with one row per occurrence (search, filters by category,
+severity, service and confidence, sorting, bulk triage). Each row opens the finding's page at
+`#/<org>/finding?ref=SV-12-3`; `SV-12` opens the issue with all its occurrences, which can be triaged together.
+Each finding can be triaged as `Open`, `Accepted_Risk`, `False_Positive` or `Fixed`; triage survives re-scans.
+
+**Coverage gaps** (R13 incomplete extraction coverage, R14 unresolved outbound calls) say where the model could not
+see. They are not vulnerabilities and are listed on the Coverage page instead of with the findings.
 
 ## Configuration
 

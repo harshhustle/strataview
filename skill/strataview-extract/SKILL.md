@@ -25,15 +25,33 @@ cites everything, but it cannot judge intent. Your job is the judgment, with evi
 
 ## Workflow
 
-1. Run the deterministic scan first if the server has nothing for this repo
+0. **Read the right code.** The live model tracks one branch per repo. `strataview_list_repos` (or the `checkout` in
+   `strataview_get_service`) gives the repo's `tracked_branch` and the exact `model_commit` the model was built from.
+   Before reading code, make sure your checkout is at that commit (`git rev-parse HEAD`). If it is not:
+   - you are on the tracked branch but newer: rescan with `--since model` and push first (step 2), so parser and you describe the same code;
+   - you are on another branch: `git fetch && git checkout <model_commit>` (a worktree keeps your branch intact);
+     never enrich the live model from a feature branch;
+   - the repo has no `tracked_branch` yet: use the remote's default branch (`git symbolic-ref refs/remotes/origin/HEAD`),
+     and if that is unclear, ask the user. Never just use the branch that happens to be checked out.
+
+   Cite with `commit_sha` = `model_commit`. Citation `file_path`s are relative to `path_prefix` inside the git repo.
+   `strataview_upsert` warns when your citations use another commit than the model's (or rejects them if the repo
+   has `strict_commits`): fix the checkout, do not ignore the warning.
+1. **Stale facts first.** `strataview_list_stale {service}` lists judged facts (yours or a person's) whose cited
+   lines changed since they were judged. For each, read the code at `model_commit`, then upsert that field again with
+   fresh citations, even when the answer is the same; that clears it. Facts whose code did not change were already
+   moved to the new commit and line numbers by the server: do not re-check them.
+2. Run the deterministic scan first if the server has nothing for this repo
    (`npm run scan -- <repoDir> --out skeleton.json && npm run push -- skeleton.json --org <org>` from the StrataView checkout), or ask the user to.
-2. Skim the design documents and diagrams available for this repo (see below) to get the intended architecture
+   The scan records the branch, commit, remote and path prefix; the server refuses a scan from a branch other than the
+   tracked one, because it would overwrite the live model.
+3. Skim the design documents and diagrams available for this repo (see below) to get the intended architecture
    before reading code; they tell you where to look.
-3. `strataview_get_service {name}` for each service in this repo. Look at what is `Unknown`, `None` or missing.
-4. `strataview_list_unresolved_calls {service}`: outbound calls whose target could not be resolved. Read the call
+4. `strataview_get_service {name}` for each service in this repo. Look at what is `Unknown`, `None` or missing.
+5. `strataview_list_unresolved_calls {service}`: outbound calls whose target could not be resolved. Read the call
    site, work out the target host/path (config, env, service discovery, client wrapper), and send back the call with
    `host: {kind: "literal"|"env"|"config"|"service_name", value}` and `path`.
-5. Judge what the parser cannot. Spend tokens here, in this order:
+6. Judge what the parser cannot. Spend tokens here, in this order:
    - **Ownership / IDOR** (`authz.ownership_check`): for endpoints taking an object id, does the code check that the
      object belongs to the caller (e.g. `order.accountId.equals(principal.id)`, a `WHERE user_id = ?` from the token)?
      `true` / `false` with a citation to the check or to the unguarded lookup.
@@ -46,7 +64,7 @@ cites everything, but it cannot judge intent. Your job is the judgment, with evi
    - **Sensitive fields** the dictionary missed: set `sensitivity` (`PII`, `PCI`, `Secret`, `Credentials`, …) on fields.
    - **Missing execution steps**: if a handler does work the parser did not see (a client wrapper, a reflective call),
      add `execution_steps` with citations.
-6. `strataview_upsert` the partial bundle. Then `strataview_list_findings {service}` and spot-check that the findings
+7. `strataview_upsert` the partial bundle. Then `strataview_list_findings {service}` and spot-check that the findings
    now match what you saw in code. If a finding is wrong because the model is wrong, fix the model; do not argue
    with the finding.
 

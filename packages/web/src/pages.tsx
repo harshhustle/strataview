@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
 import { api, go, href, q, useApi } from './api.ts';
-import { Card, Chip, Cite, Ctl, Empty, Fields, Loading, Method, SensTag, Sev, SEV_ORDER, Source, Stat, Table, cx } from './ui.tsx';
+import { Card, Chip, Cite, Confidence, confidenceLabel, Ctl, Empty, Fields, Loading, Method, PathChain, SensTag, Sev, SEV_ORDER, Source, Stat, Table, cx } from './ui.tsx';
+import { FindingDetail, Md, findingPage } from './findings.tsx';
 
 const O = (org: string) => `/orgs/${encodeURIComponent(org)}`;
 
@@ -15,7 +16,7 @@ export function findingHref(org: string, f: any) {
   return href(org, 'service', { name: f.service });
 }
 
-function Header({ title, sub, right }: { title: React.ReactNode; sub?: React.ReactNode; right?: React.ReactNode }) {
+export function Header({ title, sub, right }: { title: React.ReactNode; sub?: React.ReactNode; right?: React.ReactNode }) {
   return (
     <div className="flex items-end justify-between gap-4 border-b border-zinc-200 px-6 pb-4 pt-6">
       <div className="min-w-0">
@@ -32,11 +33,10 @@ function Header({ title, sub, right }: { title: React.ReactNode; sub?: React.Rea
 export function Overview({ org }: { org: string }) {
   const o = useApi(`${O(org)}/overview`);
   const f = useApi<any[]>(`${O(org)}/findings?status=Open`);
-  const rules = useApi<any>('/rules');
+  const buckets = useApi<any[]>('/buckets');
   if (!o.data) return <Loading error={o.error} />;
   const d = o.data;
   const top = (f.data ?? []).slice(0, 12);
-  const ruleTitle = (r: string) => (Array.isArray(rules.data) ? rules.data.find((x: any) => x.id === r)?.title : rules.data?.[r]?.title) ?? r;
   return (
     <div>
       <Header title="Security posture" sub={`${org} · model built ${new Date(d.built_at).toLocaleString()}`} />
@@ -52,115 +52,36 @@ export function Overview({ org }: { org: string }) {
         <div className="grid grid-cols-3 gap-4">
           <Card title="Top findings" className="col-span-2" right={<a className="text-[12px] text-zinc-500 hover:underline" href={href(org, 'findings')}>All findings →</a>}>
             {top.length ? (
-              <Table head={['Severity', 'Finding', 'Target']} dense>
+              <Table head={['ID', 'Severity', 'Finding', 'Service']} dense>
                 {top.map((x) => (
-                  <tr key={x.id} className="cursor-pointer" onClick={() => (location.hash = findingHref(org, x))}>
-                    <td><Sev s={x.severity} /></td>
-                    <td><div className="font-medium">{x.title}</div><div className="line-clamp-1 text-[12px] text-zinc-500">{x.description}</div></td>
+                  <tr key={x.id} className="cursor-pointer" onClick={() => (location.hash = findingPage(org, x.ref))}>
+                    <td className="mono whitespace-nowrap text-[12px] text-ray-700">{x.ref}</td><td><Sev s={x.severity} /></td>
+                    <td><div className="font-medium">{x.title}</div><div className="line-clamp-1 text-[12px] text-zinc-500"><Md t={x.explanation?.scenario || x.description} /></div></td>
                     <td className="mono max-w-72 truncate text-[11px] text-zinc-500">{x.service}</td>
                   </tr>
                 ))}
               </Table>
             ) : <Empty>No open findings</Empty>}
           </Card>
-          <Card title="Findings by rule">
+          <Card title="Findings by category">
             <div className="flex flex-col gap-1">
-              {Object.entries(d.findings_by_rule as Record<string, number>).sort((a, b) => b[1] - a[1]).map(([r, n]) => (
-                <a key={r} href={href(org, 'findings', { rule: r })} className="flex items-center gap-2 rounded px-1 py-0.5 hover:bg-zinc-50">
-                  <span className="mono w-8 text-[11px] text-zinc-400">{r}</span>
-                  <span className="flex-1 truncate">{ruleTitle(r)}</span>
-                  <span className="tabular-nums text-zinc-600">{n}</span>
+              {(buckets.data ?? []).filter((b) => b.key !== 'coverage').map((b) => (
+                <a key={b.key} href={href(org, 'findings', { category: b.label })} title={b.description} className={cx('flex items-center gap-2 rounded px-1 py-1 hover:bg-zinc-50', !d.findings_by_bucket?.[b.key] && 'text-zinc-400')}>
+                  <span className="flex-1 truncate">{b.label}</span>
+                  <span className="tabular-nums text-zinc-600">{d.findings_by_bucket?.[b.key] ?? 0}</span>
                 </a>
               ))}
+              {d.coverage_gaps > 0 && (
+                <a href={href(org, 'coverage')} className="mt-1 flex items-center gap-2 border-t border-zinc-100 px-1 pt-2 text-zinc-500 hover:bg-zinc-50">
+                  <span className="flex-1 truncate">Coverage gaps (not findings)</span>
+                  <span className="tabular-nums">{d.coverage_gaps}</span>
+                </a>
+              )}
             </div>
           </Card>
         </div>
       </div>
     </div>
-  );
-}
-
-// ---------------------------------------------------------------- Findings
-
-export function Findings({ org, params }: { org: string; params: URLSearchParams }) {
-  const filt = { severity: params.get('severity') ?? '', rule: params.get('rule') ?? '', service: params.get('service') ?? '', status: params.get('status') ?? 'Open' };
-  const f = useApi<any[]>(`${O(org)}/findings?${q(filt)}`);
-  const rules = useApi<any>('/rules');
-  const [sel, setSel] = useState<string | null>(null);
-  const set = (k: string, v: string) => go(org, 'findings', { ...filt, [k]: v });
-  const ruleList: any[] = Array.isArray(rules.data) ? rules.data : Object.entries(rules.data ?? {}).map(([id, r]: any) => ({ id, ...r }));
-  const current = f.data?.find((x) => x.id === sel) ?? null;
-  return (
-    <div className="flex h-full flex-col">
-      <Header
-        title="Findings"
-        sub={f.data ? `${f.data.length} shown` : ''}
-        right={
-          <div className="flex gap-2">
-            <select className="rounded-md border px-2 py-1" value={filt.severity} onChange={(e) => set('severity', e.target.value)}>
-              <option value="">All severities</option>
-              {SEV_ORDER.map((s) => <option key={s}>{s}</option>)}
-            </select>
-            <select className="max-w-64 rounded-md border px-2 py-1" value={filt.rule} onChange={(e) => set('rule', e.target.value)}>
-              <option value="">All rules</option>
-              {ruleList.map((r) => <option key={r.id} value={r.id}>{r.id} · {r.title}</option>)}
-            </select>
-            <select className="rounded-md border px-2 py-1" value={filt.status} onChange={(e) => set('status', e.target.value)}>
-              {['Open', 'Accepted_Risk', 'False_Positive', 'Fixed', ''].map((s) => <option key={s} value={s}>{s || 'Any status'}</option>)}
-            </select>
-            {filt.service && <button className="rounded-md border px-2 py-1" onClick={() => set('service', '')}>{filt.service} ✕</button>}
-          </div>
-        }
-      />
-      <div className="flex min-h-0 flex-1">
-        <div className="min-w-0 flex-1 overflow-auto">
-          {!f.data ? <Loading error={f.error} /> : (
-            <Table head={['Sev', 'Rule', 'Finding', 'Service']} dense>
-              {f.data.map((x) => (
-                <tr key={x.id} onClick={() => setSel(x.id)} className={cx('cursor-pointer', sel === x.id && '!bg-ray-50 shadow-[inset_2px_0_0_var(--color-ray-500)]')}>
-                  <td className="w-20"><Sev s={x.severity} /></td>
-                  <td className="mono w-12 text-[11px] text-zinc-500">{x.rule}</td>
-                  <td><div className="font-medium">{x.title}</div><div className="line-clamp-1 text-[12px] text-zinc-500">{x.description}</div></td>
-                  <td className="w-56"><a className="hover:underline" href={href(org, 'service', { name: x.service })} onClick={(e) => e.stopPropagation()}>{x.service}</a></td>
-                </tr>
-              ))}
-            </Table>
-          )}
-        </div>
-        {current && <FindingPanel org={org} f={current} onChange={f.reload} onClose={() => setSel(null)} />}
-      </div>
-    </div>
-  );
-}
-
-function FindingPanel({ org, f, onChange, onClose }: { org: string; f: any; onChange: () => void; onClose: () => void }) {
-  const [note, setNote] = useState(f.note ?? '');
-  const triage = async (status: string) => {
-    await api(`${O(org)}/triage`, { method: 'PUT', body: JSON.stringify({ finding_id: f.id, status, note }) });
-    onChange();
-  };
-  return (
-    <aside className="w-[440px] shrink-0 overflow-auto border-l border-zinc-200 bg-surface p-5">
-      <div className="flex items-start justify-between gap-2">
-        <div><Sev s={f.severity} /> <span className="mono text-[11px] text-zinc-400">{f.rule} · {f.category}</span></div>
-        <button onClick={onClose} className="text-zinc-400 hover:text-zinc-700">✕</button>
-      </div>
-      <h2 className="mt-3 text-[16px] font-semibold leading-snug text-zinc-950">{f.title}</h2>
-      <p className="mt-2 text-zinc-700">{f.description}</p>
-      <a href={findingHref(org, f)} className="mt-2 inline-block text-[12px] text-sky-700 hover:underline">Open target →</a>
-      {f.target_type === 'endpoint' && <a href={href(org, 'flow', { key: f.target_key })} className="ml-3 mt-2 inline-block text-[12px] text-sky-700 hover:underline">View flow →</a>}
-      <h4 className="mt-5 mb-1 label">Evidence</h4>
-      {(f.citations ?? []).length ? f.citations.map((c: any, i: number) => <Cite key={i} c={c} />) : <div className="text-zinc-400">No citation (derived)</div>}
-      <h4 className="mt-5 mb-1 label">Remediation</h4>
-      <p className="text-zinc-700">{f.remediation}</p>
-      <h4 className="mt-5 mb-1 label">Triage · {f.status}</h4>
-      <textarea value={note} onChange={(e) => setNote(e.target.value)} placeholder="Note (why accepted / false positive)…" className="mt-1 h-16 w-full rounded-md border p-2" />
-      <div className="mt-2 flex flex-wrap gap-2">
-        {['Accepted_Risk', 'False_Positive', 'Fixed', 'Open'].filter((s) => s !== f.status).map((s) => (
-          <button key={s} onClick={() => triage(s)} className="rounded-md border px-2 py-1 hover:bg-zinc-50">{s.replace('_', ' ')}</button>
-        ))}
-      </div>
-    </aside>
   );
 }
 
@@ -199,7 +120,7 @@ export function ServicePage({ org, name }: { org: string; name: string }) {
   const s = useApi(`${O(org)}/service?name=${encodeURIComponent(name)}`);
   if (!s.data) return <Loading error={s.error} />;
   const { summary: sm, data, endpoints, datastores, inbound, outbound, findings } = s.data;
-  const open = findings.filter((f: any) => f.status === 'Open');
+  const open = findings.filter((f: any) => f.status === 'Open' && f.bucket !== 'coverage');
   return (
     <div>
       <Header
@@ -417,10 +338,10 @@ export function EndpointPage({ org, k }: { org: string; k: string }) {
         <div className="grid content-start gap-4">
           <Card title={`Findings (${findings.length})`}>
             {findings.length ? findings.map((f: any) => (
-              <a key={f.id} href={href(org, 'findings', { rule: f.rule, service: f.service })} className="mb-2 block rounded-md border border-zinc-200 p-2.5 hover:border-zinc-300 hover:bg-zinc-50">
-                <div className="flex items-center gap-2"><Sev s={f.severity} /><span className="mono text-[11px] text-zinc-400">{f.rule}</span>{f.status !== 'Open' && <Chip t="na">{f.status}</Chip>}</div>
+              <a key={f.id} href={findingPage(org, f.ref)} className="mb-2 block rounded-md border border-zinc-200 p-2.5 hover:border-zinc-300 hover:bg-zinc-50">
+                <div className="flex items-center gap-2"><span className="mono text-[11.5px] font-medium text-ray-700">{f.ref}</span><Sev s={f.severity} /><span className="text-[11px] text-zinc-500">{f.category}</span>{f.status !== 'Open' && <Chip t="na">{f.status}</Chip>}<span className="ml-auto"><Confidence c={f.confidence} /></span></div>
                 <div className="mt-1 font-medium">{f.title}</div>
-                <div className="text-[12px] text-zinc-600">{f.description}</div>
+                <div className="text-[12px] text-zinc-600"><Md t={f.explanation?.scenario || f.description} /></div>
               </a>
             )) : <Empty>No findings</Empty>}
           </Card>
@@ -495,7 +416,11 @@ export function DatastorePage({ org, k }: { org: string; k: string }) {
           </Card>
           <Card title={`Findings (${d.data.findings.length})`}>
             {d.data.findings.map((f: any) => (
-              <div key={f.id} className="mb-2"><Sev s={f.severity} /> <span className="font-medium">{f.title}</span><div className="text-[12px] text-zinc-600">{f.description}</div></div>
+              <a key={f.id} href={findingPage(org, f.ref)} className="mb-2 block rounded-md border border-zinc-200 p-2.5 hover:border-zinc-300 hover:bg-zinc-50">
+                <div className="flex items-center gap-2"><span className="mono text-[11.5px] font-medium text-ray-700">{f.ref}</span><Sev s={f.severity} /><span className="text-[11px] text-zinc-500">{f.category}</span></div>
+                <div className="mt-1 font-medium">{f.title}</div>
+                <div className="text-[12px] text-zinc-600"><Md t={f.explanation?.scenario || f.description} /></div>
+              </a>
             ))}
           </Card>
         </div>
@@ -510,6 +435,8 @@ export function Coverage({ org }: { org: string }) {
   const s = useApi<any[]>(`${O(org)}/services`);
   const e = useApi<any[]>(`${O(org)}/edges?status=unresolved`);
   const runs = useApi<any[]>(`${O(org)}/runs`);
+  const gaps = useApi<any[]>(`${O(org)}/findings?bucket=coverage&status=Open`);
+  const [gapSel, setGapSel] = useState<string | null>(null);
   const low = useMemo(() => (s.data ?? []).filter((x) => x.coverage && x.coverage.expected_endpoints > x.coverage.extracted_endpoints), [s.data]);
   return (
     <div>
@@ -533,6 +460,26 @@ export function Coverage({ org }: { org: string }) {
             {low.length ? low.map((x) => <div key={x.name}>{x.name}: {x.coverage.extracted_endpoints}/{x.coverage.expected_endpoints}</div>) : <Empty>Every service: extracted = expected</Empty>}
           </Card>
         </div>
+        <Card title={`Coverage gaps (${gaps.data?.length ?? '…'})`} right={<span className="text-[12px] text-zinc-500">Not vulnerabilities: places no rule could look at.</span>}>
+          {gaps.data?.length ? (
+            <div className="grid grid-cols-[minmax(0,1fr)_440px] gap-4">
+              <Table head={['', 'Gap', 'Service']} dense>
+                {gaps.data.map((x) => (
+                  <tr key={x.id} onClick={() => setGapSel(x.id)} className={cx('cursor-pointer', gapSel === x.id && '!bg-ray-50 shadow-[inset_2px_0_0_var(--color-ray-500)]')}>
+                    <td className="w-20"><Sev s={x.severity} /></td>
+                    <td><div className="font-medium">{x.title}</div><div className="line-clamp-1 text-[12px] text-zinc-500">{x.description}</div></td>
+                    <td className="w-56 text-[12px]">{x.service}</td>
+                  </tr>
+                ))}
+              </Table>
+              <div className="rounded-md border border-zinc-200 p-4">
+                {gaps.data.find((x) => x.id === gapSel)
+                  ? <FindingDetail key={gapSel} org={org} f={gaps.data.find((x) => x.id === gapSel)} onChange={gaps.reload} />
+                  : <div className="text-zinc-400">Select a gap to see what is missing and why it matters.</div>}
+              </div>
+            </div>
+          ) : <Empty>No open coverage gaps</Empty>}
+        </Card>
         <Card title="Ingest runs">
           <Table head={['Run', 'When', 'Connector', 'Agent', 'Repo', 'Commit', 'Mode', 'Summary']} dense>
             {(runs.data ?? []).map((r) => (

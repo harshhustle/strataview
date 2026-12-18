@@ -16,6 +16,9 @@ const KIND_STYLE: Record<string, string> = {
   external: 'border-sky-300 bg-sky-50',
   unresolved: 'border-dashed border-amber-400 bg-amber-50',
   service: 'border-zinc-300 bg-zinc-50',
+  origin: 'border-emerald-400 bg-emerald-50',
+  gateway: 'border-indigo-300 bg-indigo-50',
+  event: 'border-amber-300 bg-amber-50',
 };
 
 function HopNode({ data }: { data: any }) {
@@ -23,9 +26,11 @@ function HopNode({ data }: { data: any }) {
   const p = h.passport;
   const dots = [tone('authn', p.authn), tone('authz', p.authz?.split(':')[0]), tone('validation', p.validation), tone('transport', p.transport)];
   return (
-    <div className={cx('rounded-lg border px-2.5 py-1.5 shadow-sm', KIND_STYLE[h.kind], data.selected && 'ring-2 ring-zinc-900', h.warnings.length && 'border-red-300')} style={{ width: W, height: H }}>
+    <div className={cx('rounded-lg border px-2.5 py-1.5 shadow-sm', KIND_STYLE[h.kind], data.selected && 'ring-2 ring-zinc-900', data.entry && !data.selected && 'ring-2 ring-sky-400', h.warnings.length && h.kind !== 'origin' && 'border-red-300')} style={{ width: W, height: H }}>
       <Handle type="target" position={Position.Left} className="!bg-zinc-400" />
       <div className="flex items-center gap-1.5 text-[10px] text-zinc-500">
+        {h.kind === 'origin' && <span className="rounded bg-emerald-600 px-1 font-medium text-white">START</span>}
+        {data.entry && <span className="rounded bg-sky-600 px-1 font-medium text-white">ENTRY</span>}
         {h.step_order != null && <span className="mono rounded bg-zinc-100 px-1">#{h.step_order}</span>}
         <span className="truncate">{h.service}</span>
         {h.repeat && <span className="text-zinc-400">(repeat)</span>}
@@ -38,6 +43,7 @@ function HopNode({ data }: { data: any }) {
         </div>
       )}
       {h.kind === 'datastore' && <div className="mt-1 text-[10px] text-fuchsia-700">{h.operation} · at rest: {p.at_rest}</div>}
+      {h.kind === 'origin' && h.warnings.length > 0 && <div className="mt-1 line-clamp-1 text-[10px] text-amber-700">{h.warnings[0]}</div>}
       <Handle type="source" position={Position.Right} className="!bg-zinc-400" />
     </div>
   );
@@ -80,22 +86,27 @@ export function FlowPage({ org, k }: { org: string; k: string }) {
   useEffect(() => {
     if (!f.data) return;
     const hops: any[] = f.data.hops;
+    const byId = new Map(hops.map((h) => [h.id, h]));
+    const conns: { id: string; from: string; to: string; target: any }[] = [
+      ...(f.data.links ?? []).map((l: any) => ({ id: `${l.from}-${l.to}`, from: l.from, to: l.to, target: byId.get(l.to) })),
+      ...hops.filter((h) => h.parent).map((h) => ({ id: `${h.parent}-${h.id}`, from: h.parent, to: h.id, target: h })),
+    ];
     elk
       .layout({
         id: 'root',
         layoutOptions: { 'elk.algorithm': 'layered', 'elk.direction': 'RIGHT', 'elk.spacing.nodeNode': '14', 'elk.layered.spacing.nodeNodeBetweenLayers': '60', 'elk.layered.considerModelOrder.strategy': 'NODES_AND_EDGES' },
         children: hops.map((h) => ({ id: h.id, width: W, height: H })),
-        edges: hops.filter((h) => h.parent).map((h) => ({ id: `${h.parent}-${h.id}`, sources: [h.parent], targets: [h.id] })),
+        edges: conns.map((c) => ({ id: c.id, sources: [c.from], targets: [c.to] })),
       })
       .then((g) => {
         performance.mark('sv:elk');
         const pos = new Map(g.children!.map((c) => [c.id, c]));
         setLayout({
-          nodes: hops.map((h) => ({ id: h.id, type: 'hop', position: { x: pos.get(h.id)!.x!, y: pos.get(h.id)!.y! }, data: { hop: h } })),
-          edges: hops.filter((h) => h.parent).map((h) => ({
-            id: `${h.parent}-${h.id}`, source: h.parent, target: h.id, type: 'smoothstep',
+          nodes: hops.map((h) => ({ id: h.id, type: 'hop', position: { x: pos.get(h.id)!.x!, y: pos.get(h.id)!.y! }, data: { hop: h, entry: h.id === f.data.entry_id } })),
+          edges: conns.map(({ id, from, to, target: h }) => ({
+            id, source: from, target: to, type: 'smoothstep',
             animated: h.passport.identity === 'none',
-            style: { stroke: h.kind === 'datastore' ? '#c026d3' : h.warnings.length ? '#dc2626' : '#a1a1aa', strokeWidth: 1.4 },
+            style: { stroke: h.kind === 'datastore' ? '#c026d3' : byId.get(from)?.upstream ? '#71717a' : h.warnings.length && !h.upstream ? '#dc2626' : '#a1a1aa', strokeWidth: 1.4 },
           })),
         });
       });
@@ -126,7 +137,8 @@ export function FlowPage({ org, k }: { org: string; k: string }) {
   if (!f.data) return <Loading error={f.error} />;
   const hops: any[] = f.data.hops;
   const hop = hops.find((h) => h.id === sel) ?? hops[0];
-  const entry = hops[0];
+  const entry = hops.find((h) => h.id === f.data.entry_id) ?? hops[0];
+  const origins = hops.filter((h) => h.kind === 'origin');
   const s = f.data.summary;
   const ordered = hops; // DFS order = execution order
   const idx = ordered.findIndex((h) => h.id === hop.id);
@@ -141,7 +153,8 @@ export function FlowPage({ org, k }: { org: string; k: string }) {
             )}
             Flow · <a className="hover:underline" href={href(org, 'service', { name: entry.service })}>{entry.service}</a></div>
           <h1 className="mono truncate text-[15px] font-semibold"><a className="hover:underline" href={href(org, 'endpoint', { key: k })}>{entry.title}</a></h1>
-          <div className="text-zinc-500">{s.hops} hops · {s.services} services · {s.datastores} data stores · depth {s.max_depth} · <span className={s.warnings ? 'text-red-600' : ''}>{s.warnings} warnings</span> · {f.data.findings.length} findings on path</div>
+          {origins.length > 0 && <div className="mt-0.5 text-[12px] text-zinc-600">Starts from: {origins.map((o, i) => <button key={o.id} onClick={() => setSel(o.id)} className="mr-2 rounded bg-emerald-50 px-1.5 text-emerald-800 hover:underline">{o.title}{o.title === 'No known caller' ? ` (${o.service})` : ''}</button>)}</div>}
+          <div className="text-zinc-500">{s.upstream ? `${s.upstream} upstream · ` : ''}{s.hops} hops · {s.services} services · {s.datastores} data stores · depth {s.max_depth} · <span className={s.warnings ? 'text-red-600' : ''}>{s.warnings} warnings</span> · {f.data.findings.length} findings on path</div>
         </div>
         <div className="flex items-center gap-2">
           <label className="text-zinc-500">Depth <select value={depth} onChange={(e) => setDepth(Number(e.target.value))} className="rounded border border-zinc-200 px-1 py-0.5">{[1, 2, 3, 4, 6, 10].map((d) => <option key={d}>{d}</option>)}</select></label>
@@ -151,7 +164,7 @@ export function FlowPage({ org, k }: { org: string; k: string }) {
       <div className="flex min-h-0 flex-1">
         <div ref={canvas} className={cx('flow-canvas min-w-0 flex-1', !landed && 'flow-landing')}>
           {layout && (
-            <ReactFlow nodes={nodes} edges={layout.edges} nodeTypes={nodeTypes} onNodeClick={(_, n) => setSel(n.id)} fitView fitViewOptions={hand ? { padding: 0.06, maxZoom: 1 } : { nodes: (layout.nodes.length > 14 ? layout.nodes.slice(0, 14) : layout.nodes).map((n) => ({ id: n.id })), maxZoom: 1 }} minZoom={0.15} proOptions={{ hideAttribution: true }} nodesConnectable={false} nodesDraggable={false}>
+            <ReactFlow nodes={nodes} edges={layout.edges} nodeTypes={nodeTypes} onNodeClick={(_, n) => setSel(n.id)} fitView fitViewOptions={hand ? { padding: 0.1, maxZoom: 1 } : { nodes: (layout.nodes.length > 14 ? layout.nodes.slice(0, 14) : layout.nodes).map((n) => ({ id: n.id })), maxZoom: 1 }} minZoom={0.15} proOptions={{ hideAttribution: true }} nodesConnectable={false} nodesDraggable={false}>
               <Background gap={16} color="#e4e4e7" />
               <Controls showInteractive={false} />
             </ReactFlow>
@@ -165,7 +178,7 @@ export function FlowPage({ org, k }: { org: string; k: string }) {
           </div>
           <div className="grid gap-3 p-4">
             <div>
-              <div className="label">{hop.kind} · {hop.service} {hop.step_order != null && `· step #${hop.step_order} of parent`}</div>
+              <div className="label">{hop.id === f.data.entry_id ? 'entry · ' : hop.upstream ? 'upstream · ' : ''}{hop.kind} · {hop.service} {hop.step_order != null && `· step #${hop.step_order} of parent`}</div>
               <div className="mono mt-0.5 text-[13px] font-medium">{hop.title}</div>
               {hop.endpoint_key && <a href={href(org, 'endpoint', { key: hop.endpoint_key })} className="text-[12px] text-sky-700 hover:underline">Open endpoint →</a>}
               {hop.datastore_key && <a href={href(org, 'datastore', { key: hop.datastore_key })} className="text-[12px] text-sky-700 hover:underline">Open data store →</a>}
@@ -191,7 +204,7 @@ export function FlowPage({ org, k }: { org: string; k: string }) {
           <div className="border-t border-zinc-100 p-4">
             <h4 className="mb-1 label">Findings on this path</h4>
             {f.data.findings.length ? f.data.findings.slice(0, 30).map((x: any) => (
-              <div key={x.id} className="flex items-start gap-2 py-0.5"><Sev s={x.severity} /><span className="text-[12px]">{x.title} <span className="text-zinc-400">· {x.service}</span></span></div>
+              <a key={x.id} href={href(org, 'finding', { ref: x.ref })} title={x.explanation?.scenario?.replace(/`/g, '') ?? x.description} className="flex items-start gap-2 rounded py-0.5 hover:bg-zinc-50"><Sev s={x.severity} /><span className="text-[12px]"><span className="mono text-ray-700">{x.ref}</span> {x.title} <span className="text-zinc-400">· {x.category} · {x.service}</span></span></a>
             )) : <div className="text-zinc-400">None</div>}
           </div>
         </aside>
@@ -213,7 +226,7 @@ function PassportTable({ hops, sel, onSel }: { hops: any[]; sel: string; onSel: 
             <tbody>
               {hops.map((h) => (
                 <tr key={h.id} onClick={() => onSel(h.id)} className={cx('cursor-pointer border-t border-zinc-100', h.id === sel && 'bg-zinc-100')}>
-                  <td className="px-1 text-zinc-400" style={{ paddingLeft: 4 + h.depth * 10 }}>{h.step_order ?? '·'}</td>
+                  <td className="px-1 text-zinc-400" style={{ paddingLeft: 4 + Math.max(0, h.depth) * 10 }}>{h.step_order ?? '·'}</td>
                   <td className="mono max-w-80 truncate px-1">{h.kind === 'endpoint' ? <><Method m={h.title.split(' ')[0]} /> {h.title.split(' ').slice(1).join(' ')}</> : h.title}</td>
                   <td className="px-1"><Ctl kind="transport" v={h.passport.transport} /></td>
                   <td className="px-1"><Ctl kind="authn" v={h.passport.authn} /></td>

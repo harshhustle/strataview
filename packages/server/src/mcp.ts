@@ -14,7 +14,9 @@ import type { Store } from './store.ts';
 import type { ModelCache } from './model.ts';
 import type { AuthKit, Role } from './auth.ts';
 import { groupingContext, setGrouping, domainsInUse } from './grouping.ts';
+import { isSecurity } from './rules.ts';
 import { TIERS } from '@strataview/schema';
+import { findEndpoints, endpointContext, flowOutline, dataUsage, checkout } from './nav.ts';
 
 const strip = (s: any): any => JSON.parse(JSON.stringify(s, (k, v) => (k === 'additionalProperties' || k === '$id' ? undefined : v)));
 
@@ -83,8 +85,50 @@ const TOOLS = [
   },
   {
     name: 'strataview_list_findings',
-    description: 'Open security findings, optionally filtered by service or rule. Compact rows.',
-    inputSchema: { type: 'object', properties: { service: { type: 'string' }, rule: { type: 'string' }, limit: { type: 'integer' } } },
+    description:
+      'Open security findings, optionally filtered by service, rule or bucket (authn_authz, resource_authz, data_exposure, transport_secrets, input, lifecycle, coverage). Compact rows; coverage gaps only when bucket=coverage. confidence=unassessed means nobody has checked the deciding fact yet: assess it in code and upsert the result.',
+    inputSchema: { type: 'object', properties: { service: { type: 'string' }, rule: { type: 'string' }, bucket: { type: 'string' }, limit: { type: 'integer' } } },
+  },
+  {
+    name: 'strataview_get_finding',
+    description: 'One finding by its SV id (e.g. SV-12-3) or internal id, with its explanation: facts (with citations), reach path, attack scenario, impact, confidence and a stack-specific fix.',
+    inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] },
+  },
+  {
+    name: 'strataview_list_repos',
+    description:
+      'Repos in the model and what to check out before reading their code: remote, tracked branch (the only branch that feeds the live model), the commit of the latest scan and the path prefix citations are relative to. Read code at model_commit, never at whatever branch happens to be checked out.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'strataview_list_stale',
+    description:
+      'Judged facts (source llm or human) whose cited code changed since they were judged: the cited lines were edited, or the file was deleted or changed in a way lines cannot be mapped. Each row names the entity, the JSON pointer of the fact (e.g. /authz), the old citation and snippet. Re-read the code at the repo\'s model_commit and upsert the fact again with fresh citations; that clears it. Work these before anything else after a code change.',
+    inputSchema: { type: 'object', properties: { service: { type: 'string' }, limit: { type: 'integer' } } },
+  },
+  {
+    name: 'strataview_find_endpoints',
+    description:
+      'Navigation: find where a route is handled across all repos. Match by path (concrete like /api/v1/orders/42 or templated; gateway prefixes tolerated), method, service and/or text (path, handler symbol or file). Ranked rows with the handler\'s code location (repo@commit:file:line). Use before grepping repos.',
+    inputSchema: { type: 'object', properties: { path: { type: 'string' }, method: { type: 'string' }, service: { type: 'string' }, text: { type: 'string' }, limit: { type: 'integer' } } },
+  },
+  {
+    name: 'strataview_get_endpoint_context',
+    description:
+      'Navigation: everything around one endpoint key: handler location, execution steps, outbound calls and the endpoints they land on, callers (with call sites), and data store containers it reads or writes. Use it to know which files a change touches before opening code.',
+    inputSchema: { type: 'object', properties: { key: { type: 'string' } }, required: ['key'] },
+  },
+  {
+    name: 'strataview_get_flow',
+    description:
+      'Navigation: end-to-end path of a request from an entry endpoint across services and data stores, one compact row per hop with its code location. Use it to see every service a change or bug may involve.',
+    inputSchema: { type: 'object', properties: { key: { type: 'string' }, max_depth: { type: 'integer' } }, required: ['key'] },
+  },
+  {
+    name: 'strataview_find_data_usage',
+    description:
+      'Navigation: data store containers (tables, collections, key patterns) matching a container name, field name, engine or service, with the owning service, sharing services and every endpoint that reads or writes them. Use it for schema changes and to find who depends on a table.',
+    inputSchema: { type: 'object', properties: { container: { type: 'string' }, field: { type: 'string' }, engine: { type: 'string' }, service: { type: 'string' }, limit: { type: 'integer' } } },
   },
 ];
 
@@ -151,7 +195,8 @@ function buildServer(org: string, store: Store, cache: ModelCache, role: Role) {
         if (!s) return text({ error: `unknown service ${a.name}` });
         const st = (o: any) => (!o || o.mechanism === 'Unknown' || o.model === 'Unknown' || o.library === 'Unknown' ? 'unknown' : o.source ?? 'parser');
         return text({
-          name: s.name, repo: s.data.repo, coverage: s.data.coverage,
+          name: s.name, repo: s.data.repo, checkout: checkout(m, s.data.repo), coverage: s.data.coverage,
+          stale_facts: (await store.listStale(org, s.name, 500)).length,
           endpoints_columns: ['key', 'authn', 'authz', 'validation', 'response_schema'],
           endpoints: s.endpoint_keys.map((k) => {
             const d = m.endpoints.get(k)!.data;
@@ -163,7 +208,7 @@ function buildServer(org: string, store: Store, cache: ModelCache, role: Role) {
         const bundle = { source: { connector: 'mcp_agent' }, ...a.bundle };
         bundle.source = { connector: 'mcp_agent', ...bundle.source };
         const r = await store.ingest(org, bundle, { dryRun: !!a.dry_run });
-        return text({ run_id: r.run_id, dry_run: r.dry_run, counts: r.counts, locked_skipped: r.locked_skipped.length, errors: r.errors, diff_sample: a.dry_run ? r.diff.slice(0, 50) : undefined });
+        return text({ run_id: r.run_id, dry_run: r.dry_run, counts: r.counts, locked_skipped: r.locked_skipped.length, errors: r.errors, warnings: r.warnings, stale_cleared: r.stale_cleared, diff_sample: a.dry_run ? r.diff.slice(0, 50) : undefined });
       }
       case 'strataview_list_unresolved_calls': {
         const rows = m.edges.filter((e) => (e.status === 'unresolved' || e.status === 'service_only') && (!a.service || e.from_service === a.service));
@@ -174,13 +219,49 @@ function buildServer(org: string, store: Store, cache: ModelCache, role: Role) {
         });
       }
       case 'strataview_list_findings': {
-        const rows = m.findings.filter((f) => f.status === 'Open' && (!a.service || f.service === a.service) && (!a.rule || f.rule === a.rule));
+        const rows = m.findings.filter(
+          (f) => f.status === 'Open' && (!a.service || f.service === a.service) && (!a.rule || f.rule === a.rule) && (a.bucket ? f.bucket === a.bucket : a.rule || isSecurity(f)),
+        );
         return text({
           total: rows.length,
-          columns: ['id', 'severity', 'title', 'description'],
-          rows: rows.slice(0, a.limit ?? 50).map((f) => [f.id, f.severity, f.title, f.description]),
+          columns: ['ref', 'id', 'severity', 'bucket', 'confidence', 'title', 'description'],
+          rows: rows.slice(0, a.limit ?? 50).map((f) => [f.ref, f.id, f.severity, f.bucket, f.confidence, f.title, f.description]),
         });
       }
+      case 'strataview_get_finding': {
+        const f = m.findings.find((x) => x.id === a.id || x.ref === String(a.id).toUpperCase());
+        return text(f ?? { error: `no finding ${a.id}` });
+      }
+      case 'strataview_list_stale': {
+        const rows: any[] = await store.listStale(org, a.service, Math.min(a.limit ?? 100, 500));
+        return text({
+          total: rows.length,
+          checkouts: Object.fromEntries([...new Set(rows.map((r) => m.services.get(r.service)?.data.repo).filter(Boolean))].map((repo) => [repo, checkout(m, repo)])),
+          columns: ['kind', 'key', 'pointer', 'source', 'reason', 'old_location', 'old_snippet', 'changed_in'],
+          rows: rows.map((r) => [r.kind, r.key, r.pointer, r.source, r.reason, `${r.file}:${r.line_start}${r.line_end !== r.line_start ? `-${r.line_end}` : ''}`, r.snippet,
+            `${String(r.base_commit).slice(0, 7)}..${String(r.head_commit).slice(0, 7)}`]),
+        });
+      }
+      case 'strataview_list_repos': {
+        const svcCount = new Map<string, number>();
+        for (const sv of m.services.values()) if (sv.data.repo) svcCount.set(sv.data.repo, (svcCount.get(sv.data.repo) ?? 0) + 1);
+        const names = [...new Set([...m.repos.keys(), ...svcCount.keys()])].sort();
+        return text({
+          columns: ['repo', 'remote_url', 'tracked_branch', 'model_commit', 'model_branch', 'path_prefix', 'scanned_at', 'services', 'note'],
+          rows: names.map((n) => {
+            const c: any = checkout(m, n);
+            return [n, c.remote_url ?? null, c.tracked_branch ?? null, c.model_commit ?? null, c.model_branch ?? null, c.path_prefix ?? null, c.scanned_at ?? null, svcCount.get(n) ?? 0, c.note ?? null];
+          }),
+        });
+      }
+      case 'strataview_find_endpoints':
+        return text(findEndpoints(m, a));
+      case 'strataview_get_endpoint_context':
+        return text(endpointContext(m, a.key));
+      case 'strataview_get_flow':
+        return text(flowOutline(m, a.key, a.max_depth));
+      case 'strataview_find_data_usage':
+        return text(dataUsage(m, a));
     }
     return text({ error: `unknown tool ${req.params.name}` });
   });
