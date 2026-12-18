@@ -5,7 +5,8 @@
  *  1. env vars:      ${env:NAME[:default]} looked up in env_var facts (scope = calling service, then global), then default
  *  2. config keys:   ${cfg:key} looked up in config facts of the calling service
  *  3. hostnames:     service names, service aliases, compose_service facts, app_name facts
- *  4. topics:        publish topic == consumer endpoint topic
+ *  4. topics:        publish topic == consumer endpoint topic, both resolved through env/config, shared constants
+ *                    (constant facts, e.g. a Topics class in a library repo) and queue URLs / ARNs cut to their name
  *  5. manual:        manual facts map a hostname (or url prefix) to a service
  * Paths are compared segment by segment; {placeholders} match any segment.
  */
@@ -91,9 +92,19 @@ export function link(m: Model): Edge[] {
     else if ((f.kind === 'compose_service' || f.kind === 'app_name' || f.kind === 'manual') && f.value && m.services.has(f.value))
       hostIdx.set(normalizeHost(f.name), { svc: f.value, how: `${f.kind} fact` });
   }
+  const consts = new Map<string, Set<string>>(); // constant name (qualified and bare) -> values
+  for (const f of m.facts)
+    if (f.kind === 'constant' && f.value != null)
+      for (const n of new Set([f.name, String(f.name).split('.').pop()])) (consts.get(n) ?? consts.set(n, new Set()).get(n)!).add(String(f.value));
+  const topicOf = (raw: string, scope: string, trace: string[]) => resolveTopic(raw, scope, env, cfg, consts, trace);
   const consumers = new Map<string, string[]>();
+  const patterns: { re: RegExp; glob: string; key: string }[] = []; // pattern subscriptions (Redis PSUBSCRIBE, PatternTopic)
   for (const ep of m.endpoints.values())
-    if (/Consumer/i.test(ep.data.protocol)) consumers.set(ep.data.path, [...(consumers.get(ep.data.path) ?? []), ep.key]);
+    if (/Consumer/i.test(ep.data.protocol)) {
+      const t = topicOf(ep.data.path, ep.service, []);
+      if (ep.data.topic_pattern) patterns.push({ re: globRe(t), glob: t, key: ep.key });
+      else consumers.set(t, [...(consumers.get(t) ?? []), ep.key]);
+    }
 
   const edges: Edge[] = [];
   for (const c of m.calls.values()) {
@@ -129,15 +140,17 @@ export function link(m: Model): Edge[] {
 
     // Topics
     if (PUBLISH.test(c.protocol)) {
-      const topic = resolveStr(c.topic ?? c.path ?? '', c.service, env, cfg, []);
-      const subs = consumers.get(topic) ?? [];
+      const trace: string[] = [];
+      const topic = topicOf(c.topic ?? c.path ?? '', c.service, trace);
+      const subs = [...(consumers.get(topic) ?? []), ...patterns.filter((p) => p.re.test(topic)).map((p) => p.key)];
       if (!subs.length) {
-        edges.push(base('unresolved', { resolution: [`no consumer found for topic "${topic}"`] }));
+        edges.push(base('unresolved', { path: topic, resolution: [...trace, /^\{[^}]*\}$|\$\{/.test(topic) ? `topic name "${topic}" could not be resolved (unknown constant or config key)` : `no consumer found for topic "${topic}"`] }));
         continue;
       }
       for (const k of subs) {
         const ep = m.endpoints.get(k)!;
-        edges.push(base('linked', { to_service: ep.service, to_endpoint: k, confidence: 'High', path: topic, resolution: [`topic "${topic}" consumed by ${ep.service}`] }));
+        const glob = patterns.find((p) => p.key === k)?.glob;
+        edges.push(base('linked', { to_service: ep.service, to_endpoint: k, confidence: glob ? 'Medium' : 'High', path: topic, resolution: [...trace, glob ? `topic "${topic}" matches pattern subscription "${glob}" of ${ep.service}` : `topic "${topic}" consumed by ${ep.service}`] }));
       }
       continue;
     }
@@ -183,6 +196,45 @@ export function link(m: Model): Edge[] {
     }
   }
   return edges;
+}
+
+/**
+ * A topic or queue name as both ends know it: config placeholders substituted, a bare {CONSTANT} looked up in
+ * constant facts (only when the name has one value), and SQS queue URLs / SNS-SQS ARNs cut to the queue or topic name.
+ */
+export function resolveTopic(raw: string, scope: string, env: Map<string, string>, cfg: Map<string, string>, consts: Map<string, Set<string>>, trace: string[]): string {
+  let t = resolveStr(raw.trim(), scope, env, cfg, trace);
+  t = t.replace(/^\{([\w.]+)\}$/, (all, n: string) => {
+    const vs = consts.get(n) ?? consts.get(n.split('.').pop()!);
+    if (vs?.size !== 1) return all;
+    const v = [...vs][0];
+    trace.push(`constant ${n} = ${v}`);
+    return v;
+  });
+  t = resolveStr(t, scope, env, cfg, trace);
+  const url = /^https?:\/\/sqs[.\w-]*amazonaws\.com(?:\.cn)?\/\d+\/([^/?#]+)/i.exec(t) ?? /^https?:\/\/[^/]+\/(?:\d+|queue)\/([^/?#]+)$/i.exec(t);
+  if (url) return url[1];
+  const arn = /^arn:aws[\w-]*:(?:sns|sqs):[^:]*:[^:]*:([^:]+)$/.exec(t);
+  return arn ? arn[1] : t;
+}
+
+/** Redis-style glob (* ? [abc]) as an anchored regex. */
+export function globRe(g: string): RegExp {
+  let r = '';
+  for (let i = 0; i < g.length; i++) {
+    const c = g[i];
+    if (c === '*') r += '.*';
+    else if (c === '?') r += '.';
+    else if (c === '[') {
+      const j = g.indexOf(']', i + 1);
+      if (j > i) {
+        r += `[${g.slice(i + 1, j).replace(/\\/g, '\\\\')}]`;
+        i = j;
+      } else r += '\\[';
+    } else if (c === '\\' && i + 1 < g.length) r += g[++i].replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    else r += c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  }
+  return new RegExp(`^${r}$`);
 }
 
 /** Substitutes ${env:NAME[:default]} and ${cfg:key[:default]} placeholders. */

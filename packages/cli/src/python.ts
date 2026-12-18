@@ -1,13 +1,16 @@
 /**
  * Python language pack (Flask, FastAPI, Django / Django REST framework).
  *
- *  - services: folders whose requirements / pyproject / Pipfile / setup files name a web framework, or with manage.py
+ *  - services: folders whose requirements / pyproject / Pipfile / setup files name a web framework, or with manage.py;
+ *    also workers (Celery, Kafka, pika, boto3 SQS, Redis pub/sub, APScheduler, schedule) that have a consumer or job
  *  - endpoints: @app.route / @bp.get / @router.post decorators with Blueprint url_prefix, register_blueprint and
  *    include_router prefixes; add_url_rule and Flask-RESTful add_resource; Django urlpatterns (path, re_path, include,
  *    DRF routers) with function views, class-based views and viewsets
  *  - call chains: handler -> local functions, imported functions, methods of classes the handler instantiates or
  *    receives (Depends, typed parameters, self attributes), depth 4; collecting requests / httpx / aiohttp calls,
- *    SQL, SQLAlchemy and Django ORM models, pymongo collections, Redis, Kafka and AMQP publishes
+ *    SQL, SQLAlchemy and Django ORM models, pymongo collections, Redis, Kafka, AMQP, SQS, SNS, Redis pub/sub and Celery publishes
+ *  - message consumers (kafka-python / confluent / aiokafka, pika, boto3 receive loops, Redis pub/sub, Celery tasks) and
+ *    scheduled jobs (Celery beat, periodic_task, APScheduler, schedule) walked into their handlers like routes
  *  - request fields: request.json / form / args, Django request.POST / GET / data, FastAPI parameters and Pydantic bodies
  *  - auth: decorators (login_required, jwt_required, permission_classes ...), FastAPI Depends / Security and router
  *    dependencies, before_request hooks, DRF default permission classes, tokens and sessions read in the handler
@@ -15,10 +18,12 @@
  */
 import path from 'node:path';
 import { Ctx, parserFor, read, walkFiles, exists, joinPath, normPath, HTTP_VERBS, type Node } from './common.ts';
-import { Stores, Reacher, emitSteps, authOf, validationOf, engineOf, routePath, newSignals, SQL_RE, AUTH_NAME, type Step, type AuthSignals } from './pack.ts';
+import { Stores, Reacher, emitSteps, constantFacts, unresolvedTopic, authOf, validationOf, engineOf, routePath, newSignals, SQL_RE, AUTH_NAME, type Step, type AuthSignals } from './pack.ts';
 
 const MANIFESTS = /^(requirements[\w.-]*\.txt|pyproject\.toml|Pipfile|setup\.py|setup\.cfg|manage\.py)$/;
 const FRAMEWORKS: [RegExp, string][] = [[/\bfastapi\b/i, 'fastapi'], [/\bdjango\b/i, 'django'], [/\bflask\b/i, 'flask'], [/\bstarlette\b/i, 'starlette']];
+/** Dependencies that make a folder a worker service even without a web framework. */
+const WORKER_DEPS = /\b(celery|kafka-python|confluent-kafka|aiokafka|pika|aio-pika|boto3|apscheduler|schedule|redis|rq|dramatiq)\b/i;
 const HTTP_LIBS = /^(requests|httpx|aiohttp|urllib\.request|urllib3)$/;
 const HTTP_METHODS = new Set(['get', 'post', 'put', 'delete', 'patch', 'head', 'request', 'urlopen', 'fetch', 'options']);
 const MONGO_OPS = new Set(['find', 'find_one', 'insert_one', 'insert_many', 'update_one', 'update_many', 'delete_one', 'delete_many', 'aggregate', 'count_documents', 'replace_one', 'find_one_and_update', 'find_one_and_delete', 'bulk_write', 'distinct']);
@@ -84,12 +89,14 @@ export async function scanPython(ctx: Ctx, taken: Set<string>) {
     }
     const cur = byDir.get(dir);
     const deps = `${cur?.deps ?? ''}\n${text}`;
-    const fw = FRAMEWORKS.find(([re]) => re.test(deps))?.[1];
+    const fw = FRAMEWORKS.find(([re]) => re.test(deps))?.[1] ?? (WORKER_DEPS.test(deps) ? 'worker' : undefined);
     if (fw) byDir.set(dir, { fw, deps, manifest: cur?.manifest ?? f });
   }
-  if (!byDir.size) return null;
+  const consts = constantFacts(ctx, walkFiles(ctx.root, (f) => f.endsWith('.py'), (d) => /[\\/](tests?|venv|\.?env|__pycache__|site-packages|node_modules|\.git)$/.test(d)), 'python', read);
+  if (!byDir.size && !consts.length) return null;
   const parser = await parserFor('python');
   const out = { services: [] as any[], endpoints: [] as any[], outbound_calls: [] as any[], datastores: [] as any[], routing_facts: [] as any[], stats: { python_services: 0, py_files: 0 } as Record<string, number>, reach: null as any, dirs: [] as string[] };
+  out.routing_facts.push(...consts);
   const reacher = new Reacher();
   const dirs = [...byDir.keys()];
 
@@ -686,31 +693,145 @@ export async function scanPython(ctx: Ctx, taken: Set<string>) {
       for (const m of urlMods.filter((u) => !included.has(u))) visitUrls(m, '', 0);
     }
 
-    // Consumers
-    for (const m of mods.values())
-      for (const call of descend(m.root, 'call')) {
-        const q = qualName(m, call.childForFieldName('function'));
-        let topic: string | null = null;
-        let proto = '';
-        if (/(^|\.)(KafkaConsumer|AIOKafkaConsumer)$/.test(q) && posArgs(call)[0]) {
-          topic = pyStr(posArgs(call)[0], m);
-          proto = 'Kafka_Consumer';
-        } else if (/\.subscribe$/.test(q) && /kafka/.test(deps) && posArgs(call)[0]) {
-          topic = strList(posArgs(call)[0])[0] ?? pyStr(posArgs(call)[0], m);
-          proto = 'Kafka_Consumer';
-        } else if (/\.basic_consume$/.test(q)) {
-          topic = pyStr(kwArg(call, 'queue') ?? posArgs(call)[0], m);
-          proto = 'RabbitMQ_Consumer';
-        }
-        if (!topic) continue;
-        expected++;
-        const key = `${svc}|N/A|${topic}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        out.endpoints.push({ key, service: svc, protocol: proto, method: 'N/A', path: topic, authn: { mechanism: 'N/A', notes: 'Message consumer', source: 'parser' }, authz: { model: 'N/A', source: 'parser' }, citations: [ctx.cite(m.file, call)], execution_steps: [] });
+    // ---- message consumers and scheduled jobs: walked into their handlers like routes
+    type Handler = { node: Node; mod: PyMod; cls: PyClass | null };
+    const funcOf = (m: PyMod, n: Node | null | undefined): Handler | null => {
+      if (!n) return null;
+      if (n.type === 'lambda') return { node: n, mod: m, cls: null };
+      const r = resolve(m, n);
+      return r?.kind === 'func' ? { node: r.node, mod: r.mod, cls: r.cls ?? null } : null;
+    };
+    const enclosing = (m: PyMod, n: Node): Handler | null => {
+      let fnNode: Node | null = null;
+      for (let p = n.parent; p; p = p.parent) {
+        if (!fnNode && p.type === 'function_definition') fnNode = p;
+        else if (fnNode && p.type === 'class_definition') return { node: fnNode, mod: m, cls: m.classes.get(p.childForFieldName('name')?.text ?? '') ?? null };
       }
+      return fnNode ? { node: fnNode, mod: m, cls: null } : null;
+    };
+    const addTriggered = (m: PyMod, protocol: string, topic: string, h: Handler | null, at: Node, extra: Record<string, any> = {}, pre: Step[] = []) => {
+      if (!topic || (unresolvedTopic(topic) && protocol !== 'Scheduled')) return;
+      expected++;
+      const key = `${svc}|N/A|${topic}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      const steps: Step[] = [...pre];
+      if (h) walk(h.node, h.mod, h.cls, key, steps, new Map(), newSignals(), new Set(), 0);
+      const job = protocol === 'Scheduled';
+      out.endpoints.push({
+        key, service: svc, protocol, method: 'N/A', path: topic, ...extra,
+        handler: h ? { file: ctx.rel(h.mod.file), symbol: `${h.cls ? h.cls.name + '.' : ''}${h.node.childForFieldName('name')?.text ?? 'lambda'}`, line_start: h.node.startPosition.row + 1, line_end: h.node.endPosition.row + 1 } : { file: ctx.rel(m.file), symbol: null },
+        authn: { mechanism: 'N/A', notes: job ? "Scheduled job; runs with the service's own identity" : `Message consumer${h || pre.length ? '' : '; the handler could not be resolved, so its steps are not in the model'}`, source: 'parser' },
+        authz: { model: 'N/A', source: 'parser' }, input_validation: { library: 'N/A', source: 'parser' },
+        citations: [ctx.cite(m.file, at)], execution_steps: emitSteps(svc, key, steps, stores, out.outbound_calls),
+      });
+    };
+    const symbolOf = (h: Handler | null, m: PyMod, at: Node) => (h ? `${h.cls ? h.cls.name + '.' : ''}${h.node.childForFieldName('name')?.text ?? `${m.dotted}:${at.startPosition.row + 1}`}` : `${m.dotted}:${at.startPosition.row + 1}`);
+    const kwText = (call: Node) => (call.childForFieldName('arguments')?.namedChildren ?? []).filter((x) => x.type === 'keyword_argument').map((x) => x.text.replace(/\s+/g, '')).join(', ');
+    for (const m of mods.values()) {
+      for (const call of descend(m.root, 'call')) {
+        const fnN = call.childForFieldName('function');
+        const q = qualName(m, fnN);
+        const attr = fnN?.type === 'attribute' ? fnN.childForFieldName('attribute')!.text : '';
+        const pa = posArgs(call);
+        // kafka-python / aiokafka: KafkaConsumer('topic', ...) read in the enclosing function's loop.
+        if (/(^|\.)(KafkaConsumer|AIOKafkaConsumer)$/.test(q)) {
+          const ts = pa.filter((x) => x.type !== 'list').map((x) => pyStr(x, m));
+          for (const t of [...ts, ...strList(kwArg(call, 'topics'))]) addTriggered(m, 'Kafka_Consumer', t, enclosing(m, call), call);
+          continue;
+        }
+        // confluent-kafka / kafka-python: consumer.subscribe(['topic'])
+        if (attr === 'subscribe' && /kafka/.test(deps) && pa[0]?.type === 'list') {
+          for (const t of strList(pa[0]).length ? strList(pa[0]) : pa[0].namedChildren.map((x) => pyStr(x, m))) addTriggered(m, 'Kafka_Consumer', t, enclosing(m, call), call);
+          continue;
+        }
+        // pika: channel.basic_consume(queue=..., on_message_callback=cb)
+        if (attr === 'basic_consume') {
+          addTriggered(m, 'RabbitMQ_Consumer', pyStr(kwArg(call, 'queue') ?? pa[0], m), funcOf(m, kwArg(call, 'on_message_callback') ?? pa[1]), call);
+          continue;
+        }
+        // boto3 receive loop: the enclosing function handles the messages.
+        if (attr === 'receive_message' && kwArg(call, 'QueueUrl')) {
+          addTriggered(m, 'SQS_Consumer', pyStr(kwArg(call, 'QueueUrl'), m), enclosing(m, call), call);
+          continue;
+        }
+        // Redis pub/sub: pubsub.subscribe('ch', other=handler) / psubscribe('cache.*'); without handlers, the listen loop's function.
+        if (/^p?subscribe$/.test(attr) && /redis/.test(deps) && pa[0]?.type !== 'list') {
+          const pattern = attr === 'psubscribe';
+          const regs: [string, Handler | null][] = pa.map((x) => [pyStr(x, m), enclosing(m, call)]);
+          for (const k of (call.childForFieldName('arguments')?.namedChildren ?? [])) {
+            if (k.type === 'keyword_argument') regs.push([k.childForFieldName('name')!.text, funcOf(m, k.childForFieldName('value'))]);
+            if (k.type === 'dictionary_splat' && k.namedChildren[0]?.type === 'dictionary')
+              for (const pr of k.namedChildren[0].namedChildren.filter((x) => x.type === 'pair')) regs.push([pyStr(pr.childForFieldName('key'), m), funcOf(m, pr.childForFieldName('value'))]);
+          }
+          for (const [c, h] of regs) addTriggered(m, 'Redis_Consumer', c, h, call, pattern && /[*?[]/.test(c) ? { topic_pattern: true } : {});
+          continue;
+        }
+        // APScheduler: scheduler.add_job(func, 'cron', minute='*/5')
+        if (attr === 'add_job' && /apscheduler/.test(deps) && pa[0]) {
+          const h = funcOf(m, pa[0]);
+          addTriggered(m, 'Scheduled', symbolOf(h, m, call), h, call, { schedule: `${pyLit(pa[1]) ?? pyLit(kwArg(call, 'trigger')) ?? 'trigger'} ${kwText(call).replace(/(^|, )(trigger|id|name|replace_existing|args|kwargs)=[^,]*/g, '')}`.trim() });
+          continue;
+        }
+        // schedule: schedule.every(10).minutes.do(job)
+        if (attr === 'do' && /\bevery\(/.test(fnN!.text) && pa[0]) {
+          const h = funcOf(m, pa[0]);
+          addTriggered(m, 'Scheduled', symbolOf(h, m, call), h, call, { schedule: fnN!.childForFieldName('object')!.text.replace(/^\w+\./, '').replace(/\s+/g, '') });
+        }
+      }
+      // Decorated functions: Celery tasks and periodic tasks, APScheduler @scheduled_job.
+      for (const fn of descend(m.root, 'function_definition'))
+        for (const d of decoratorsOf(fn)) {
+          const e = decoExpr(d);
+          const name = (e?.type === 'call' ? e.childForFieldName('function')?.text : e?.text) ?? '';
+          const h = enclosingCls(m, fn);
+          if (/(^|\.)(task|shared_task)$/.test(name) && /celery/.test(deps)) addTriggered(m, 'Celery_Consumer', taskName(fn, m), h, d);
+          else if (/(^|\.)periodic_task$/.test(name) && e?.type === 'call') addTriggered(m, 'Scheduled', symbolOf(h, m, d), h, d, { schedule: kwArg(e, 'run_every')?.text ?? 'schedule not resolved' });
+          else if (/(^|\.)scheduled_job$/.test(name) && e?.type === 'call') addTriggered(m, 'Scheduled', symbolOf(h, m, d), h, d, { schedule: `${pyLit(posArgs(e)[0]) ?? 'trigger'} ${kwText(e)}`.trim() });
+        }
+      // Celery beat: beat_schedule = { 'name': { 'task': 'pkg.tasks.x', 'schedule': crontab(...) } }
+      for (const asg of descend(m.root, 'assignment')) {
+        if (!/(^|\.)(beat_schedule|CELERY_BEAT_SCHEDULE|CELERYBEAT_SCHEDULE)$/.test(asg.childForFieldName('left')?.text ?? '')) continue;
+        const dict = asg.childForFieldName('right');
+        if (dict?.type !== 'dictionary') continue;
+        for (const pr of dict.namedChildren.filter((x) => x.type === 'pair')) {
+          const v = pr.childForFieldName('value');
+          if (v?.type !== 'dictionary') continue;
+          const get = (k: string) => v.namedChildren.find((x) => x.type === 'pair' && pyLit(x.childForFieldName('key')) === k)?.childForFieldName('value') ?? null;
+          const task = pyStr(get('task'), m);
+          const cite = ctx.cite(m.file, pr);
+          addTriggered(m, 'Scheduled', `beat:${pyLit(pr.childForFieldName('key')) ?? task}`, null, pr, { schedule: get('schedule')?.text.replace(/\s+/g, ' ') ?? 'schedule not resolved' }, [{ kind: 'publish', protocol: 'Celery_Publish', topic: task, summary: `Celery ${task}`, citation: cite }]);
+        }
+      }
+    }
+    if (info.fw === 'worker' && !seen.size) {
+      // Worker dependencies but no consumer or job: a library or script folder, not a service.
+      out.services.pop();
+      out.dirs.pop();
+      out.stats.python_services--;
+      continue;
+    }
     service.coverage = { expected_endpoints: expected, extracted_endpoints: seen.size, estimated: false };
     out.datastores.push(...stores.list());
+
+    /** Celery's name for a task: the decorator's name=, else "<module>.<function>". */
+    function taskName(fn: Node, m: PyMod): string {
+      for (const d of decoratorsOf(fn)) {
+        const e = decoExpr(d);
+        if (e?.type === 'call' && /(^|\.)(task|shared_task)$/.test(e.childForFieldName('function')?.text ?? '')) {
+          const n = pyLit(kwArg(e, 'name'));
+          if (n) return n;
+        }
+      }
+      return `${m.dotted}.${fn.childForFieldName('name')?.text}`;
+    }
+    function isTask(fn: Node) {
+      return decoratorsOf(fn).some((d) => /(^|\.)(task|shared_task)$/.test((decoExpr(d)?.type === 'call' ? decoExpr(d).childForFieldName('function')?.text : decoExpr(d)?.text) ?? ''));
+    }
+    function enclosingCls(m: PyMod, fn: Node) {
+      for (let p = fn.parent; p; p = p.parent) if (p.type === 'class_definition') return { node: fn, mod: m, cls: m.classes.get(p.childForFieldName('name')?.text ?? '') ?? null };
+      return { node: fn, mod: m, cls: null };
+    }
 
     // ---------------------------------------------------------------- handler walk
     function fastapiParams(fn: Node, m: PyMod, full: string, fields: Map<string, any>, signals: AuthSignals, guards: string[]) {
@@ -955,6 +1076,37 @@ export async function scanPython(ctx: Ctx, taken: Set<string>) {
         if (/redis/.test(deps) && recv && /redis|cache|^r$|rdb|^rd$/i.test(recv.text) && REDIS_OPS.test(attr) && a[0]) {
           const k = pyStr(a[0], m, 0, fn).replace(/\{[^}]*\}/g, '*');
           steps.push({ kind: 'db', engine: 'Redis', container: k, op: /^(get|hget|hgetall|smembers|zrange|exists|mget|lpop|rpop)$/.test(attr) ? 'read' : 'write', summary: `${attr} ${k}`, citation: cite });
+          continue;
+        }
+        // boto3 SQS / SNS
+        if (/^send_message(_batch)?$/.test(attr) && kwArg(call, 'QueueUrl')) {
+          const t = pyStr(kwArg(call, 'QueueUrl'), m, 0, fn);
+          steps.push({ kind: 'publish', protocol: 'SQS_Publish', topic: t, summary: `SQS ${t}`, citation: cite });
+          continue;
+        }
+        if (/^publish(_batch)?$/.test(attr) && (kwArg(call, 'TopicArn') || kwArg(call, 'TargetArn'))) {
+          const t = pyStr(kwArg(call, 'TopicArn') ?? kwArg(call, 'TargetArn'), m, 0, fn);
+          steps.push({ kind: 'publish', protocol: 'SNS_Publish', topic: t, summary: `SNS ${t}`, citation: cite });
+          continue;
+        }
+        // Redis pub/sub
+        if (attr === 'publish' && /redis/.test(deps) && a.length >= 2) {
+          const t = pyStr(a[0], m, 0, fn);
+          steps.push({ kind: 'publish', protocol: 'Redis_Publish', topic: t, summary: `Redis PUBLISH ${t}`, citation: cite });
+          continue;
+        }
+        // Celery: task.delay(...) / task.apply_async(...) / app.send_task('name')
+        if ((attr === 'delay' || attr === 'apply_async') && recv && /celery/.test(deps)) {
+          const r = resolve(m, recv);
+          if (r?.kind === 'func' && isTask(r.node)) {
+            const t = taskName(r.node, r.mod);
+            steps.push({ kind: 'publish', protocol: 'Celery_Publish', topic: t, summary: `Celery ${t}`, citation: cite });
+            continue;
+          }
+        }
+        if (attr === 'send_task' && a[0] && /celery/.test(deps)) {
+          const t = pyStr(a[0], m, 0, fn);
+          steps.push({ kind: 'publish', protocol: 'Celery_Publish', topic: t, summary: `Celery ${t}`, citation: cite });
           continue;
         }
         // Publishing

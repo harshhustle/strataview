@@ -1,0 +1,2 @@
+<project><artifactId>changeset-service</artifactId>
+<dependencies><dependency><artifactId>spring-cloud-stream-binder-kafka</artifactId></dependency><dependency><artifactId>spring-boot-starter-data-cassandra</artifactId></dependency></dependencies></project>

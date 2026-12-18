@@ -245,7 +245,12 @@ function upstream(m: Model, entryKey: string, root: Hop, epHop: (key: string, pa
       }));
       if (ev) { link(ev, to); target = ev; }
     }
-    if (ep.visibility === 'Public_Internet') {
+    if (/Scheduled/i.test(ep.data.protocol ?? '')) {
+      // A job the service starts itself: the scheduler is the origin.
+      const when = ep.data.schedule ? String(ep.data.schedule) : 'schedule not resolved';
+      const [o] = node(`schedule|${key}`, () => mk('origin', ep.service, `Scheduler (${when})`, { passport: { ...NO_PASSPORT, identity: 'Service itself (no caller)' } }));
+      if (o) link(o, to);
+    } else if (ep.visibility === 'Public_Internet') {
       const gw = /^via (\S+) route (.+)$/.exec(ep.exposure ?? '');
       const origin = user();
       if (gw) {

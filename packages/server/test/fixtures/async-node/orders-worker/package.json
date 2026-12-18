@@ -1,0 +1,1 @@
+{ "name": "orders-worker", "dependencies": { "kafkajs": "^2.2.4", "node-cron": "^3.0.3", "ioredis": "^5.4.1", "@aws-sdk/client-sqs": "^3.600.0", "pg": "^8.11.0" } }

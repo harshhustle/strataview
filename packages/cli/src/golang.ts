@@ -1,21 +1,26 @@
 /**
  * Go language pack (net/http and Go 1.22 ServeMux patterns, gin, echo, chi, gorilla/mux, fiber).
  *
- *  - services: go.mod folders whose code serves HTTP (a router library in go.mod, or http.ListenAndServe / HandleFunc)
+ *  - services: go.mod folders whose code serves HTTP (a router library in go.mod, or http.ListenAndServe / HandleFunc),
+ *    and workers (Kafka, AMQP, SQS, Redis pub/sub, cron libraries in go.mod) that have a consumer or scheduled job
  *  - endpoints: router.GET("/p", h) style registrations with groups (Group / Route / PathPrefix().Subrouter / Mount),
  *    followed through functions that receive a router, and their middleware (Use, route-level, group-level)
  *  - call chains: handler -> package functions, imported package functions and methods on the receiver's fields
  *    (struct field types, interfaces resolved to the one implementing type), depth 4; collecting net/http and resty
- *    calls, database/sql / sqlx / GORM, MongoDB collections, go-redis, Kafka and AMQP publishes
+ *    calls, database/sql / sqlx / GORM, MongoDB collections, go-redis, Kafka, AMQP, SQS, SNS and Redis pub/sub publishes
+ *  - consumers (kafka-go readers, sarama consumer groups, confluent-kafka, amqp Consume, SQS receive loops, go-redis
+ *    Subscribe / PSubscribe) and scheduled jobs (robfig/cron, gocron) walked into their handlers like routes
  *  - request fields: Param / Query / PostForm / Bind targets (struct json tags), r.URL.Query(), chi.URLParam, mux.Vars
  *  - auth: middleware names, Authorization headers and JWT parsing in the handler
  *  - validation: binding / validate struct tags, validator.Struct
  */
 import path from 'node:path';
 import { Ctx, parserFor, read, walkFiles, exists, joinPath, normPath, type Node } from './common.ts';
-import { Stores, Reacher, emitSteps, authOf, validationOf, engineOf, routePath, newSignals, SQL_RE, AUTH_NAME, type Step, type AuthSignals } from './pack.ts';
+import { Stores, Reacher, emitSteps, constantFacts, unresolvedTopic, authOf, validationOf, engineOf, routePath, newSignals, SQL_RE, AUTH_NAME, type Step, type AuthSignals } from './pack.ts';
 
 const ROUTER_LIBS: [RegExp, string][] = [[/github\.com\/gin-gonic\/gin/, 'gin'], [/github\.com\/labstack\/echo/, 'echo'], [/github\.com\/go-chi\/chi/, 'chi'], [/github\.com\/gorilla\/mux/, 'gorilla/mux'], [/github\.com\/gofiber\/fiber/, 'fiber'], [/github\.com\/julienschmidt\/httprouter/, 'httprouter']];
+/** go.mod entries that make a module a worker service even when it serves no HTTP. */
+const WORKER_LIBS = /segmentio\/kafka-go|(IBM|Shopify)\/sarama|confluent-kafka-go|amqp091-go|streadway\/amqp|aws-sdk-go(-v2)?\/service\/sqs|aws-sdk-go\b|redis\/go-redis|go-redis\/redis|robfig\/cron|go-co-op\/gocron/;
 const VERB_NAMES: Record<string, string> = { get: 'GET', post: 'POST', put: 'PUT', delete: 'DELETE', patch: 'PATCH', head: 'HEAD', options: 'OPTIONS', any: 'ANY', all: 'ANY' };
 const MONGO_OPS = /^(Find|FindOne|InsertOne|InsertMany|UpdateOne|UpdateMany|UpdateByID|DeleteOne|DeleteMany|ReplaceOne|Aggregate|CountDocuments|FindOneAndUpdate|FindOneAndDelete|FindOneAndReplace|BulkWrite|Distinct)$/;
 const REDIS_OPS = /^(Get|Set|SetEX|SetNX|HGet|HSet|HGetAll|HDel|Del|Expire|Incr|Decr|LPush|RPush|LPop|RPop|SAdd|SRem|SMembers|ZAdd|ZRange|Exists|MGet|MSet)$/;
@@ -43,6 +48,15 @@ function descend(n: Node, type: string | string[], out: Node[] = []): Node[] {
   return out;
 }
 const argsOf = (call: Node) => call.childForFieldName('arguments')?.namedChildren.filter((c) => c.type !== 'comment') ?? [];
+/** The value of `Key: v` in a composite literal under n, unwrapping &v and aws.String(v). */
+function keyed(n: Node | null | undefined, key: string): Node | null {
+  const e = n ? descend(n, 'keyed_element').find((x) => x.namedChildren[0]?.text === key) : undefined;
+  let v: Node | null | undefined = e?.namedChildren[1];
+  if (v?.type === 'literal_element') v = v.namedChildren[0];
+  if (v?.type === 'unary_expression') v = v.childForFieldName('operand');
+  if (v?.type === 'call_expression' && /^aws\.String$/.test(v.childForFieldName('function')!.text)) v = argsOf(v)[0];
+  return v ?? null;
+}
 /** A Go string literal's value ("..." or `...`), else null. */
 export function goLit(n: Node | null | undefined): string | null {
   if (!n) return null;
@@ -61,6 +75,7 @@ export async function scanGo(ctx: Ctx, taken: Set<string>) {
   if (!mods.length) return null;
   const parser = await parserFor('go');
   const out = { services: [] as any[], endpoints: [] as any[], outbound_calls: [] as any[], datastores: [] as any[], routing_facts: [] as any[], stats: { go_services: 0, go_files: 0 } as Record<string, number>, reach: null as any };
+  out.routing_facts.push(...constantFacts(ctx, walkFiles(ctx.root, (f) => f.endsWith('.go') && !f.endsWith('_test.go'), (d) => /[\\/](testdata|vendor|node_modules|\.git)$/.test(d)), 'go', read));
   const reacher = new Reacher();
 
   for (const dir of mods) {
@@ -120,7 +135,7 @@ export async function scanGo(ctx: Ctx, taken: Set<string>) {
       }
     }
     out.stats.go_files += files.length;
-    const fw = ROUTER_LIBS.find(([re]) => re.test(gomod))?.[1] ?? (servesHttp ? 'net/http' : null);
+    const fw = ROUTER_LIBS.find(([re]) => re.test(gomod))?.[1] ?? (servesHttp ? 'net/http' : WORKER_LIBS.test(gomod) ? 'Go worker' : null);
     if (!fw) continue;
     const svc = path.basename(dir);
     const service: any = {
@@ -491,31 +506,106 @@ export async function scanGo(ctx: Ctx, taken: Set<string>) {
         if (env.size) walkRoutes(fnx.node, fnx.file, env, 0);
       }
 
-    // Consumers: kafka-go readers, sarama consumer groups, amqp Consume
+    // ---- consumers and scheduled jobs, walked into their handlers like routes
+    type Fn = { node: Node; file: GoFile };
+    const symOf = (h: Fn) => (h.node.type === 'func_literal' ? `func literal ${path.basename(h.file.file)}:${h.node.startPosition.row + 1}` : `${h.node.type === 'method_declaration' ? baseType(h.node.childForFieldName('receiver')?.namedChildren[0]?.childForFieldName('type')?.text ?? '') + '.' : ''}${h.node.childForFieldName('name')?.text}`);
+    /** The function that runs the receive loop: the enclosing one if it reads, else the one function in the package that does. */
+    const loopFn = (call: Node, gf: GoFile, reads: RegExp): Fn | null => {
+      const enc = fnOf(call);
+      if (enc && reads.test(enc.text)) return { node: enc, file: gf };
+      const pkg = pkgs.get(gf.pkgDir)!;
+      const cands = [...pkg.funcs.values(), ...[...pkg.methods.values()].flat()].filter((x) => reads.test(x.node.childForFieldName('body')?.text ?? ''));
+      return cands.length === 1 ? cands[0] : enc ? { node: enc, file: gf } : null;
+    };
+    const strsOf = (n: Node | null | undefined, gf: GoFile): string[] => (!n ? [] : n.type === 'composite_literal' ? (n.childForFieldName('body')?.namedChildren ?? []).map((x) => goStr(x.type === 'literal_element' ? x.namedChildren[0] : x, gf)) : [goStr(n, gf)]);
+    const addTriggered = (gf: GoFile, at: Node, protocol: string, topic: string, h: Fn | null, extra: Record<string, any> = {}) => {
+      if (!topic || (unresolvedTopic(topic) && protocol !== 'Scheduled')) return;
+      expected++;
+      const key = `${svc}|N/A|${topic}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      const steps: Step[] = [];
+      if (h) walk(h.node, h.file, key, steps, new Map(), newSignals(), new Set(), 0);
+      const job = protocol === 'Scheduled';
+      out.endpoints.push({
+        key, service: svc, protocol, method: 'N/A', path: topic, ...extra,
+        handler: h ? { file: ctx.rel(h.file.file), symbol: symOf(h), line_start: h.node.startPosition.row + 1, line_end: h.node.endPosition.row + 1 } : { file: ctx.rel(gf.file), symbol: null },
+        authn: { mechanism: 'N/A', notes: job ? "Scheduled job; runs with the service's own identity" : `Message consumer${h ? '' : '; the handler could not be resolved, so its steps are not in the model'}`, source: 'parser' },
+        authz: { model: 'N/A', source: 'parser' }, input_validation: { library: 'N/A', source: 'parser' },
+        citations: [ctx.cite(gf.file, at)], execution_steps: emitSteps(svc, key, steps, stores, out.outbound_calls),
+      });
+    };
     for (const p of pkgs.values())
       for (const gf of p.files)
         for (const call of descend(gf.root, 'call_expression')) {
-          const f = call.childForFieldName('function')!.text;
+          const fnode = call.childForFieldName('function')!;
+          const f = fnode.text;
+          const meth = fnode.type === 'selector_expression' ? fnode.childForFieldName('field')!.text : f;
           const a = argsOf(call);
-          let topic: string | null = null;
-          let proto = '';
+          // kafka-go: kafka.NewReader(kafka.ReaderConfig{Topic: ...}); the loop calling ReadMessage / FetchMessage handles it.
           if (/^kafka\.NewReader$/.test(f) && a[0]) {
-            const t = descend(a[0], 'keyed_element').find((e) => e.namedChildren[0]?.text === 'Topic')?.namedChildren[1];
-            if (t) {
-              topic = goStr(t.type === 'literal_element' ? t.namedChildren[0] : t, gf);
-              proto = 'Kafka_Consumer';
-            }
-          } else if (/\.Consume$/.test(f) && /amqp/.test(gomod) && a[0]) {
-            topic = goStr(a[0], gf);
-            proto = 'RabbitMQ_Consumer';
+            for (const t of [...strsOf(keyed(a[0], 'Topic'), gf), ...strsOf(keyed(a[0], 'GroupTopics'), gf)]) addTriggered(gf, call, 'Kafka_Consumer', t, loopFn(call, gf, /\.(ReadMessage|FetchMessage)\(/));
           }
-          if (!topic || topic.startsWith('{')) continue;
-          expected++;
-          const key = `${svc}|N/A|${topic}`;
-          if (seen.has(key)) continue;
-          seen.add(key);
-          out.endpoints.push({ key, service: svc, protocol: proto, method: 'N/A', path: topic, authn: { mechanism: 'N/A', notes: 'Message consumer', source: 'parser' }, authz: { model: 'N/A', source: 'parser' }, citations: [ctx.cite(gf.file, call)], execution_steps: [] });
+          // sarama: group.Consume(ctx, []string{"t"}, handler) -> handler's ConsumeClaim
+          else if (meth === 'Consume' && /sarama/.test(gomod) && a.length >= 3) {
+            const t = typeOfExpr(a[2], gf, fnOf(call), null) ?? baseType(a[2].text.replace(/^&/, '').replace(/\{[\s\S]*$/, ''));
+            const cands = allMethods('ConsumeClaim');
+            const h = cands.find((c) => c.recv === t) ?? (cands.length === 1 ? cands[0] : null);
+            for (const topic of strsOf(a[1], gf)) addTriggered(gf, call, 'Kafka_Consumer', topic, h);
+          }
+          // confluent-kafka-go: c.SubscribeTopics([]string{...}, nil) / c.Subscribe("t", nil)
+          else if (/^Subscribe(Topics)?$/.test(meth) && /confluent-kafka-go/.test(gomod) && a[0]) {
+            for (const t of strsOf(a[0], gf)) addTriggered(gf, call, 'Kafka_Consumer', t, loopFn(call, gf, /\.(ReadMessage|Poll)\(/));
+          }
+          // amqp: ch.Consume(queue, ...) -> the function ranging over the deliveries
+          else if (meth === 'Consume' && /amqp/.test(gomod) && a[0]) {
+            addTriggered(gf, call, 'RabbitMQ_Consumer', goStr(a[0], gf), fnOf(call) ? { node: fnOf(call)!, file: gf } : null);
+          }
+          // go-redis: rdb.Subscribe(ctx, "ch"...) / PSubscribe(ctx, "cache.*")
+          else if (/^P?Subscribe$/.test(meth) && /go-redis/.test(gomod) && a.length >= 2) {
+            const h = loopFn(call, gf, /\.(Channel|ReceiveMessage|Receive)\(/);
+            for (const x of a.slice(1)) {
+              const c = goStr(x, gf);
+              addTriggered(gf, call, 'Redis_Consumer', c, h, meth === 'PSubscribe' && /[*?[]/.test(c) ? { topic_pattern: true } : {});
+            }
+          }
+          // SQS: ReceiveMessage(ctx, &sqs.ReceiveMessageInput{QueueUrl: ...}) in a poll loop
+          else if (/^ReceiveMessage(WithContext)?$/.test(meth) && keyed(call, 'QueueUrl')) {
+            addTriggered(gf, call, 'SQS_Consumer', goStr(keyed(call, 'QueueUrl'), gf), fnOf(call) ? { node: fnOf(call)!, file: gf } : null);
+          }
+          // robfig/cron: c.AddFunc("spec", fn) / c.AddJob("spec", job) -> job.Run
+          else if (/^Add(Func|Job)$/.test(meth) && /robfig\/cron/.test(gomod) && a.length >= 2) {
+            let h: Fn | null = null;
+            if (meth === 'AddFunc') h = resolveHandler(a[1], gf);
+            else {
+              const t = typeOfExpr(a[1], gf, fnOf(call), null) ?? baseType(a[1].text.replace(/^&/, '').replace(/\{[\s\S]*$/, ''));
+              const cands = allMethods('Run');
+              h = cands.find((c) => c.recv === t) ?? null;
+            }
+            const spec = goStr(a[0], gf);
+            addTriggered(gf, call, 'Scheduled', h ? symOf(h) : `cron ${spec}`, h, { schedule: /^@every /.test(spec) ? `every ${spec.slice(7)}` : `cron ${spec}` });
+          }
+          // gocron v1: s.Every(5).Minutes().Do(fn); v2: s.NewJob(gocron.DurationJob(d) | CronJob(spec, secs), gocron.NewTask(fn))
+          else if (meth === 'Do' && /gocron/.test(gomod) && /\.Every\(/.test(f) && a[0]) {
+            const h = resolveHandler(a[0], gf);
+            const when = fnode.childForFieldName('operand')!.text.replace(/^[\s\S]*?\.Every\(/, 'every(').replace(/\s+/g, '');
+            addTriggered(gf, call, 'Scheduled', h ? symOf(h) : when, h, { schedule: when });
+          } else if (meth === 'NewJob' && /gocron/.test(gomod) && a.length >= 2) {
+            const task = a[1].type === 'call_expression' ? argsOf(a[1])[0] : null;
+            const h = task ? resolveHandler(task, gf) : null;
+            const def = a[0].type === 'call_expression' ? a[0] : null;
+            const kind = def?.childForFieldName('function')!.text.split('.').pop() ?? '';
+            const da = def ? argsOf(def) : [];
+            const when = kind === 'CronJob' ? `cron ${goStr(da[0], gf)}` : kind === 'DurationJob' ? `every ${da[0]?.text.replace(/\s+/g, '')}` : a[0].text.replace(/\s+/g, ' ');
+            addTriggered(gf, call, 'Scheduled', h ? symOf(h) : when, h, { schedule: when });
+          }
         }
+    if (fw === 'Go worker' && !seen.size) {
+      // Worker libraries but no consumer or job: a library module, not a service.
+      out.services.pop();
+      out.stats.go_services--;
+      continue;
+    }
     service.coverage = { expected_endpoints: expected, extracted_endpoints: seen.size, estimated: false };
     out.datastores.push(...stores.list());
 
@@ -640,10 +730,28 @@ export async function scanGo(ctx: Ctx, taken: Set<string>) {
           steps.push({ kind: 'db', engine: 'Redis', container: k, op: /^(Get|HGet|HGetAll|SMembers|ZRange|Exists|MGet|LPop|RPop)$/.test(meth) ? 'read' : 'write', summary: `${meth} ${k}`, citation: cite });
           continue;
         }
+        // SQS / SNS (aws-sdk-go v1 and v2)
+        if (/^SendMessage(Batch)?(WithContext)?$/.test(meth) && keyed(call, 'QueueUrl')) {
+          const t = goStr(keyed(call, 'QueueUrl'), gf);
+          steps.push({ kind: 'publish', protocol: 'SQS_Publish', topic: t, summary: `SQS ${t}`, citation: cite });
+          continue;
+        }
+        if (/^Publish(Batch)?(WithContext)?$/.test(meth) && (keyed(call, 'TopicArn') || keyed(call, 'TargetArn'))) {
+          const t = goStr(keyed(call, 'TopicArn') ?? keyed(call, 'TargetArn'), gf);
+          steps.push({ kind: 'publish', protocol: 'SNS_Publish', topic: t, summary: `SNS ${t}`, citation: cite });
+          continue;
+        }
+        // go-redis pub/sub: rdb.Publish(ctx, channel, msg)
+        if (meth === 'Publish' && /go-redis/.test(gomod) && a.length === 3 && !/amqp/.test(op?.text ?? '')) {
+          const t = goStr(a[1], gf);
+          steps.push({ kind: 'publish', protocol: 'Redis_Publish', topic: t, summary: `Redis PUBLISH ${t}`, citation: cite });
+          continue;
+        }
         // Publishing
-        if (meth === 'WriteMessages' || meth === 'SendMessage') {
-          const tm = /Topic:\s*("[^"]*"|\w+)/.exec(call.text) ?? (() => {
-            for (const p of pkgs.values()) for (const g of p.files) for (const cl of descend(g.root, 'composite_literal')) if (/kafka\.Writer|sarama\.ProducerMessage/.test(cl.childForFieldName('type')?.text ?? '') && /Topic:/.test(cl.text)) return /Topic:\s*("[^"]*"|\w+)/.exec(cl.text);
+        if (meth === 'WriteMessages' || meth === 'SendMessage' || (meth === 'Produce' && /confluent-kafka-go/.test(gomod))) {
+          const TOPIC = /Topic:\s*&?("[^"]*"|\w+)/;
+          const tm = TOPIC.exec(call.text) ?? (() => {
+            for (const p of pkgs.values()) for (const g of p.files) for (const cl of descend(g.root, 'composite_literal')) if (/kafka\.Writer|sarama\.ProducerMessage/.test(cl.childForFieldName('type')?.text ?? '') && /Topic:/.test(cl.text)) return TOPIC.exec(cl.text);
             return null;
           })();
           if (tm) {

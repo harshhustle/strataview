@@ -2,9 +2,13 @@
  * Node.js language pack (Express / Koa / Fastify-style routers).
  *
  *  - services: package.json directories that depend on a web framework
- *  - endpoints: <router>.<verb>('/path', ...middleware, handler), with app.use('/prefix', router) mounts
+ *  - services: also packages with no web framework that consume queues or run schedules (workers)
+ *  - endpoints: <router>.<verb>('/path', ...middleware, handler), with app.use('/prefix', router) mounts;
+ *    message consumers (kafkajs, amqplib, sqs-consumer / SQS receive loops, Redis pub/sub, BullMQ workers,
+ *    NestJS @EventPattern/@MessagePattern) and scheduled jobs (node-cron, node-schedule, cron, setInterval,
+ *    NestJS @Cron/@Interval), each walked into its handler like a route
  *  - call chains: handler -> local helpers -> required local modules (depth 3), collecting
- *    request/axios/fetch/got/superagent calls, SQL/Mongo/Mongoose/Redis operations and Kafka/AMQP publishes
+ *    request/axios/fetch/got/superagent calls, SQL/Mongo/Mongoose/Redis operations and Kafka/AMQP/SQS/SNS/Redis/BullMQ publishes
  *  - request fields: req.body.x / req.params.x / req.query.x and destructuring
  *  - auth: route/global middleware names, session/cookie/Authorization header use, jwt.verify
  *  - validation: joi / zod / celebrate / express-validator / ajv usage
@@ -19,6 +23,8 @@ const VERBS = new Set(['get', 'post', 'put', 'delete', 'patch', 'del', 'all']);
 const HTTP_LIBS = new Set(['request', 'axios', 'got', 'superagent', 'needle', 'node-fetch', 'undici', 'request-promise', 'request-promise-native', 'http', 'https']);
 const AUTH_MW = /auth|jwt|token|passport|login|ensure|require(User|Login|Auth)|verify|session|guard|protect|isLogged|checkUser/i;
 const VALID_MW = /valid|celebrate|schema|sanitiz|check\(|body\(/i;
+/** Dependencies that make a package a worker even without a web framework. */
+const WORKER_DEPS = ['kafkajs', 'amqplib', 'amqp-connection-manager', 'sqs-consumer', '@aws-sdk/client-sqs', 'node-cron', 'node-schedule', 'cron', 'bullmq', 'bull', '@nestjs/microservices', '@nestjs/schedule'];
 const SQL_RE = /\b(select\b[\s\S]*?\bfrom|insert\s+into|update|delete\s+from)\s+`?([\w.]+)`?/i;
 
 interface Mod {
@@ -36,7 +42,7 @@ export async function scanNode(ctx: Ctx, javaDirs: Set<string>) {
     try {
       const p = JSON.parse(read(f));
       const deps = { ...p.dependencies, ...p.devDependencies };
-      return FRAMEWORKS.some((d) => d in deps);
+      return FRAMEWORKS.some((d) => d in deps) || WORKER_DEPS.some((d) => d in deps);
     } catch {
       return false;
     }
@@ -71,7 +77,7 @@ export async function scanNode(ctx: Ctx, javaDirs: Set<string>) {
         /* unparsable file */
       }
     }
-    const fw = FRAMEWORKS.find((d) => d in deps) ?? 'express';
+    const fw = FRAMEWORKS.find((d) => d in deps) ?? 'Node worker';
     const service: any = {
       name: svc, repo: ctx.repo, repo_path: ctx.rel(dir) || '.', language: 'JavaScript', framework: fw.replace(/^@\w+\//, ''),
       aliases: [svc, path.basename(dir), String(pkg.name ?? '')].filter((v, i, a) => v && a.indexOf(v) === i),
@@ -157,9 +163,166 @@ export async function scanNode(ctx: Ctx, javaDirs: Set<string>) {
       }
     }
 
+    /** Execution steps, datastore access and outbound calls of one endpoint from the steps its handler walk collected. */
+    const emitExec = (key: string, steps: any[]) => {
+      const exec: any[] = [];
+      let order = 1;
+      const seenCall = new Set<string>();
+      for (const s of steps) {
+        if (s.kind === 'db') {
+          const ds = storeFor(s.engine);
+          if (s.container && !ds.containers.some((c: any) => c.name === s.container))
+            ds.containers.push({ name: s.container, kind: s.engine === 'MongoDB' ? 'collection' : s.engine === 'Redis' ? 'key_pattern' : 'table', schema_source: 'inferred_from_code', fields: s.fields ?? [], citations: [s.citation] });
+          exec.push({ step_order: order++, step_type: 'DB_Query', target_type: 'datastore', target_ref: `${ds.key}#${s.container}`, operation: s.op, summary: s.summary, citation: s.citation });
+          if (!ds.access.some((a: any) => a.endpoint === key && a.container === s.container && a.operation === s.op)) ds.access.push({ endpoint: key, container: s.container, operation: s.op });
+        } else {
+          const ck = `${s.citation.file_path}:${s.citation.line_start}@${key}`;
+          if (seenCall.has(ck)) continue;
+          seenCall.add(ck);
+          const call: any = { key: ck, service: svc, source_endpoint: key, step_order: order, protocol: s.protocol, method: s.method, url_template: s.url, topic: s.topic, is_async: s.kind === 'publish' || undefined, auth: { identity_propagation: s.forwardsAuth ? 'forwarded_user_token' : 'Unknown', source: 'parser' }, request_fields: s.fields ?? [], citations: [s.citation] };
+          out.outbound_calls.push(call);
+          exec.push({ step_order: order++, step_type: s.kind === 'publish' ? 'Publish_Event' : 'Outbound_Call', target_type: 'outbound_call', target_ref: ck, summary: s.summary, citation: s.citation });
+        }
+      }
+      return exec;
+    };
+
     // Endpoints.
     let expected = 0;
     const seen = new Set<string>();
+    /** A consumer or scheduled job: walked into its handler like a route, with no request auth. */
+    const addTriggered = (m: Mod, protocol: string, path: string, handler: { node: Node; mod: Mod } | null, at: Node, extra: Record<string, any> = {}) => {
+      expected++;
+      const key = `${svc}|N/A|${path}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      const steps: any[] = [];
+      if (handler) walkHandler(handler.node, handler.mod, key, steps, new Map(), { session: false, cookie: false, authHeader: false, jwtVerify: false, validators: new Set<string>() }, new Set(), 0);
+      const job = protocol === 'Scheduled';
+      out.endpoints.push({
+        key, service: svc, protocol, method: 'N/A', path, ...extra,
+        handler: handler ? { file: ctx.rel(handler.mod.file), symbol: fnName(handler.node) ?? path, line_start: handler.node.startPosition.row + 1, line_end: handler.node.endPosition.row + 1 } : { file: ctx.rel(m.file), symbol: null },
+        authn: { mechanism: 'N/A', notes: job ? "Scheduled job; runs with the service's own identity" : `Message consumer${handler ? '' : '; the handler could not be resolved, so its steps are not in the model'}`, source: 'parser' },
+        authz: { model: 'N/A', source: 'parser' }, input_validation: { library: 'N/A', source: 'parser' },
+        citations: [ctx.cite(m.file, at)], execution_steps: emitExec(key, steps),
+      });
+    };
+    /** "<file>:<line>" or the function's own name, for a job's path. */
+    const jobName = (m: Mod, h: { node: Node; mod: Mod } | null, at: Node) => fnName(h?.node ?? null) ?? `${path.basename(m.file)}:${at.startPosition.row + 1}`;
+    const redisDep = 'redis' in deps || 'ioredis' in deps;
+    /** Callback registered on the same client object, e.g. consumer.run({ eachMessage }) or sub.on('message', fn). */
+    const sibling = (m: Mod, objText: string, method: string, pick: (args: Node[]) => Node | null) => {
+      for (const c of calls(m.root)) {
+        const f = c.childForFieldName('function');
+        if (f?.type !== 'member_expression' || f.childForFieldName('property')?.text !== method || f.childForFieldName('object')?.text !== objText) continue;
+        const n = pick(argsOf(c));
+        const h = n ? resolveFn(n, m, mods) : null;
+        if (h) return h;
+      }
+      return null;
+    };
+    const enclosingFn = (n: Node, m: Mod) => {
+      for (let p = n.parent; p; p = p.parent) if (['function_declaration', 'function_expression', 'function', 'arrow_function', 'method_definition'].includes(p.type)) return { node: p, mod: m };
+      return null;
+    };
+    const topicsOf = (n: Node | null, m: Mod): string[] => (!n ? [] : n.type === 'array' ? n.namedChildren.map((x) => evalJs(x, m, mods)) : [evalJs(n, m, mods)]);
+    function triggeredEntries(m: Mod) {
+      for (const call of calls(m.root)) {
+        const fn = call.childForFieldName('function');
+        const fnText = fn?.text ?? '';
+        const args = argsOf(call);
+        const objText = fn?.type === 'member_expression' ? fn.childForFieldName('object')!.text : '';
+        const p0 = fn?.type === 'member_expression' ? fn.childForFieldName('property')!.text : fnText;
+        const last = args.at(-1) ?? null;
+        // kafkajs: consumer.subscribe({ topic | topics }) + consumer.run({ eachMessage | eachBatch })
+        if (p0 === 'subscribe' && args[0]?.type === 'object' && (prop(args[0], 'topic') || prop(args[0], 'topics'))) {
+          const h = sibling(m, objText, 'run', (a) => (a[0]?.type === 'object' ? prop(a[0], 'eachMessage') ?? prop(a[0], 'eachBatch') : null));
+          for (const t of topicsOf(prop(args[0], 'topic') ?? prop(args[0], 'topics'), m)) addTriggered(m, 'Kafka_Consumer', t, h, call);
+          continue;
+        }
+        // amqplib: channel.consume(queue, handler)
+        if (p0 === 'consume' && args.length >= 2 && !/sqs/i.test(objText)) {
+          const t = evalJs(args[0], m, mods);
+          if (t && t !== '{?}') addTriggered(m, 'RabbitMQ_Consumer', t, args[1] ? resolveFn(args[1], m, mods) : null, call);
+          continue;
+        }
+        // sqs-consumer: Consumer.create({ queueUrl, handleMessage })
+        if (/(^|\.)Consumer\.create$/.test(fnText) && args[0]?.type === 'object' && prop(args[0], 'queueUrl')) {
+          const hn = prop(args[0], 'handleMessage') ?? prop(args[0], 'handleMessageBatch');
+          addTriggered(m, 'SQS_Consumer', evalJs(prop(args[0], 'queueUrl'), m, mods), hn ? resolveFn(hn, m, mods) : null, call);
+          continue;
+        }
+        // AWS SDK receive loops: new ReceiveMessageCommand({ QueueUrl }) / sqs.receiveMessage({ QueueUrl }): the enclosing function handles it.
+        const recv = call.type === 'call_expression' && p0 === 'receiveMessage' && args[0]?.type === 'object' ? args[0] : null;
+        if (recv && prop(recv, 'QueueUrl')) {
+          addTriggered(m, 'SQS_Consumer', evalJs(prop(recv, 'QueueUrl'), m, mods), enclosingFn(call, m), call);
+          continue;
+        }
+        // Redis pub/sub: node-redis v4 subscribe(ch, listener) / pSubscribe; ioredis/v3 subscribe(ch...) + on('message').
+        if (redisDep && /^(subscribe|pSubscribe|psubscribe|sSubscribe|ssubscribe)$/.test(p0) && args.length && args[0].type !== 'object') {
+          const pattern = /^p/i.test(p0);
+          const isFn = (a: Node) => ['arrow_function', 'function_expression', 'function'].includes(a.type) || (a.type === 'identifier' && m.functions.has(a.text));
+          const chans = args.filter((a) => !isFn(a)).flatMap((a) => topicsOf(a, m)).filter((c) => c && !/^\{.*\}$/.test(c));
+          // node-redis v4+ passes the listener to subscribe; ioredis and node-redis v3 deliver through on('message' | 'pmessage').
+          const v3 = 'ioredis' in deps || /^[~^]?[0-3]\./.test(String(deps.redis ?? ''));
+          const inline = !v3 && last && isFn(last) ? resolveFn(last, m, mods) : null;
+          const h = inline ?? sibling(m, objText, 'on', (a) => (a[0] && /^p?message(Buffer)?$/.test(strVal(a[0]) ?? '') && strVal(a[0])!.startsWith('p') === pattern ? a[1] ?? null : null));
+          for (const c of chans) addTriggered(m, 'Redis_Consumer', c, h, call, pattern && /[*?[]/.test(c) ? { topic_pattern: true } : {});
+          continue;
+        }
+        // Schedules: node-cron, node-schedule, setInterval
+        if ((/(^|\.)schedule$/.test(fnText) && 'node-cron' in deps) || (/(^|\.)scheduleJob$/.test(fnText) && 'node-schedule' in deps)) {
+          // node-cron: schedule(spec, fn, options); node-schedule: scheduleJob([name,] spec, fn).
+          const cronLib = /schedule$/.test(fnText) && !/scheduleJob$/.test(fnText);
+          const h = cronLib ? (args[1] ? resolveFn(args[1], m, mods) : null) : last ? resolveFn(last, m, mods) : null;
+          const specNode = cronLib ? args[0] : args.length > 2 ? args[1] : args[0];
+          const spec = specNode ? (specNode.type === 'object' ? specNode.text.replace(/\s+/g, ' ') : evalJs(specNode, m, mods)) : null;
+          addTriggered(m, 'Scheduled', jobName(m, h, call), h, call, { schedule: spec ? `cron ${spec}` : 'schedule not resolved' });
+          continue;
+        }
+        if (fnText === 'setInterval' && args.length >= 2) {
+          const h = resolveFn(args[0], m, mods);
+          if (h) addTriggered(m, 'Scheduled', jobName(m, h, call), h, call, { schedule: `every ${evalJs(args[1], m, mods).replace(/^\{(.*)\}$/, '$1')} ms` });
+          continue;
+        }
+        if (/(^|\.)CronJob\.from$/.test(fnText) && args[0]?.type === 'object') {
+          const h = prop(args[0], 'onTick') ? resolveFn(prop(args[0], 'onTick')!, m, mods) : null;
+          addTriggered(m, 'Scheduled', jobName(m, h, call), h, call, { schedule: `cron ${evalJs(prop(args[0], 'cronTime'), m, mods)}` });
+        }
+      }
+      for (const nx of descend(m.root, 'new_expression')) {
+        const ctor = nx.childForFieldName('constructor')?.text ?? '';
+        const args = nx.childForFieldName('arguments')?.namedChildren ?? [];
+        if (/(^|\.)CronJob$/.test(ctor) && args.length >= 2) {
+          const h = resolveFn(args[1], m, mods);
+          addTriggered(m, 'Scheduled', jobName(m, h, nx), h, nx, { schedule: `cron ${evalJs(args[0], m, mods)}` });
+        } else if (ctor === 'Worker' && ('bullmq' in deps) && args.length >= 2) {
+          addTriggered(m, 'BullMQ_Consumer', evalJs(args[0], m, mods), resolveFn(args[1], m, mods), nx);
+        } else if (ctor === 'Queue' && 'bull' in deps && args[0]) {
+          // Bull: const q = new Queue('name'); q.process(handler)
+          const v = nx.parent?.type === 'variable_declarator' ? nx.parent.childForFieldName('name')?.text : null;
+          const h = v ? sibling(m, v, 'process', (a) => a.at(-1) ?? null) : null;
+          if (h) addTriggered(m, 'BullMQ_Consumer', evalJs(args[0], m, mods), h, nx);
+        }
+      }
+      // NestJS decorators on class methods: @Cron / @Interval, @EventPattern / @MessagePattern.
+      for (const md of descend(m.root, 'method_definition')) {
+        const decos = [...md.namedChildren.filter((c) => c.type === 'decorator')];
+        for (let s = md.previousNamedSibling; s?.type === 'decorator'; s = s.previousNamedSibling) decos.push(s);
+        for (const d of decos) {
+          const c = d.namedChildren[0];
+          if (c?.type !== 'call_expression') continue;
+          const name = c.childForFieldName('function')?.text ?? '';
+          const a = argsOf(c);
+          const h = { node: md, mod: m };
+          const cls = (() => { for (let p = md.parent; p; p = p.parent) if (/^(class|class_declaration|abstract_class_declaration)$/.test(p.type)) return p.childForFieldName('name')?.text ?? null; return null; })();
+          const sym = `${cls ? cls + '.' : ''}${md.childForFieldName('name')?.text}`;
+          if (name === 'Cron' && a[0]) addTriggered(m, 'Scheduled', sym, h, d, { schedule: `cron ${evalJs(a[0], m, mods).replace(/^\{CronExpression\.(\w+)\}$/, '$1')}` });
+          else if (name === 'Interval' && a.length) addTriggered(m, 'Scheduled', sym, h, d, { schedule: `every ${evalJs(a.at(-1)!, m, mods).replace(/^\{(.*)\}$/, '$1')} ms` });
+          else if ((name === 'EventPattern' || name === 'MessagePattern') && a[0]) addTriggered(m, 'Event_Consumer', evalJs(a[0], m, mods), h, d);
+        }
+      }
+    }
     for (const m of mods.values()) {
       const prefix = prefixOf.get(m.file) ?? '';
       for (const call of calls(m.root)) {
@@ -198,52 +361,16 @@ export async function scanNode(ctx: Ctx, javaDirs: Set<string>) {
         const hasBody = [...fields.values()].some((f) => f.location === 'body');
         const validators = [...signals.validators, ...middleware.filter((x) => VALID_MW.test(x))];
         ep.input_validation = validators.length ? { library: validators[0], validated_surfaces: ['body'], source: 'parser', citations: [cite] } : { library: hasBody ? 'None' : 'N/A', source: 'parser' };
-        // Execution steps
-        const exec: any[] = [];
-        let order = 1;
-        const seenCall = new Set<string>();
-        for (const s of steps) {
-          if (s.kind === 'db') {
-            const ds = storeFor(s.engine);
-            if (s.container && !ds.containers.some((c: any) => c.name === s.container))
-              ds.containers.push({ name: s.container, kind: s.engine === 'MongoDB' ? 'collection' : s.engine === 'Redis' ? 'key_pattern' : 'table', schema_source: 'inferred_from_code', fields: s.fields ?? [], citations: [s.citation] });
-            exec.push({ step_order: order++, step_type: 'DB_Query', target_type: 'datastore', target_ref: `${ds.key}#${s.container}`, operation: s.op, summary: s.summary, citation: s.citation });
-            if (!ds.access.some((a: any) => a.endpoint === key && a.container === s.container && a.operation === s.op)) ds.access.push({ endpoint: key, container: s.container, operation: s.op });
-          } else {
-            const ck = `${s.citation.file_path}:${s.citation.line_start}@${key}`;
-            if (seenCall.has(ck)) continue;
-            seenCall.add(ck);
-            const call: any = { key: ck, service: svc, source_endpoint: key, step_order: order, protocol: s.protocol, method: s.method, url_template: s.url, topic: s.topic, is_async: s.kind === 'publish' || undefined, auth: { identity_propagation: s.forwardsAuth ? 'forwarded_user_token' : 'Unknown', source: 'parser' }, request_fields: s.fields ?? [], citations: [s.citation] };
-            out.outbound_calls.push(call);
-            exec.push({ step_order: order++, step_type: s.kind === 'publish' ? 'Publish_Event' : 'Outbound_Call', target_type: 'outbound_call', target_ref: ck, summary: s.summary, citation: s.citation });
-          }
-        }
-        ep.execution_steps = exec;
+        ep.execution_steps = emitExec(key, steps);
         out.endpoints.push(ep);
       }
-      // Consumers
-      for (const call of calls(m.root)) {
-        const fnText = call.childForFieldName('function')?.text ?? '';
-        const args = argsOf(call);
-        let topic: string | null = null;
-        let proto = '';
-        if (/\.subscribe$/.test(fnText) && args[0]?.type === 'object') {
-          const t = prop(args[0], 'topic') ?? prop(args[0], 'topics');
-          if (t) {
-            topic = evalJs(t, m, mods).replace(/^\[|\]$/g, '');
-            proto = 'Kafka_Consumer';
-          }
-        } else if (/\.consume$/.test(fnText) && args[0] && isStr(args[0])) {
-          topic = strVal(args[0]);
-          proto = 'RabbitMQ_Consumer';
-        }
-        if (!topic) continue;
-        expected++;
-        const key = `${svc}|N/A|${topic}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        out.endpoints.push({ key, service: svc, protocol: proto, method: 'N/A', path: topic, authn: { mechanism: 'N/A', notes: 'Message consumer', source: 'parser' }, authz: { model: 'N/A', source: 'parser' }, citations: [ctx.cite(m.file, call)], execution_steps: [] });
-      }
+      triggeredEntries(m);
+    }
+    if (!FRAMEWORKS.some((d) => d in deps) && !seen.size) {
+      // A package with worker dependencies but no consumer or job found: a library, not a service.
+      out.services.pop();
+      out.stats.node_services--;
+      continue;
     }
     service.coverage = { expected_endpoints: expected, extracted_endpoints: seen.size, estimated: false };
     out.datastores.push(...stores.values());
@@ -353,13 +480,62 @@ export async function scanNode(ctx: Ctx, javaDirs: Set<string>) {
         steps.push({ kind: 'db', engine: 'Redis', container: k, op: /^(get|hget|hgetall)$/i.test(prop0) ? 'read' : 'write', summary: `${prop0} ${k}`, citation: cite });
         continue;
       }
+      const objFull = fn.type === 'member_expression' ? fn.childForFieldName('object')!.text : '';
+      // AWS SDK v3: client.send(new SendMessageCommand({ QueueUrl })) / new PublishCommand({ TopicArn })
+      if (prop0 === 'send' && args[0]?.type === 'new_expression') {
+        const ctor = args[0].childForFieldName('constructor')?.text ?? '';
+        const o = args[0].childForFieldName('arguments')?.namedChildren[0];
+        if (/^SendMessage(Batch)?Command$/.test(ctor) && o?.type === 'object') {
+          const t = evalJs(prop(o, 'QueueUrl'), m, mods);
+          steps.push({ kind: 'publish', protocol: 'SQS_Publish', topic: t, summary: `SQS ${t}`, citation: cite });
+          continue;
+        }
+        if (/^Publish(Batch)?Command$/.test(ctor) && o?.type === 'object') {
+          const t = evalJs(prop(o, 'TopicArn') ?? prop(o, 'TargetArn'), m, mods);
+          steps.push({ kind: 'publish', protocol: 'SNS_Publish', topic: t, summary: `SNS ${t}`, citation: cite });
+          continue;
+        }
+      }
+      // AWS SDK v2: sqs.sendMessage({ QueueUrl }) / sns.publish({ TopicArn })
+      if (/^sendMessage(Batch)?$/.test(prop0) && args[0]?.type === 'object' && prop(args[0], 'QueueUrl')) {
+        const t = evalJs(prop(args[0], 'QueueUrl'), m, mods);
+        steps.push({ kind: 'publish', protocol: 'SQS_Publish', topic: t, summary: `SQS ${t}`, citation: cite });
+        continue;
+      }
+      if (prop0 === 'publish' && args[0]?.type === 'object' && (prop(args[0], 'TopicArn') || prop(args[0], 'TargetArn'))) {
+        const t = evalJs(prop(args[0], 'TopicArn') ?? prop(args[0], 'TargetArn'), m, mods);
+        steps.push({ kind: 'publish', protocol: 'SNS_Publish', topic: t, summary: `SNS ${t}`, citation: cite });
+        continue;
+      }
+      // Redis pub/sub: publisher.publish(channel, message)
+      if (prop0 === 'publish' && args.length >= 2 && ('redis' in deps || 'ioredis' in deps) && !/amqp|rabbit|channel|^ch$/i.test(objFull)) {
+        const t = evalJs(args[0], m, mods);
+        steps.push({ kind: 'publish', protocol: 'Redis_Publish', topic: t, summary: `Redis PUBLISH ${t}`, citation: cite });
+        continue;
+      }
+      // BullMQ / Bull: queue.add(name, data) on a queue created as new Queue('x')
+      if (prop0 === 'add' && fn.type === 'member_expression' && ('bullmq' in deps || 'bull' in deps)) {
+        const o = fn.childForFieldName('object')!;
+        const init = o.type === 'identifier' ? lastDecl(m, o.text, call) : null;
+        if (init?.type === 'new_expression' && /(^|\.)Queue$/.test(init.childForFieldName('constructor')?.text ?? '')) {
+          const t = evalJs(init.childForFieldName('arguments')?.namedChildren[0] ?? null, m, mods);
+          steps.push({ kind: 'publish', protocol: 'BullMQ_Publish', topic: t, summary: `BullMQ ${t}`, citation: cite });
+          continue;
+        }
+      }
+      // NestJS ClientProxy: this.client.emit('pattern', data) / send(...)
+      if ((prop0 === 'emit' || prop0 === 'send') && args.length >= 2 && isStr(args[0]) && /client|proxy|broker|bus/i.test(objFull) && !/socket|io\b|emitter|res\b/i.test(objFull)) {
+        const t = strVal(args[0])!;
+        steps.push({ kind: 'publish', protocol: 'Event_Publish', topic: t, summary: `emit ${t}`, citation: cite });
+        continue;
+      }
       // Publishing
       if (prop0 === 'send' && args[0]?.type === 'object' && prop(args[0], 'topic')) {
         const t = evalJs(prop(args[0], 'topic')!, m, mods);
         steps.push({ kind: 'publish', protocol: 'Kafka_Produce', topic: t, summary: `Kafka ${t}`, citation: cite });
         continue;
       }
-      if ((prop0 === 'sendToQueue' || prop0 === 'publish') && args[0] && /channel|ch|amqp|rabbit/i.test(head)) {
+      if ((prop0 === 'sendToQueue' || prop0 === 'publish') && args[0] && /channel|^ch$|^chan$|amqp|rabbit/i.test(objFull.split('.').pop() ?? head)) {
         const t = evalJs(prop0 === 'publish' ? args[1] ?? args[0] : args[0], m, mods);
         steps.push({ kind: 'publish', protocol: 'RabbitMQ_Publish', topic: t, summary: `AMQP ${t}`, citation: cite });
         continue;
@@ -528,6 +704,16 @@ function resolveRequire(from: string, src: string): string | null {
   return null;
 }
 
+/** Name of a function node: its own, the variable or property it is assigned to, or the method name. */
+function fnName(n: Node | null): string | null {
+  if (!n) return null;
+  const own = n.childForFieldName('name')?.text;
+  if (own) return own;
+  const p = n.parent;
+  if (p?.type === 'variable_declarator') return p.childForFieldName('name')?.text ?? null;
+  if (p?.type === 'pair') return p.childForFieldName('key')?.text ?? null;
+  return null;
+}
 function descend(n: Node, type: string, out: Node[] = []): Node[] {
   for (const c of n.namedChildren) {
     if (c.type === type) out.push(c);
