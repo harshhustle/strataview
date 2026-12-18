@@ -1,0 +1,8 @@
+{
+  "name": "bind-node",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Fixture for binding crypto uses to endpoints through call chains (crypto-binding.test.ts).",
+  "main": "src/server.js",
+  "dependencies": { "express": "^4.19.2", "jsonwebtoken": "^9.0.2" }
+}

@@ -9,7 +9,7 @@
  * Snippets never carry secrets: string literals that are not algorithm names are replaced with "<redacted>".
  */
 import path from 'node:path';
-import { parseAlgorithm, quantumSafe, guessPurpose, bindingIndex, isTestPath, secretish, algorithmName } from '@strataview/schema';
+import { parseAlgorithm, quantumSafe, guessPurpose, bindingIndex, isTestPath, secretish, algorithmName, type Reach } from '@strataview/schema';
 import { Ctx, parserFor, walkFiles, read, parseProperties, type Node } from './common.ts';
 
 type Asset = Record<string, any>;
@@ -105,12 +105,12 @@ const tlsVersion = (s: string): string | null => {
 };
 
 // ---------------------------------------------------------------- entry point
-export async function scanCrypto(ctx: Ctx, services: Svc[], endpoints: any[], calls: any[], opts: { includeTests?: boolean } = {}) {
+export async function scanCrypto(ctx: Ctx, services: Svc[], endpoints: any[], calls: any[], opts: { includeTests?: boolean; reach?: Reach | null } = {}) {
   const dirs = services
     .map((s) => ({ name: s.name, dir: path.resolve(ctx.root, s.repo_path ?? '.') }))
     .sort((a, b) => b.dir.length - a.dir.length);
   const svcOf = (f: string) => dirs.find((d) => f === d.dir || f.startsWith(d.dir + path.sep))?.name ?? null;
-  const col = new Collector(ctx, bindingIndex(endpoints, calls));
+  const col = new Collector(ctx, bindingIndex(endpoints, calls, opts.reach));
   const stats = { crypto_files: 0, crypto_assets: 0 };
   if (!dirs.length) return { crypto_assets: [] as Asset[], stats };
   const files = walkFiles(ctx.root, (f) => CODE_RE.test(f) || KEY_FILE_RE.test(f) || /\.(properties|ya?ml)$|(^|[\\/])(\.env[\w.-]*|Dockerfile)$/.test(f))

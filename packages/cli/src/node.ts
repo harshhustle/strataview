@@ -12,6 +12,7 @@
 import path from 'node:path';
 import { Ctx, parserFor, read, walkFiles, exists, joinPath, normPath, type Node, type Citation } from './common.ts';
 import type { Fact } from './infra.ts';
+import type { Reach } from '@strataview/schema';
 
 const FRAMEWORKS = ['express', 'koa', '@koa/router', 'koa-router', 'fastify', 'restify', 'hapi', '@hapi/hapi', '@nestjs/core'];
 const VERBS = new Set(['get', 'post', 'put', 'delete', 'patch', 'del', 'all']);
@@ -46,7 +47,9 @@ export async function scanNode(ctx: Ctx, javaDirs: Set<string>) {
   const tsParser = await parserFor('typescript');
   let deps: Record<string, any> = {};
   let mods = new Map<string, Mod>();
-  const out = { services: [] as any[], endpoints: [] as any[], outbound_calls: [] as any[], datastores: [] as any[], routing_facts: [] as Fact[], stats: { node_services: 0, js_files: 0 } as Record<string, number> };
+  const out = { services: [] as any[], endpoints: [] as any[], outbound_calls: [] as any[], datastores: [] as any[], routing_facts: [] as Fact[], stats: { node_services: 0, js_files: 0 } as Record<string, number>, reach: { methods: [], beans: [], type_uses: {} } as Reach };
+  // Functions each endpoint's call chain reaches (handler -> helpers -> local modules), for binding crypto uses.
+  const reachedBy = new Map<string, { file: string; start: number; end: number; eps: Set<string> }>();
 
   for (const dir of serviceDirs) {
     const pkg = JSON.parse(read(path.join(dir, 'package.json')));
@@ -245,6 +248,7 @@ export async function scanNode(ctx: Ctx, javaDirs: Set<string>) {
     service.coverage = { expected_endpoints: expected, extracted_endpoints: seen.size, estimated: false };
     out.datastores.push(...stores.values());
   }
+  out.reach.methods = [...reachedBy.values()].map((r) => ({ file: r.file, start: r.start, end: r.end, endpoints: [...r.eps] }));
   return out;
 
   // ---------------- helpers ----------------
@@ -253,6 +257,9 @@ export async function scanNode(ctx: Ctx, javaDirs: Set<string>) {
     const sig = `${m.file}:${fnNode.startIndex}`;
     if (visiting.has(sig) || depth > 3) return;
     visiting.add(sig);
+    const file = ctx.rel(m.file), start = fnNode.startPosition.row + 1;
+    const r = reachedBy.get(`${file}:${start}`) ?? reachedBy.set(`${file}:${start}`, { file, start, end: fnNode.endPosition.row + 1, eps: new Set() }).get(`${file}:${start}`)!;
+    r.eps.add(epKey);
     const params = fnNode.childForFieldName('parameters')?.namedChildren.map((p) => p.text) ?? (fnNode.childForFieldName('parameter') ? [fnNode.childForFieldName('parameter')!.text] : []);
     const reqName = depth === 0 ? params[0] ?? 'req' : 'req';
     const body = fnNode.childForFieldName('body') ?? fnNode;
