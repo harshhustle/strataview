@@ -1,0 +1,17 @@
+spring:
+  application:
+    name: changeset-service
+  cloud:
+    function:
+      definition: changeSet;heartbeat
+    stream:
+      bindings:
+        changeSet-in-0:
+          destination: ${EXTRACT_TOPIC:dataextracts}
+        changeSet-out-0:
+          destination: changeset-audit
+        heartbeat-out-0:
+          destination: heartbeats
+  data:
+    cassandra:
+      keyspace-name: extracts

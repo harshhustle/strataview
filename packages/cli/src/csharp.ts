@@ -1,7 +1,8 @@
 /**
  * C# / ASP.NET Core language pack (MVC and API controllers, minimal APIs).
  *
- *  - services: .csproj projects on Microsoft.NET.Sdk.Web (or referencing ASP.NET Core); the class libraries they
+ *  - services: .csproj projects on Microsoft.NET.Sdk.Web (or referencing ASP.NET Core), and worker projects
+ *    (Sdk.Worker, hosting or messaging packages) that have a consumer or scheduled job; the class libraries they
  *    reference are indexed with them, for call chains and crypto attribution (library_dirs)
  *  - endpoints: controllers ([Route] with [controller] / [action] tokens, [HttpGet] etc.) and minimal APIs (MapGet /
  *    MapPost / MapGroup, extension methods that map onto a group)
@@ -12,14 +13,17 @@
  *    DTO properties; DataAnnotations under [ApiController], FluentValidation validators
  *  - call chains: handler -> methods of injected services (constructor and primary-constructor parameters, fields,
  *    interfaces resolved to their implementation), depth 4; collecting HttpClient calls, EF Core DbSets, Dapper /
- *    ADO.NET SQL, MongoDB collections, StackExchange.Redis / IDistributedCache, Confluent Kafka, RabbitMQ and
- *    MassTransit publishes
+ *    ADO.NET SQL, MongoDB collections, StackExchange.Redis / IDistributedCache, Confluent Kafka, RabbitMQ,
+ *    MassTransit, Azure Service Bus, SQS, SNS and Redis pub/sub publishes
+ *  - consumers (Confluent Subscribe, RabbitMQ BasicConsume, Service Bus processors, MassTransit IConsumer<T>, SQS
+ *    receive loops, Redis Subscribe) and scheduled jobs (Hangfire recurring jobs, Quartz IJob, BackgroundService
+ *    loops) walked into their handlers like routes
  *  - connections: appsettings*.json ConnectionStrings, UseSqlServer / UseNpgsql / UseMySql / UseSqlite, MongoClient,
  *    ConnectionMultiplexer
  */
 import path from 'node:path';
 import { Ctx, parserFor, read, walkFiles, exists, joinPath, normPath, type Node } from './common.ts';
-import { Stores, Reacher, emitSteps, authOf, validationOf, engineOf, routePath, newSignals, SQL_RE, type Step, type AuthSignals } from './pack.ts';
+import { Stores, Reacher, emitSteps, constantFacts, unresolvedTopic, authOf, validationOf, engineOf, routePath, newSignals, SQL_RE, type Step, type AuthSignals } from './pack.ts';
 
 const VERB_ATTR: Record<string, string> = { HttpGet: 'GET', HttpPost: 'POST', HttpPut: 'PUT', HttpDelete: 'DELETE', HttpPatch: 'PATCH', HttpHead: 'HEAD', HttpOptions: 'OPTIONS' };
 const MAP_VERB: Record<string, string> = { MapGet: 'GET', MapPost: 'POST', MapPut: 'PUT', MapDelete: 'DELETE', MapPatch: 'PATCH' };
@@ -74,6 +78,7 @@ export async function scanCSharp(ctx: Ctx, taken: Set<string>) {
   if (!projects.length) return null;
   const parser = await parserFor('c_sharp');
   const out = { services: [] as any[], endpoints: [] as any[], outbound_calls: [] as any[], datastores: [] as any[], routing_facts: [] as any[], stats: { csharp_services: 0, csharp_files: 0 } as Record<string, number>, reach: null as any, library_dirs: [] as { name: string; dir: string }[] };
+  out.routing_facts.push(...constantFacts(ctx, walkFiles(ctx.root, (f) => f.endsWith('.cs'), (d) => skipBinObj(d) || /[\\/](node_modules|\.git)$/.test(d)), 'csharp', read));
   const reacher = new Reacher();
   const projDirs = projects.map((p) => path.dirname(p));
   const parsed = new Map<string, CsFile>();
@@ -95,7 +100,8 @@ export async function scanCSharp(ctx: Ctx, taken: Set<string>) {
     if (taken.has(dir)) continue;
     const xml = read(proj);
     const isWeb = /Sdk="Microsoft\.NET\.Sdk\.Web"|Microsoft\.AspNetCore\.App|Microsoft\.AspNetCore\.(Mvc|OpenApi|Authentication)/.test(xml);
-    if (!isWeb || /\b(xunit|nunit|MSTest|Microsoft\.NET\.Test\.Sdk)\b/i.test(xml)) continue;
+    const isWorker = !isWeb && /Sdk="Microsoft\.NET\.Sdk\.Worker"|Microsoft\.Extensions\.Hosting|Confluent\.Kafka|Azure\.Messaging\.ServiceBus|MassTransit|RabbitMQ\.Client|Hangfire|Quartz|AWSSDK\.(SQS|SimpleNotificationService)|StackExchange\.Redis/.test(xml);
+    if (!(isWeb || isWorker) || /\b(xunit|nunit|MSTest|Microsoft\.NET\.Test\.Sdk)\b/i.test(xml)) continue;
     const svc = path.basename(proj, '.csproj');
     // referenced class libraries, transitively
     const libs: string[] = [];
@@ -114,7 +120,7 @@ export async function scanCSharp(ctx: Ctx, taken: Set<string>) {
     const files = [dir, ...libs].flatMap(filesOf).map(parse).filter((x): x is CsFile => !!x);
     out.stats.csharp_files += files.length;
     const service: any = {
-      name: svc, repo: ctx.repo, repo_path: ctx.rel(dir) || '.', language: 'C#', framework: 'ASP.NET Core', aliases: [svc, path.basename(dir)].filter((v, i, a) => a.indexOf(v) === i),
+      name: svc, repo: ctx.repo, repo_path: ctx.rel(dir) || '.', language: 'C#', framework: isWeb ? 'ASP.NET Core' : '.NET worker', aliases: [svc, path.basename(dir)].filter((v, i, a) => a.indexOf(v) === i),
       runtime: { platform: exists(path.join(dir, 'Dockerfile')) ? 'Docker' : null, port: null }, secret_management: [], citations: [ctx.citeLine(proj, 1)],
     };
     if (/gateway|bff|web|ui|frontend/i.test(svc)) service.consumer_type = /bff/i.test(svc) ? 'BFF' : 'Gateway';
@@ -608,28 +614,6 @@ export async function scanCSharp(ctx: Ctx, taken: Set<string>) {
         for (const method of methods) addEndpoint({ method, path: joinPath(g.prefix, tpl), handler, handlerCls: hcls, cite, symbol: handlerNode?.type === 'lambda_expression' ? `${name} lambda` : handlerNode?.text.slice(0, 80) ?? name, guards, global: fallback, anonymous, roles, params, apiController: false });
       }
 
-    // consumers: Kafka Subscribe, RabbitMQ BasicConsume
-    for (const cf of files)
-      for (const inv of descend(cf.root, 'invocation_expression')) {
-        const name = memberName(inv.childForFieldName('function')!);
-        const a = argsOf(inv);
-        let topic: string | null = null;
-        let proto = '';
-        if (name === 'Subscribe' && /Confluent\.Kafka/.test(cf.text) && a[0]) {
-          topic = csStr(a[0]);
-          proto = 'Kafka_Consumer';
-        } else if (/^BasicConsume(Async)?$/.test(name)) {
-          topic = csStr(namedArg(inv, 'queue') ?? a[0]);
-          proto = 'RabbitMQ_Consumer';
-        }
-        if (!topic || /^\{/.test(topic)) continue;
-        expected++;
-        const key = `${svc}|N/A|${topic}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        out.endpoints.push({ key, service: svc, protocol: proto, method: 'N/A', path: topic, authn: { mechanism: 'N/A', notes: 'Message consumer', source: 'parser' }, authz: { model: 'N/A', source: 'parser' }, citations: [ctx.cite(cf.file, inv)], execution_steps: [] });
-      }
-    service.coverage = { expected_endpoints: expected, extracted_endpoints: seen.size, estimated: false };
 
     // ---------------------------------------------------------------- handler walk
     function walk(fn: Node, cls: CsClass | null, epKey: string, steps: Step[], fields: Map<string, any>, signals: AuthSignals, visiting: Set<string>, depth: number) {
@@ -729,6 +713,32 @@ export async function scanCSharp(ctx: Ctx, taken: Set<string>) {
           steps.push({ kind: 'db', engine: stores.map.has(`${svc}|Redis|default`) ? 'Redis' : 'Distributed Cache', container: k, op: /^Get/.test(name) ? 'read' : 'write', summary: `${name} ${k}`, citation: cite });
           continue;
         }
+        // Azure Service Bus: sender.SendMessage(s)Async(...) where sender = client.CreateSender("queue")
+        if (/^(SendMessage|SendMessages|ScheduleMessage)Async$/.test(name) && recv && /ServiceBusSender|CreateSender/.test(`${typeOf(recv) ?? ''} ${cls?.node.text ?? ''}`) && !/SQS|Sqs/.test(typeOf(recv) ?? '')) {
+          const rn = recv.text.replace(/^this\./, '');
+          const dm = new RegExp(`\\b${rn.replace(/\W/g, '')}\\s*=\\s*[\\w.]+\\.CreateSender\\(\\s*([^)]+?)\\s*\\)`).exec(`${fn.text}\n${cls?.node.text ?? ''}`) ?? /\.CreateSender\(\s*([^)]+?)\s*\)/.exec(cls?.node.text ?? '');
+          const lit = dm ? /^"([^"]*)"$/.exec(dm[1]) : null;
+          const t = lit ? lit[1] : dm ? `{${dm[1].replace(/\W/g, '')}}` : '{?}';
+          steps.push({ kind: 'publish', protocol: 'ServiceBus_Publish', topic: t, summary: `Service Bus ${t}`, citation: cite });
+          continue;
+        }
+        // SQS / SNS (AWSSDK)
+        if (/^SendMessage(Batch)?Async$/.test(name) && a[0] && /SQS|Sqs|SendMessageRequest/.test(`${recv ? typeOf(recv) ?? '' : ''} ${a[0].text}`)) {
+          const t = csStr(initKey(a[0], 'QueueUrl') ?? a[0]);
+          steps.push({ kind: 'publish', protocol: 'SQS_Publish', topic: t, summary: `SQS ${t}`, citation: cite });
+          continue;
+        }
+        if (/^Publish(Batch)?Async$/.test(name) && a[0] && /SimpleNotificationService|PublishRequest|TopicArn/.test(`${recv ? typeOf(recv) ?? '' : ''} ${a[0].text}`)) {
+          const t = csStr(initKey(a[0], 'TopicArn') ?? initKey(a[0], 'TargetArn') ?? a[0]);
+          steps.push({ kind: 'publish', protocol: 'SNS_Publish', topic: t, summary: `SNS ${t}`, citation: cite });
+          continue;
+        }
+        // StackExchange.Redis pub/sub: sub.Publish(Async)(RedisChannel.Literal("ch"), msg)
+        if (/^Publish(Async)?$/.test(name) && a.length >= 2 && recv && /ISubscriber|GetSubscriber|RedisChannel/.test(`${typeOf(recv) ?? ''} ${recv.text} ${a[0].text}`)) {
+          const t = redisChannel(a[0])!.name;
+          steps.push({ kind: 'publish', protocol: 'Redis_Publish', topic: t, summary: `Redis PUBLISH ${t}`, citation: cite });
+          continue;
+        }
         // Publishing
         if (/^Produce(Async)?$/.test(name) && a[0]) {
           const t = csStr(a[0]);
@@ -782,6 +792,140 @@ export async function scanCSharp(ctx: Ctx, taken: Set<string>) {
       const cfg = /\[\s*"([^"]+)"\s*\]|GetValue<\w+>\(\s*"([^"]+)"|Environment\.GetEnvironmentVariable\(\s*"([^"]+)"|^"([^"]+)"$/.exec(expr.trim());
       const base = cfg ? (cfg[4] ?? (cfg[3] ? `\${env:${cfg[3]}}` : `\${cfg:${cfg[1] ?? cfg[2]}}`)) : '{BaseAddress}';
       return `${base.replace(/\/$/, '')}/${url.replace(/^\//, '')}`;
+    }
+    // ---- message consumers and scheduled jobs, walked into their handlers like routes
+    type H = { node: Node; cls: CsClass | null };
+    const methodOf = (n: Node): H | null => {
+      for (let p = n.parent; p; p = p.parent) if (p.type === 'method_declaration' || p.type === 'local_function_statement') return { node: p, cls: classOf(p) };
+      return null;
+    };
+    /** A delegate argument: a lambda, or a method group naming a method of the class at `at`. */
+    const delegateOf = (n: Node | null | undefined, at: Node): H | null => {
+      if (!n) return null;
+      if (/lambda/.test(n.type)) return { node: n, cls: classOf(at) };
+      const cls = classOf(at);
+      const m = n.type === 'identifier' ? cls?.methods.get(n.text)?.[0] : n.type === 'member_access_expression' ? clsByName(typeOf(n.childForFieldName('expression')!) ?? '')?.methods.get(n.childForFieldName('name')!.text)?.[0] : undefined;
+      return m ? { node: m, cls: n.type === 'identifier' ? cls : clsByName(typeOf(n.childForFieldName('expression')!) ?? '') } : null;
+    };
+    /** `x.Event += Handler` in the class: the handler delegate. */
+    const eventHandler = (at: Node, event: RegExp): H | null => {
+      const cls = classOf(at);
+      for (const asg of descend(cls?.node ?? at, 'assignment_expression'))
+        if ((asg.children.find((x) => x.type === 'assignment_operator') ?? asg.childForFieldName('operator'))?.text === '+=' && event.test(asg.childForFieldName('left')!.text)) return delegateOf(asg.childForFieldName('right'), asg);
+      return null;
+    };
+    const symbolOf = (h: H) => `${h.cls ? h.cls.name + '.' : ''}${h.node.childForFieldName('name')?.text ?? `lambda:${h.node.startPosition.row + 1}`}`;
+    /** `new XRequest { Key = v }` or `new XRequest(v)` under n: v. */
+    const initKey = (n: Node | null | undefined, key: string): Node | null => {
+      if (!n) return null;
+      for (const asg of descend(n, 'assignment_expression')) if (asg.childForFieldName('left')!.text === key) return asg.childForFieldName('right');
+      return null;
+    };
+    const redisChannel = (n: Node | null | undefined): { name: string; pattern: boolean } | null => {
+      if (!n) return null;
+      const t = n.text;
+      if (n.type === 'invocation_expression' && /RedisChannel\.(Literal|Pattern)$/.test(n.childForFieldName('function')!.text)) return { name: csStr(argsOf(n)[0]), pattern: /Pattern$/.test(n.childForFieldName('function')!.text) };
+      if (n.type === 'object_creation_expression' && /RedisChannel/.test(t)) { const a = n.childForFieldName('arguments')?.namedChildren.map((x) => x.namedChildren.at(-1)!) ?? []; return { name: csStr(a[0]), pattern: /Pattern(Mode)?\.Pattern|PatternMode\.Auto/.test(t) && /[*?[]/.test(csStr(a[0])) }; }
+      return { name: csStr(n), pattern: false };
+    };
+    const addTriggered = (protocol: string, topic: string, h: H | null, at: Node, extra: Record<string, any> = {}) => {
+      if (!topic || (unresolvedTopic(topic) && protocol !== 'Scheduled')) return;
+      expected++;
+      const key = `${svc}|N/A|${topic}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      const steps: Step[] = [];
+      if (h) walk(h.node, h.cls, key, steps, new Map(), newSignals(), new Set(), 0);
+      const job = protocol === 'Scheduled';
+      const cf = classOf(at)?.file.file ?? '';
+      out.endpoints.push({
+        key, service: svc, protocol, method: 'N/A', path: topic, ...extra,
+        handler: h ? { file: ctx.rel(h.cls?.file.file ?? cf), symbol: symbolOf(h), line_start: h.node.startPosition.row + 1, line_end: h.node.endPosition.row + 1 } : { file: ctx.rel(cf), symbol: null },
+        authn: { mechanism: 'N/A', notes: job ? "Scheduled job; runs with the service's own identity" : `Message consumer${h ? '' : '; the handler could not be resolved, so its steps are not in the model'}`, source: 'parser' },
+        authz: { model: 'N/A', source: 'parser' }, input_validation: { library: 'N/A', source: 'parser' },
+        citations: [ctx.cite(cf, at)], execution_steps: emitSteps(svc, key, steps, stores, out.outbound_calls),
+      });
+    };
+    const consumerLoops = new Set<Node>();
+    for (const cf of files)
+      for (const inv of descend(cf.root, 'invocation_expression')) {
+        const f = inv.childForFieldName('function')!;
+        const name = memberName(f);
+        const a = argsOf(inv);
+        const recv = f.type === 'member_access_expression' ? f.childForFieldName('expression')! : null;
+        const rt = recv ? typeOf(recv) ?? '' : '';
+        const loop = methodOf(inv);
+        // Confluent.Kafka: consumer.Subscribe("t") / Subscribe(new[] { "a", "b" }); the method with the Consume loop handles it.
+        if (name === 'Subscribe' && a[0] && /IConsumer|Consumer<|ConsumerBuilder/.test(`${rt} ${cf.text.includes('Confluent.Kafka') ? 'Consumer<' : ''}`) && !/RedisChannel|ISubscriber/.test(`${a[0].text} ${rt}`)) {
+          const ts = /array|collection|implicit/.test(a[0].type) ? descend(a[0], ['string_literal', 'verbatim_string_literal', 'identifier', 'member_access_expression']).filter((x) => x.parent?.type !== 'member_access_expression').map((x) => csStr(x)) : [csStr(a[0])];
+          for (const t of ts) addTriggered('Kafka_Consumer', t, loop, inv);
+          if (loop) consumerLoops.add(loop.node);
+        }
+        // RabbitMQ.Client: channel.BasicConsume(queue: "q", ..., consumer) with consumer.Received(Async) += handler
+        else if (/^BasicConsume(Async)?$/.test(name)) {
+          addTriggered('RabbitMQ_Consumer', csStr(namedArg(inv, 'queue') ?? a[0]), eventHandler(inv, /\.Received(Async)?$/) ?? loop, inv);
+          if (loop) consumerLoops.add(loop.node);
+        }
+        // Azure Service Bus: client.CreateProcessor("queue") or ("topic", "subscription") with ProcessMessageAsync += handler
+        else if (/^Create(Session)?Processor$/.test(name) && a[0]) {
+          addTriggered('ServiceBus_Consumer', csStr(a[0]), eventHandler(inv, /\.ProcessMessageAsync$/) ?? loop, inv, a[1] && a[1].type !== 'object_creation_expression' ? { subscription: csStr(a[1]) } : {});
+          if (loop) consumerLoops.add(loop.node);
+        }
+        // SQS receive loop
+        else if (/^ReceiveMessage(Async)?$/.test(name) && a[0] && /SQS|Sqs/.test(`${rt} ${a[0].text}`)) {
+          addTriggered('SQS_Consumer', csStr(initKey(a[0], 'QueueUrl') ?? a[0]), loop, inv);
+          if (loop) consumerLoops.add(loop.node);
+        }
+        // StackExchange.Redis: sub.Subscribe(RedisChannel.Literal("ch"), handler)
+        else if (/^Subscribe(Async)?$/.test(name) && a.length >= 2 && /ISubscriber|GetSubscriber|RedisChannel/.test(`${rt} ${recv?.text ?? ''} ${a[0].text} ${cf.text.includes('StackExchange.Redis') ? 'GetSubscriber' : ''}`)) {
+          const ch = redisChannel(a[0]);
+          if (ch) addTriggered('Redis_Consumer', ch.name, delegateOf(a[1], inv), inv, ch.pattern ? { topic_pattern: true } : {});
+        }
+        // Hangfire: RecurringJob.AddOrUpdate<T>("id", x => x.Run(), Cron.Daily) / AddOrUpdate("id", () => Run(), "0 3 * * *")
+        else if (name === 'AddOrUpdate' && /RecurringJob|recurring/i.test(recv?.text ?? f.text)) {
+          const lam = a.find((x) => /lambda/.test(x.type));
+          const call = lam ? descend(lam, 'invocation_expression')[0] : null;
+          const t = genericArg(f.text);
+          const mn = call ? memberName(call.childForFieldName('function')!) : null;
+          const cls = t ? clsByName(t) : classOf(inv);
+          const m = mn ? (cls?.methods.get(mn)?.[0] ?? (t && isInterface(t) ? implsOf(t)[0]?.methods.get(mn)?.[0] : undefined)) : undefined;
+          const mcls = m ? classOf(m) : null;
+          const h = m ? { node: m, cls: mcls } : null;
+          const when = a[a.indexOf(lam!) + 1];
+          const spec = when ? (csLit(when) != null ? `cron ${csLit(when)}` : when.text.replace(/\(\)$/, '')) : 'schedule not resolved';
+          addTriggered('Scheduled', h ? symbolOf(h) : `hangfire:${csStr(a[0])}`, h, inv, { schedule: spec });
+        }
+      }
+    for (const c of [...classes.values()].flat()) {
+      if (c.kind === 'interface_declaration' || !files.includes(c.file)) continue;
+      // MassTransit consumers: the message type name is the topic, as on the publishing side.
+      for (const b of c.bases) {
+        const mt = /^(?:MassTransit\.)?IConsumer<\s*([\w.]+)\s*>$/.exec(b.trim());
+        const consume = c.methods.get('Consume')?.[0];
+        if (mt && consume) addTriggered('MassTransit_Consumer', baseType(mt[1]), { node: consume, cls: c }, consume);
+      }
+      // Quartz: IJob.Execute, with the cron from AddJob<T> ... WithCronSchedule("...") when the registration has one.
+      if (c.bases.some((b) => /^(Quartz\.)?IJob$/.test(b.trim())) && c.methods.get('Execute')?.[0]) {
+        const all = files.map((x) => x.text).join('\n');
+        const cron = new RegExp(`(?:AddJob|ForJob|JobBuilder\\.Create)<\\s*${c.name}\\s*>[\\s\\S]{0,800}?WithCronSchedule\\(\\s*"([^"]+)"`).exec(all)?.[1];
+        const ex = c.methods.get('Execute')![0];
+        addTriggered('Scheduled', `${c.name}.Execute`, { node: ex, cls: c }, ex, { schedule: cron ? `cron ${cron}` : 'Quartz job (trigger defined elsewhere)' });
+      }
+      // BackgroundService loops that are not message consumers: periodic jobs.
+      if (c.bases.some((b) => /^(BackgroundService|IHostedService)$/.test(b.trim()))) {
+        const ex = c.methods.get('ExecuteAsync')?.[0] ?? c.methods.get('StartAsync')?.[0];
+        if (ex && !consumerLoops.has(ex) && /Task\.Delay\(|PeriodicTimer|WaitForNextTickAsync|new\s+Timer\(/.test(ex.text)) {
+          const span = /(?:PeriodicTimer|Task\.Delay)\(\s*(TimeSpan\.From\w+\([^)]*\)|\d+)/.exec(ex.text)?.[1];
+          addTriggered('Scheduled', `${c.name}.${ex.childForFieldName('name')!.text}`, { node: ex, cls: c }, ex, { schedule: span ? `every ${span.replace(/^TimeSpan\.From/, '').replace(/^(\w+)\((.*)\)$/, '$2 $1').toLowerCase()}${/^\d+$/.test(span) ? ' ms' : ''}` : 'background loop (hosted service)' });
+        }
+      }
+    }
+    service.coverage = { expected_endpoints: expected, extracted_endpoints: seen.size, estimated: false };
+    if (isWorker && !seen.size) {
+      // Hosting or messaging packages but no consumer or job: a library, not a service.
+      out.services.pop();
+      out.stats.csharp_services--;
+      continue;
     }
     out.datastores.push(...stores.list());
   }

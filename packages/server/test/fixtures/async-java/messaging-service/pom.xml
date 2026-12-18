@@ -1,0 +1,2 @@
+<project><artifactId>messaging-service</artifactId>
+<dependencies><dependency><artifactId>spring-kafka</artifactId></dependency><dependency><artifactId>spring-jms</artifactId></dependency></dependencies></project>

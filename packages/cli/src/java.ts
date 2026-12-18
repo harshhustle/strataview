@@ -3,9 +3,11 @@
  *
  * Deterministic extraction with tree-sitter:
  *  - services: build modules with a @SpringBootApplication class (other modules are libraries)
- *  - endpoints: @RestController/@Controller mappings, @RabbitListener/@KafkaListener/@JmsListener consumers
+ *  - endpoints: @RestController/@Controller mappings, @RabbitListener/@KafkaListener/@JmsListener/@SqsListener consumers,
+ *    Spring Cloud Stream functions and @StreamListener, Redis pub/sub listeners (Spring Data Redis, Jedis, Redisson),
+ *    and scheduled jobs (@Scheduled, Quartz jobs, stream Suppliers)
  *  - call chains: handler -> service -> ... (field types, interface implementations), collecting
- *    RestTemplate/WebClient/Feign calls, Rabbit/Kafka publishes and Spring Data repository operations in order
+ *    RestTemplate/WebClient/Feign calls, Rabbit/Kafka/JMS/SQS/SNS/StreamBridge/Redis publishes and Spring Data repository operations in order
  *  - security: HttpSecurity antMatchers/requestMatchers rules, auth filters, @PreAuthorize/@Secured/@RolesAllowed
  *  - validation: @Valid/@Validated + constraint annotations
  *  - data: datasource/mongo/redis/cassandra config, entities, columns
@@ -35,6 +37,10 @@ const REPO_RE = /\b(Jpa|Mongo|Crud|PagingAndSorting|ListCrud|ListPagingAndSortin
 const DB_TEMPLATES: Record<string, string> = { MongoTemplate: 'MongoDB', ReactiveMongoTemplate: 'MongoDB', JdbcTemplate: 'SQL', NamedParameterJdbcTemplate: 'SQL', RedisTemplate: 'Redis', StringRedisTemplate: 'Redis', ReactiveRedisTemplate: 'Redis', CassandraTemplate: 'Cassandra', CassandraOperations: 'Cassandra', ElasticsearchTemplate: 'Elasticsearch', ElasticsearchRestTemplate: 'Elasticsearch' };
 const CONSTRAINTS = new Set(['NotNull', 'NotBlank', 'NotEmpty', 'Size', 'Min', 'Max', 'Pattern', 'Email', 'Positive', 'PositiveOrZero', 'Negative', 'Past', 'Future', 'Digits', 'DecimalMin', 'DecimalMax', 'Length', 'Range', 'Valid']);
 const SECRET_NAME = /(secret|password|passwd|apikey|api_key|privatekey|private_key|signingkey|signing_key|jwtkey|jwt_key|secretkey)/i;
+/** A constant whose class or name says it names a topic, queue or similar: exported so other repos' references resolve. */
+const MSG_CONST = /topic|queue|exchange|channel|stream|event|destination|subject|binding|routing/i;
+const FUNCTIONAL = /^(java\.util\.function\.)?(Consumer|Function|Supplier)$/;
+
 const JDBC_ENGINES: Record<string, string> = { mysql: 'MySQL', postgresql: 'PostgreSQL', mariadb: 'MariaDB', oracle: 'Oracle', sqlserver: 'SQLServer', h2: 'H2', db2: 'DB2' };
 
 const strLit = (n: Node) => {
@@ -132,6 +138,15 @@ export async function scanJava(ctx: Ctx): Promise<JavaScanResult | null> {
   const reachedBy = new Map<string, { file: string; start: number; end: number; eps: Set<string> }>();
   const typeUses = new Map<string, Set<string>>();
 
+  // Messaging constants of every class, services and libraries alike: the linker resolves references from other repos.
+  for (const c of classes)
+    for (const f of c.fields.values()) {
+      if (!f.isStatic || !f.value || baseName(f.type) !== 'String' || !MSG_CONST.test(`${c.name} ${f.name}`)) continue;
+      const v = evalStr(f.value, { cls: c });
+      if (!v || /[{}]/.test(v)) continue;
+      result.routing_facts.push({ key: `constant|${c.name}.${f.name}`, kind: 'constant', scope: null, name: `${c.name}.${f.name}`, value: v, citations: [ctx.cite(c.file, f.node, false)] });
+    }
+
   for (const mod of appModules) {
     const config = loadSpringConfig(mod);
     const appName = literalOrDefault(config.flat['spring.application.name']).value;
@@ -202,7 +217,9 @@ export async function scanJava(ctx: Ctx): Promise<JavaScanResult | null> {
     const controllers = modClasses.filter((c) => hasAnn(c.annotations, 'RestController', 'Controller'));
     let expected = 0;
     const seenKeys = new Set<string>();
-    const ctxt = { ctx, svc, mod, findClass, implsOf, repoEntity, stores, result };
+    const stream = streamConfig(config, pom);
+    const ctxt = { ctx, svc, mod, findClass, implsOf, repoEntity, stores, result, stream, flat: config.flat };
+    const cfgText = (v: string) => resolveCfg(springPlaceholders(v), config.flat);
     // @Bean factory methods: a crypto object built here belongs to whoever uses the bean.
     for (const cls of modClasses)
       for (const m of cls.methods)
@@ -234,11 +251,22 @@ export async function scanJava(ctx: Ctx): Promise<JavaScanResult | null> {
     // Message consumers.
     for (const cls of modClasses) {
       for (const m of cls.methods) {
-        const l = m.annotations.find((a) => ['RabbitListener', 'KafkaListener', 'JmsListener', 'SqsListener'].includes(a.name));
+        const LISTENERS = ['RabbitListener', 'KafkaListener', 'JmsListener', 'SqsListener', 'StreamListener'];
+        // A listener on the method, or on the class with @KafkaHandler / @RabbitHandler methods.
+        const l = m.annotations.find((a) => LISTENERS.includes(a.name)) ?? (hasAnn(m.annotations, 'KafkaHandler', 'RabbitHandler') ? cls.annotations.find((a) => LISTENERS.includes(a.name)) : undefined);
         if (!l) continue;
         expected++;
-        const topics = annStrings(l, ['queues', 'topics', 'destination', 'value', 'queuesToDeclare'], cls);
-        const proto = { RabbitListener: 'RabbitMQ_Consumer', KafkaListener: 'Kafka_Consumer', JmsListener: 'JMS_Consumer', SqsListener: 'SQS_Consumer' }[l.name]!;
+        let topics: string[];
+        let proto: string;
+        if (l.name === 'StreamListener') {
+          // Legacy Spring Cloud Stream: the annotation names a binding (Sink.INPUT is "input").
+          const b = (annStrings(l, ['value', 'target'], cls)[0] ?? 'input').replace(/^\{(INPUT|OUTPUT)\}$/, (_a, x: string) => x.toLowerCase());
+          topics = stream.dest(b);
+          proto = `${stream.binder}_Consumer`;
+        } else {
+          topics = annStrings(l, ['queues', 'topics', 'destination', 'value', 'queuesToDeclare', 'queueNames'], cls).flatMap((t) => cfgText(t).split(',')).map((t) => t.trim()).filter(Boolean);
+          proto = { RabbitListener: 'RabbitMQ_Consumer', KafkaListener: 'Kafka_Consumer', JmsListener: 'JMS_Consumer', SqsListener: 'SQS_Consumer' }[l.name]!;
+        }
         for (const t of topics.length ? topics : ['{unknown}']) {
           const key = `${svc}|N/A|${t}`;
           if (seenKeys.has(key)) continue;
@@ -249,6 +277,109 @@ export async function scanJava(ctx: Ctx): Promise<JavaScanResult | null> {
           ep.authz = { model: 'N/A', source: 'parser' };
           result.endpoints.push(ep);
         }
+      }
+    }
+    // Redis pub/sub: listener registrations in configuration or startup code. The handler is the listener's
+    // onMessage (or the MessageListenerAdapter's delegate method), or the lambda registered.
+    for (const cls of modClasses)
+      for (const m of cls.methods) {
+        if (!m.body) continue;
+        const scope = { cls, method: m };
+        for (const inv of descendants(m.body, 'method_invocation')) {
+          const name = inv.childForFieldName('name')!.text;
+          const a = inv.childForFieldName('arguments')?.namedChildren ?? [];
+          const objN = inv.childForFieldName('object');
+          let regs: { topic: string; pattern: boolean }[] = [];
+          let handler: JMethod | null = null;
+          if (name === 'addMessageListener' && a.length >= 2) {
+            regs = redisTopics(a[1], m, scope);
+            handler = listenerHandler(a[0], m, scope, 'onMessage');
+          } else if (/^p?subscribe$/.test(name) && a.length >= 2 && /redis\.clients\.jedis|JedisPubSub/.test(m.cls.imports + (typeOf(a[0], scope) ?? ''))) {
+            regs = a.slice(1).map((x) => ({ topic: evalStr(x, scope), pattern: name === 'psubscribe' }));
+            handler = listenerHandler(a[0], m, scope, name === 'psubscribe' ? 'onPMessage' : 'onMessage');
+          } else if (name === 'addListener' && objN) {
+            // Redisson: redisson.getTopic("x").addListener(Type.class, (channel, msg) -> ...)
+            const src = objN.type === 'identifier' ? findInit(objN, m) ?? objN : objN;
+            if (src.type === 'method_invocation' && /^get(Pattern)?Topic$/.test(src.childForFieldName('name')?.text ?? '')) {
+              const t = src.childForFieldName('arguments')?.namedChildren[0];
+              if (t) regs = [{ topic: evalStr(t, scope), pattern: /Pattern/.test(src.childForFieldName('name')!.text) }];
+              handler = a.length ? listenerHandler(a.at(-1)!, m, scope, 'onMessage') : null;
+            }
+          } else if (name === 'receive' && a.length && /ReactiveRedisMessageListenerContainer/.test(typeOf(objN, scope) ?? objN?.text ?? '')) {
+            regs = a.flatMap((x) => redisTopics(x, m, scope));
+          }
+          for (const r of regs.filter((r) => r.topic && r.topic !== '{?}')) {
+            expected++;
+            const topic = cfgText(r.topic);
+            const key = `${svc}|N/A|${topic}`;
+            if (seenKeys.has(key)) continue;
+            seenKeys.add(key);
+            const at = { name: 'RedisListener', args: new Map(), node: inv } as Ann;
+            const ep = handler ? buildEndpoint(ctxt, handler.cls, handler, key, 'N/A', topic, null, at) : { key, service: svc, method: 'N/A', path: topic, handler: { file: ctx.rel(cls.file), symbol: `${cls.name}.${m.name}` }, citations: [ctx.cite(cls.file, inv)], execution_steps: [] };
+            Object.assign(ep, triggered('Redis_Consumer'), r.pattern && /[*?[]/.test(topic) ? { topic_pattern: true } : {});
+            if (!handler) ep.authn.notes += '; the handler could not be resolved, so its steps are not in the model';
+            result.endpoints.push(ep);
+          }
+        }
+      }
+    // Spring Cloud Stream functions: Consumer / Function beans consume their "-in-0" binding, a Function publishes its
+    // "-out-0" result, and a Supplier is polled by the framework (a scheduled job that publishes).
+    if (stream.enabled) {
+      const fns: { name: string; kind: string; cls: JClass; m: JMethod; types: string[]; cite: Ann }[] = [];
+      for (const cls of modClasses) {
+        for (const m of cls.methods) {
+          const bean = hasAnn(m.annotations, 'Bean');
+          const kind = baseName(m.returnType ?? '');
+          if (bean && FUNCTIONAL.test(kind)) fns.push({ name: m.name, kind, cls, m, types: genericArgs(m.returnType), cite: bean });
+        }
+        const comp = hasAnn(cls.annotations, 'Component', 'Service');
+        const impl = cls.interfaces.find((i) => FUNCTIONAL.test(baseName(i)));
+        if (comp && impl) {
+          const kind = baseName(impl);
+          const m = methodsOf(cls, kind === 'Function' ? 'apply' : kind === 'Consumer' ? 'accept' : 'get')[0];
+          if (m) fns.push({ name: cls.name[0].toLowerCase() + cls.name.slice(1), kind, cls, m, types: genericArgs(impl), cite: comp });
+        }
+      }
+      const pubProto = `${stream.binder}_${stream.binder === 'Kafka' ? 'Produce' : 'Publish'}`;
+      for (const f of fns.filter((f) => !stream.functions || stream.functions.includes(f.name))) {
+        expected++;
+        const outType = f.kind === 'Function' ? f.types[1] ?? null : f.kind === 'Supplier' ? f.types[0] ?? null : null;
+        if (f.kind === 'Supplier') {
+          const key = `${svc}|N/A|${f.cls.name}.${f.m.name}`;
+          if (seenKeys.has(key)) continue;
+          seenKeys.add(key);
+          const ep = buildEndpoint(ctxt, f.cls, f.m, key, 'N/A', `${f.cls.name}.${f.m.name}`, null, f.cite);
+          const every = cfgText(String(config.flat['spring.cloud.stream.poller.fixed-delay'] ?? config.flat['spring.integration.poller.fixed-delay'] ?? '1000'));
+          Object.assign(ep, triggered('Scheduled', `polled by Spring Cloud Stream every ${every} ms`));
+          for (const t of stream.dest(`${f.name}-out-0`)) addPublish(ep, f.m, pubProto, t, outType);
+          result.endpoints.push(ep);
+          continue;
+        }
+        for (const t of stream.dest(`${f.name}-in-0`)) {
+          const key = `${svc}|N/A|${t}`;
+          if (seenKeys.has(key)) continue;
+          seenKeys.add(key);
+          const ep = buildEndpoint(ctxt, f.cls, f.m, key, 'N/A', t, null, f.cite);
+          Object.assign(ep, triggered(`${stream.binder}_Consumer`));
+          if (f.kind === 'Function') for (const o of stream.dest(`${f.name}-out-0`)) addPublish(ep, f.m, pubProto, o, outType);
+          result.endpoints.push(ep);
+        }
+      }
+    }
+    // Scheduled jobs: @Scheduled methods and Quartz jobs.
+    for (const cls of modClasses) {
+      const quartz = cls.interfaces.some((i) => baseName(i) === 'Job') || baseName(cls.superclass ?? '') === 'QuartzJobBean';
+      for (const m of cls.methods) {
+        const sch = m.annotations.find((a) => a.name === 'Scheduled' || a.name === 'Schedules');
+        const qm = quartz && /^(execute|executeInternal)$/.test(m.name) && m.params.length === 1;
+        if (!sch && !qm) continue;
+        expected++;
+        const key = `${svc}|N/A|${cls.name}.${m.name}`;
+        if (seenKeys.has(key)) continue;
+        seenKeys.add(key);
+        const ep = buildEndpoint(ctxt, cls, m, key, 'N/A', `${cls.name}.${m.name}`, null, sch ?? { name: 'Job', args: new Map(), node: m.node });
+        Object.assign(ep, triggered('Scheduled', sch ? scheduleOf(sch, cls, cfgText) : 'Quartz job (trigger defined elsewhere)'));
+        result.endpoints.push(ep);
       }
     }
     // Background outbound calls (not reached from any endpoint).
@@ -278,6 +409,47 @@ export async function scanJava(ctx: Ctx): Promise<JavaScanResult | null> {
   return result;
 
   // ---------- helpers bound to the index ----------
+
+  /** Fields every message- or schedule-triggered endpoint gets in place of request auth. */
+  function triggered(protocol: string, schedule?: string) {
+    const job = protocol === 'Scheduled';
+    return {
+      protocol, ...(job ? { schedule } : {}),
+      authn: { mechanism: 'N/A', notes: job ? "Scheduled job; runs with the service's own identity" : 'Message consumer; broker-level authentication not analyzed', source: 'parser' },
+      authz: { model: 'N/A', source: 'parser' },
+      input_validation: { library: 'N/A', source: 'parser' },
+    };
+  }
+  /** Adds a publish step after an endpoint's own steps (a stream Function's result, a Supplier's output). */
+  function addPublish(ep: any, m: JMethod, protocol: string, topic: string, payloadType: string | null) {
+    const cite = ep.citations[0];
+    const p = publish({ svc: ep.service }, m, ep.key, protocol, topic, payloadType, cite);
+    p.call.key = `${p.call.key}#${topic}`;
+    const order = (ep.execution_steps?.length ?? 0) + 1;
+    p.call.step_order = order;
+    result.outbound_calls.push(p.call);
+    (ep.execution_steps ??= []).push({ step_order: order, step_type: 'Publish_Event', target_type: 'outbound_call', target_ref: p.call.key, summary: `${p.summary} (function output binding)`, citation: cite });
+  }
+  /** "cron 0 0 * * *", "every 5000 ms", "5000 ms after the previous run ends" from @Scheduled (config placeholders resolved). */
+  function scheduleOf(a: Ann, cls: JClass, cfgText: (v: string) => string): string {
+    const inner = a.name === 'Schedules' ? (a.args.get('value')?.descendantsOfType('annotation') ?? []).map((n) => annotationOfNode(n as Node)).filter((x): x is Ann => !!x) : [a];
+    const one = (x: Ann) => {
+      const v = (k: string) => {
+        const n = x.args.get(k) ?? x.args.get(`${k}String`);
+        if (!n) return null;
+        return cfgText(n.type === 'string_literal' ? strLit(n) : /^[\d_]+L?$/.test(n.text) ? n.text.replace(/[_L]/g, '') : evalStr(n, { cls }));
+      };
+      const cron = v('cron');
+      if (cron) return `cron ${cron}${v('zone') ? ` (${v('zone')})` : ''}`;
+      const unit = String(v('timeUnit') ?? 'ms').replace(/^\{|\}$/g, '').replace(/^TimeUnit\./, '').toLowerCase();
+      const rate = v('fixedRate');
+      if (rate) return `every ${rate} ${unit}`;
+      const delay = v('fixedDelay');
+      if (delay) return `${delay} ${unit} after the previous run ends`;
+      return 'schedule not resolved';
+    };
+    return inner.map(one).join('; ') || 'schedule not resolved';
+  }
 
   function toClass(n: Node, file: string, module: string, imports: string): JClass {
     const kind = n.type === 'interface_declaration' ? 'interface' : n.type === 'enum_declaration' ? 'enum' : 'class';
@@ -577,9 +749,47 @@ export async function scanJava(ctx: Ctx): Promise<JavaScanResult | null> {
         steps.push(publish(cx, m, epKey, 'RabbitMQ_Publish', topic, typeOf(args.at(-1)!, scope), cite));
         continue;
       }
-      if ((/KafkaTemplate$/.test(recvBase) || /kafkaTemplate/i.test(objText)) && name === 'send' && args.length) {
-        steps.push(publish(cx, m, epKey, 'Kafka_Produce', evalStr(args[0], scope), typeOf(args.at(-1)!, scope), cite));
+      if ((/KafkaTemplate$|KafkaProducer$/.test(recvBase) || (recvBase === 'Producer' && /kafka/i.test(m.cls.imports)) || /kafkaTemplate|kafkaProducer/i.test(objText)) && /^(send|sendDefault)$/.test(name) && args.length) {
+        const rec = recordOf(args[0], m);
+        const topic = name === 'sendDefault' ? cfgOf(cx, 'spring.kafka.template.default-topic') ?? '{default-topic}' : rec ? evalStr(rec[0], scope) : args.length === 1 ? headerTopic(args[0], m, scope) ?? '{topic}' : evalStr(args[0], scope);
+        steps.push(publish(cx, m, epKey, 'Kafka_Produce', topic, typeOf((rec ?? args).at(-1)!, scope), cite));
         continue;
+      }
+      if ((/StreamBridge$/.test(recvBase) || /streamBridge/i.test(objText)) && name === 'send' && args.length >= 2) {
+        // StreamBridge.send names a binding (its destination is configured) or, without one, the destination itself.
+        const st = cx.stream as StreamCfg;
+        for (const t of st.dest(evalStr(args[0], scope))) steps.push(publish(cx, m, epKey, `${st.binder}_${st.binder === 'Kafka' ? 'Produce' : 'Publish'}`, t, typeOf(args[1], scope), cite));
+        continue;
+      }
+      if ((/Jms(Messaging)?Template$|JmsOperations$/.test(recvBase) || /jmsTemplate|jmsMessagingTemplate/i.test(objText)) && /^(convertAndSend|send|convertSendAndReceive|sendAndReceive)$/.test(name) && args.length) {
+        const dest = args.length >= 2 ? evalStr(args[0], scope) : cfgOf(cx, 'spring.jms.template.default-destination') ?? '{default-destination}';
+        steps.push(publish(cx, m, epKey, 'JMS_Publish', dest, typeOf(args.at(-1)!, scope), cite));
+        continue;
+      }
+      if ((/Sqs(Template|Client|AsyncClient|Operations)$|AmazonSQS(Async)?(Client)?$|QueueMessagingTemplate$/.test(recvBase) || /sqs/i.test(objText)) && /^(send|sendAsync|sendMany|convertAndSend|sendMessage|sendMessageBatch)$/.test(name) && args.length) {
+        steps.push(publish(cx, m, epKey, 'SQS_Publish', awsTarget(args, m, scope, /^(queueUrl|withQueueUrl|queue)$/) ?? '{queue}', typeOf(args.at(-1)!, scope), cite));
+        continue;
+      }
+      if ((/Sns(Template|Client|AsyncClient|Operations)$|AmazonSNS(Async)?(Client)?$|NotificationMessagingTemplate$/.test(recvBase) || /\bsns|snsClient|snsTemplate/i.test(objText)) && /^(publish|publishAsync|sendNotification|convertAndSend)$/.test(name) && args.length) {
+        steps.push(publish(cx, m, epKey, 'SNS_Publish', awsTarget(args, m, scope, /^(topicArn|withTopicArn|targetArn)$/) ?? '{topic}', typeOf(args.at(-1)!, scope), cite));
+        continue;
+      }
+      // Redis pub/sub: RedisTemplate.convertAndSend, Jedis / Lettuce publish, Redisson RTopic.publish.
+      if (name === 'convertAndSend' && args.length >= 2 && (/Redis(Template|Operations)$/.test(recvBase) || /redisTemplate|redisOps/i.test(objText))) {
+        steps.push(publish(cx, m, epKey, 'Redis_Publish', evalStr(args[0], scope), typeOf(args[1], scope), cite));
+        continue;
+      }
+      if (name === 'publish' && args.length >= 2 && (/^(Jedis|JedisPool|JedisCluster|UnifiedJedis|JedisPooled|Redis(Async|Reactive)?Commands|RedisPubSub(Async|Reactive)?Commands)$/.test(recvBase) || /jedis|redisCommands|lettuce/i.test(objText))) {
+        steps.push(publish(cx, m, epKey, 'Redis_Publish', evalStr(args[0], scope), null, cite));
+        continue;
+      }
+      if (name === 'publish' && args.length === 1 && obj) {
+        const src = obj.type === 'identifier' ? findInit(obj, m) ?? (fieldOf(m.cls, obj.text)?.value ?? obj) : obj;
+        if ((src.type === 'method_invocation' && src.childForFieldName('name')?.text === 'getTopic') || /^RTopic|RReliableTopic$/.test(recvBase)) {
+          const t = src.type === 'method_invocation' ? src.childForFieldName('arguments')?.namedChildren[0] : null;
+          steps.push(publish(cx, m, epKey, 'Redis_Publish', t ? evalStr(t, scope) : '{topic}', typeOf(args[0], scope), cite));
+          continue;
+        }
       }
       // Spring Data repository / templates
       const recvClass = recvType ? findClass(unwrapType(recvType).name ?? recvBase, m.cls.module) : null;
@@ -593,7 +803,10 @@ export async function scanJava(ctx: Ctx): Promise<JavaScanResult | null> {
         const engine = DB_TEMPLATES[recvBase] ?? (/mongo/i.test(objText) ? 'MongoDB' : /redis/i.test(objText) ? 'Redis' : /cassandra/i.test(objText) ? 'Cassandra' : 'SQL');
         const clsArg = args.find((a) => /\.class$/.test(a.text));
         const sql = args.find((a) => a.type === 'string_literal' && /\b(select|insert|update|delete)\b/i.test(a.text));
-        const container = clsArg ? findClass(clsArg.text.replace(/\.class$/, ''), m.cls.module) : null;
+        // The entity class: a Foo.class argument, or the type of an entity passed in (template.insert(entity)).
+        const argType = !clsArg && args[0] ? unwrapType(typeOf(args[0], scope)).name : null;
+        const argCls = argType ? findClass(argType, m.cls.module) : null;
+        const container = clsArg ? findClass(clsArg.text.replace(/\.class$/, ''), m.cls.module) : argCls && hasAnn(argCls.annotations, 'Table', 'Document', 'Entity', 'RedisHash') ? argCls : null;
         const tbl = sql ? /\b(?:from|into|update)\s+([\w.]+)/i.exec(strLit(sql))?.[1] ?? '*' : '*';
         const op = /^(save|insert|update|delete|remove|upsert|set|opsFor|execute|batchUpdate)/i.test(name) && !/^query/.test(name) ? 'write' : 'read';
         if (container) steps.push(dbStep(cx, container, op, `${objText}.${name}`, cite, epKey));
@@ -624,6 +837,20 @@ export async function scanJava(ctx: Ctx): Promise<JavaScanResult | null> {
       }
       for (const t of targets.filter((t) => t.params.length === args.length || targets.length === 1).slice(0, 2)) collectSteps(cx, t, epKey, steps, visiting, depth + 1);
     }
+    // Method references (service::handle) handed to stream functions, executors or callbacks.
+    if (!shallow)
+      for (const ref of descendants(m.body, 'method_reference')) {
+        const [o, name] = ref.text.split('::').map((x) => x.trim());
+        if (!name || name === 'new') continue;
+        let recv = o === 'this' ? m.cls : findClass(o, m.cls.module);
+        if (!recv) {
+          const t = typeOf(ref.namedChildren[0] ?? null, scope);
+          recv = t ? findClass(unwrapType(t).name ?? baseName(t), m.cls.module) : null;
+        }
+        if (!recv) continue;
+        const targets = recv.kind === 'interface' ? (implsOf.get(recv.name) ?? []).flatMap((c) => methodsOf(c, name)) : methodsOf(recv, name);
+        for (const t of targets.slice(0, 2)) collectSteps(cx, t, epKey, steps, visiting, depth + 1);
+      }
     visiting.delete(sig);
   }
 
@@ -631,6 +858,103 @@ export async function scanJava(ctx: Ctx): Promise<JavaScanResult | null> {
     if (id.type !== 'identifier' || !m.body) return null;
     const d = descendants(m.body, 'variable_declarator').find((x) => x.childForFieldName('name')?.text === id.text);
     return d?.childForFieldName('value') ?? null;
+  }
+
+  /** Channels of a Redis Topic expression: new ChannelTopic("x") / PatternTopic.of("x.*"), a variable or bean, or a list of them. */
+  function redisTopics(n: Node | null, m: JMethod, scope: any, depth = 0): { topic: string; pattern: boolean }[] {
+    if (!n || depth > 4) return [];
+    if (n.type === 'object_creation_expression' || (n.type === 'method_invocation' && /^(of)$/.test(n.childForFieldName('name')?.text ?? '') && /Topic$/.test(n.childForFieldName('object')?.text ?? ''))) {
+      const t = n.type === 'object_creation_expression' ? n.childForFieldName('type')?.text ?? '' : n.childForFieldName('object')!.text;
+      const a0 = n.childForFieldName('arguments')?.namedChildren[0];
+      return /Topic$/.test(t) && a0 ? [{ topic: evalStr(a0, scope), pattern: /Pattern/.test(t) }] : [];
+    }
+    if (n.type === 'method_invocation' && /^(of|asList|singletonList|List)$/.test(n.childForFieldName('name')?.text ?? ''))
+      return (n.childForFieldName('arguments')?.namedChildren ?? []).flatMap((x) => redisTopics(x, m, scope, depth + 1));
+    if (n.type === 'identifier') {
+      const init = findInit(n, m) ?? fieldOf(m.cls, n.text)?.value ?? null;
+      if (init) return redisTopics(init, m, scope, depth + 1);
+      const getter = methodsOf(m.cls, n.text)[0];
+      if (!getter) return [];
+    }
+    if (n.type === 'method_invocation' && !n.childForFieldName('object')) {
+      // A @Bean method returning the topic: follow its return expression.
+      const t = methodsOf(m.cls, n.childForFieldName('name')!.text)[0];
+      const ret = t?.body ? descendants(t.body, 'return_statement')[0]?.namedChildren[0] : null;
+      return ret && t ? redisTopics(ret, t, { cls: t.cls, method: t }, depth + 1) : [];
+    }
+    return [];
+  }
+  /** The method a Redis listener argument runs: an adapter's delegate method, a listener class's onMessage, or a lambda. */
+  function listenerHandler(n: Node | null, m: JMethod, scope: any, method: string, depth = 0): JMethod | null {
+    if (!n || depth > 4) return null;
+    if (n.type === 'lambda_expression' || n.type === 'method_reference') {
+      if (n.type === 'method_reference') {
+        const [o, nm] = n.text.split('::').map((x) => x.trim());
+        const c = o === 'this' ? m.cls : findClass(o, m.cls.module) ?? findClass(unwrapType(typeOf(n.namedChildren[0] ?? null, scope)).name, m.cls.module);
+        return c ? methodsOf(c, nm)[0] ?? null : null;
+      }
+      return { ...m, name: `${m.name}$lambda${n.startPosition.row + 1}`, node: n, body: n.childForFieldName('body'), params: [], annotations: [], returnType: 'void' };
+    }
+    if (n.type === 'object_creation_expression') {
+      const t = baseName(n.childForFieldName('type')?.text ?? '');
+      const a = n.childForFieldName('arguments')?.namedChildren ?? [];
+      if (t === 'MessageListenerAdapter' && a[0]) {
+        const name = a[1] ? evalStr(a[1], scope) : 'handleMessage';
+        const c = delegateClass(a[0], m, scope);
+        return c ? methodsOf(c, name)[0] ?? null : null;
+      }
+      const c = findClass(t, m.cls.module);
+      return c ? methodsOf(c, method)[0] ?? null : null;
+    }
+    if (n.type === 'identifier') {
+      const init = findInit(n, m) ?? fieldOf(m.cls, n.text)?.value ?? null;
+      if (init) return listenerHandler(init, m, scope, method, depth + 1);
+    }
+    if (n.type === 'method_invocation' && !n.childForFieldName('object')) {
+      const t = methodsOf(m.cls, n.childForFieldName('name')!.text)[0];
+      const ret = t?.body ? descendants(t.body, 'return_statement')[0]?.namedChildren[0] : null;
+      if (ret && t) return listenerHandler(ret, t, { cls: t.cls, method: t }, method, depth + 1);
+    }
+    const c = delegateClass(n, m, scope);
+    return c ? methodsOf(c, method)[0] ?? null : null;
+  }
+  function delegateClass(n: Node, m: JMethod, scope: any): JClass | null {
+    const t = typeOf(n, scope);
+    return t ? findClass(unwrapType(t).name ?? baseName(t), m.cls.module) : n.type === 'object_creation_expression' ? findClass(n.childForFieldName('type')?.text ?? null, m.cls.module) : null;
+  }
+
+  function cfgOf(cx: any, k: string): string | null {
+    const v = cx.flat?.[k];
+    return v == null ? null : resolveCfg(springPlaceholders(String(v)), cx.flat);
+  }
+  /** The arguments of a `new ProducerRecord<>(topic, ...)` passed directly or through a local variable. */
+  function recordOf(n: Node, m: JMethod): Node[] | null {
+    const c = n.type === 'object_creation_expression' ? n : findInit(n, m);
+    if (c?.type !== 'object_creation_expression' || !/ProducerRecord/.test(c.childForFieldName('type')?.text ?? '')) return null;
+    const a = c.childForFieldName('arguments')?.namedChildren ?? [];
+    return a.length ? a : null;
+  }
+  /** Topic of a Spring Message built with setHeader(KafkaHeaders.TOPIC, ...). */
+  function headerTopic(n: Node, m: JMethod, scope: any): string | null {
+    const src = n.type === 'identifier' ? findInit(n, m) ?? n : n;
+    const h = [src, ...descendants(src, 'method_invocation')].find((i) => i.type === 'method_invocation' && i.childForFieldName('name')?.text === 'setHeader' && /TOPIC/.test(i.childForFieldName('arguments')?.namedChildren[0]?.text ?? ''));
+    const v = h?.childForFieldName('arguments')?.namedChildren[1];
+    return v ? evalStr(v, scope) : null;
+  }
+  /** Queue or topic of an AWS SDK / Spring Cloud AWS send: a builder or request setter, a request constructor, or a leading string. */
+  function awsTarget(args: Node[], m: JMethod, scope: any, setter: RegExp): string | null {
+    for (const a of args) {
+      const src = a.type === 'identifier' ? findInit(a, m) ?? a : a;
+      const inv = [src, ...descendants(src, 'method_invocation')].find((i) => i.type === 'method_invocation' && setter.test(i.childForFieldName('name')?.text ?? ''));
+      const v = inv?.childForFieldName('arguments')?.namedChildren[0];
+      if (v) return evalStr(v, scope);
+      if (src.type === 'object_creation_expression' && /Request$/.test(src.childForFieldName('type')?.text ?? '')) {
+        const first = src.childForFieldName('arguments')?.namedChildren[0];
+        if (first) return evalStr(first, scope);
+      }
+    }
+    if (args.length >= 2 && /^(string_literal|identifier|field_access|binary_expression|method_invocation)$/.test(args[0].type)) return evalStr(args[0], scope);
+    return null;
   }
 
   function outbound(cx: any, m: JMethod, epKey: string | null, protocol: string, method: string, url: string, identity: string, reqType: string | null, respType: string | null, cite: Citation, suffix = '') {
@@ -792,6 +1116,37 @@ export async function scanJava(ctx: Ctx): Promise<JavaScanResult | null> {
 const JDBC_ENGINES_SET = new Set(Object.values(JDBC_ENGINES).concat(['SQL']));
 
 interface SpringConfig { flat: Record<string, any>; files: string[]; lineOf: (k: string) => number }
+interface StreamCfg { enabled: boolean; binder: 'Kafka' | 'RabbitMQ' | 'Stream'; functions: string[] | null; dest: (binding: string) => string[] }
+/** Spring Cloud Stream binder, function definition and binding destinations of one module. */
+function streamConfig(cfg: SpringConfig, pom: string): StreamCfg {
+  const f = cfg.flat;
+  const keys = Object.keys(f);
+  const binder = /binder-kafka|stream-kafka|kafka-streams/.test(pom) || keys.some((k) => k.startsWith('spring.cloud.stream.kafka')) ? 'Kafka' : /binder-rabbit|stream-rabbit/.test(pom) || keys.some((k) => k.startsWith('spring.cloud.stream.rabbit')) ? 'RabbitMQ' : 'Stream';
+  const def = f['spring.cloud.function.definition'] ?? f['spring.cloud.stream.function.definition'];
+  return {
+    enabled: /spring-cloud-stream|spring-cloud-starter-stream/.test(pom) || keys.some((k) => k.startsWith('spring.cloud.stream.')),
+    binder,
+    functions: def ? String(def).split(/[;|,]/).map((s) => s.trim()).filter(Boolean) : null,
+    dest: (b) => resolveCfg(springPlaceholders(String(f[`spring.cloud.stream.bindings.${b}.destination`] ?? b)), f).split(',').map((s) => s.trim()).filter(Boolean),
+  };
+}
+/** Substitutes ${cfg:key} / ${env:NAME} placeholders the module's own config defines (or their defaults); others stay. */
+function resolveCfg(s: string, flat: Record<string, any>): string {
+  return s.replace(/\$\{(?:cfg|env):([^}:]+)(?::([^}]*))?\}/g, (all: string, k: string, def?: string) => (flat[k] != null && typeof flat[k] !== 'object' && !String(flat[k]).includes('${') ? String(flat[k]) : def != null && def !== '' ? def : all));
+}
+function annotationOfNode(n: Node): Ann | null {
+  const name = baseName(n.childForFieldName('name')?.text ?? '');
+  const args = new Map<string, Node>();
+  for (const c of n.childForFieldName('arguments')?.namedChildren ?? []) {
+    if (c.type === 'element_value_pair') {
+      const k = c.childForFieldName('key')?.text;
+      const v = c.childForFieldName('value');
+      if (k && v) args.set(k, v);
+    } else args.set('value', c);
+  }
+  return name ? { name, args, node: n } : null;
+}
+
 function loadSpringConfig(mod: string): SpringConfig {
   const dir = path.join(mod, 'src', 'main', 'resources');
   const flat: Record<string, any> = {};

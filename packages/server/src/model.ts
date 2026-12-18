@@ -78,6 +78,9 @@ export function tagFields(fields: Field[] | undefined, tag: (n: string) => strin
     if (f.children) tagFields(f.children, tag);
   }
 }
+/** Entry points started by a message or a schedule rather than a request. */
+export const isTriggered = (protocol: string | null | undefined): boolean => /Consumer|Scheduled/i.test(protocol ?? '');
+
 export function highestSensitivity(fields: Field[] | undefined): string | null {
   let best: string | null = null;
   const walk = (fs?: Field[]) =>
@@ -230,8 +233,8 @@ export function buildModel(org: string, version: number, taxonomy: Taxonomy, row
   for (const ep of endpoints.values()) {
     if (ep.data.visibility) continue;
     const svc = services.get(ep.service)!;
-    const isMsg = /Consumer/i.test(ep.data.protocol);
-    if (isMsg) continue;
+    // Triggered from inside (a message or a schedule), not by a request: no network exposure to derive.
+    if (isTriggered(ep.data.protocol)) continue;
     if (svc.boundary_rank <= 1) {
       ep.visibility = 'Public_Internet';
       ep.exposure = `service is in ${svc.trust_boundary}`;

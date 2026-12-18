@@ -137,7 +137,7 @@ export function groupingContext(m: Model, a: { offset?: number; limit?: number; 
         cap([...(out.get(n) ?? [])].sort()),
         cap([...(inn.get(n) ?? [])].sort()),
         uniq(s.datastore_keys.map((k) => m.datastores.get(k)?.engine).filter(Boolean)),
-        eps.some((d) => /Consumer/i.test(d.protocol ?? '')),
+        eps.some((d) => /Consumer|Scheduled/i.test(d.protocol ?? '')),
         s.grouping_rationale,
       ];
     }),

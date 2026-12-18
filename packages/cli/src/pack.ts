@@ -166,3 +166,54 @@ export function routePath(p: string): string {
     .replace(/:([A-Za-z_]\w*)/g, '{$1}')
     .replace(/\*(\w+)$/, '{$1}');
 }
+
+/** Names that look like a messaging destination: constants named this way are kept for topic resolution. */
+export const MSG_CONST = /topic|queue|exchange|channel|stream|event|destination|subject|binding|routing/i;
+/** A consumer topic the scanner could not evaluate. Constant-looking names ({ORDERS}, {Orders}) are kept for the linker. */
+export const unresolvedTopic = (t: string) => /^\{.*\}$/.test(t) && !/^\{[A-Z]\w*\}$/.test(t);
+
+/**
+ * `constant` routing facts for string constants that name a topic, queue or channel, from every source file of the
+ * repo (shared libraries included), so a publish or subscribe that uses a constant defined in another repo resolves.
+ * The linker looks them up by qualified and bare name.
+ */
+export function constantFacts(ctx: Ctx, files: string[], lang: 'python' | 'go' | 'csharp', read: (f: string) => string): any[] {
+  const out: any[] = [];
+  for (const f of files) {
+    let text: string;
+    try {
+      text = read(f);
+    } catch {
+      continue;
+    }
+    const lines = text.split(/\r?\n/);
+    const owner = lang === 'go' ? /^package\s+(\w+)/m.exec(text)?.[1] ?? '' : f.replace(/\\/g, '/').split('/').pop()!.replace(/\.\w+$/, '');
+    let cls: { name: string; indent: number } | null = null;
+    lines.forEach((line, i) => {
+      let m: RegExpExecArray | null;
+      let name = '';
+      let value = '';
+      let scope = owner;
+      if (lang === 'python') {
+        const c = /^(\s*)class\s+(\w+)/.exec(line);
+        if (c) return void (cls = { name: c[2], indent: c[1].length });
+        const indent = /^\s*/.exec(line)![0].length;
+        if (cls && indent <= cls.indent && line.trim()) cls = null;
+        if (!(m = /^(\s*)([A-Z][A-Z0-9_]*)\s*(?::[^=]+)?=\s*(['"])([^'"{}]*)\3\s*(#.*)?$/.exec(line))) return;
+        if (m[1].length && !cls) return;
+        [name, value, scope] = [m[2], m[4], cls?.name ?? owner];
+      } else if (lang === 'go') {
+        if (!(m = /^\s*(?:const\s+|var\s+)?([A-Z]\w*)\s*(?:string\s*)?=\s*"([^"{}]*)"\s*(\/\/.*)?$/.exec(line))) return;
+        [name, value] = [m[1], m[2]];
+      } else {
+        const c = /\b(?:class|struct|record)\s+(\w+)/.exec(line);
+        if (c) cls = { name: c[1], indent: 0 };
+        if (!(m = /\b(?:const|static\s+readonly)\s+string\s+(\w+)\s*=\s*"([^"{}]*)"\s*;/.exec(line))) return;
+        [name, value, scope] = [m[1], m[2], cls?.name ?? owner];
+      }
+      if (!value || !MSG_CONST.test(`${scope} ${name}`)) return;
+      out.push({ key: `constant|${scope}.${name}`, kind: 'constant', scope: null, name: `${scope}.${name}`, value, citations: [ctx.citeLine(f, i + 1, line.trim())] });
+    });
+  }
+  return out;
+}
