@@ -88,7 +88,7 @@ const TOOLS = [
   },
   {
     name: 'strataview_list_unresolved_calls',
-    description: 'Outbound calls the linker could not resolve to a service/endpoint, with the reason. Fix by upserting routing_facts (kind env_var/manual) or correcting the call.',
+    description: 'Outbound calls not traced to an endpoint, with the reason. status: unmapped = an internal service that is not in the map (target names what to upload next); unresolved = host unknown (upsert routing_facts kind env_var/manual, or correct the call); service_only = service known, endpoint not.',
     inputSchema: { type: 'object', properties: { service: { type: 'string' }, limit: { type: 'integer' } } },
   },
   {
@@ -238,11 +238,11 @@ function buildServer(org: string, store: Store, cache: ModelCache, role: Role) {
         return text({ run_id: r.run_id, dry_run: r.dry_run, counts: r.counts, locked_skipped: r.locked_skipped.length, errors: r.errors, warnings: r.warnings, stale_cleared: r.stale_cleared, diff_sample: a.dry_run ? r.diff.slice(0, 50) : undefined });
       }
       case 'strataview_list_unresolved_calls': {
-        const rows = m.edges.filter((e) => (e.status === 'unresolved' || e.status === 'service_only') && (!a.service || e.from_service === a.service));
+        const rows = m.edges.filter((e) => (e.status === 'unresolved' || e.status === 'service_only' || e.status === 'unmapped') && (!a.service || e.from_service === a.service));
         return text({
           total: rows.length,
-          columns: ['call_key', 'status', 'reason'],
-          rows: rows.slice(0, a.limit ?? 100).map((e) => [e.call_key, e.status, e.resolution.at(-1)]),
+          columns: ['call_key', 'status', 'target', 'reason'],
+          rows: rows.slice(0, a.limit ?? 100).map((e) => [e.call_key, e.status, e.to_service ?? e.target_host ?? null, e.resolution.at(-1)]),
         });
       }
       case 'strataview_list_findings': {

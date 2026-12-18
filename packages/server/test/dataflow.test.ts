@@ -21,8 +21,8 @@ test('Java: encryption that runs only when a header is set, a flag-gated call, a
   const edges = m.edgesByEndpoint.get(save.key)!;
   const toKeys = edges.find((e) => e.to_endpoint === 'key-service|POST|/v1/encrypt')!;
   assert.deepEqual(toKeys.categories, ['crypto']);
-  const notify = edges.find((e) => e.status === 'unresolved')!;
-  assert.deepEqual(notify.categories, ['notification'], 'unresolved call still categorized from its host');
+  const notify = edges.find((e) => e.status === 'unmapped')!;
+  assert.deepEqual(notify.categories, ['notification'], 'call to a service not in the map still categorized from its host');
 
   // Item 4: conditions, through a call into another class (KeyClient.encrypt) and from @RequestHeader.
   assert.deepEqual(labels(toKeys.condition), ['only if header X-Protect-PII']);

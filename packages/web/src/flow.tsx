@@ -14,6 +14,7 @@ const KIND_STYLE: Record<string, string> = {
   endpoint: 'border-zinc-300 bg-white',
   datastore: 'border-fuchsia-300 bg-fuchsia-50',
   external: 'border-sky-300 bg-sky-50',
+  unmapped: 'border-dashed border-zinc-400 bg-zinc-50',
   unresolved: 'border-dashed border-amber-400 bg-amber-50',
   service: 'border-zinc-300 bg-zinc-50',
   origin: 'border-emerald-400 bg-emerald-50',
@@ -26,10 +27,11 @@ function HopNode({ data }: { data: any }) {
   const p = h.passport;
   const dots = [tone('authn', p.authn), tone('authz', p.authz?.split(':')[0]), tone('validation', p.validation), tone('transport', p.transport)];
   return (
-    <div className={cx('rounded-lg border px-2.5 py-1.5 shadow-sm', KIND_STYLE[h.kind], data.selected && 'ring-2 ring-zinc-900', data.entry && !data.selected && 'ring-2 ring-sky-400', h.warnings.length && h.kind !== 'origin' && 'border-red-300')} style={{ width: W, height: H }}>
+    <div className={cx('relative rounded-lg border px-2.5 py-1.5 shadow-sm', KIND_STYLE[h.kind], data.selected && 'ring-2 ring-zinc-900', data.entry && !data.selected && 'ring-2 ring-sky-400', h.warnings.length && h.kind !== 'origin' && 'border-red-300')} style={{ width: W, height: H }}>
       <Handle type="target" position={Position.Left} className="!bg-zinc-400" />
       <div className="flex items-center gap-1.5 text-[10px] text-zinc-500">
         {h.kind === 'origin' && <span className="rounded bg-emerald-600 px-1 font-medium text-white">START</span>}
+        {h.kind === 'unmapped' && <span className="rounded bg-zinc-500 px-1 font-medium text-white" title="This service was not uploaded">NOT IN MAP</span>}
         {data.entry && <span className="rounded bg-sky-600 px-1 font-medium text-white">ENTRY</span>}
         {h.step_order != null && <span className="mono rounded bg-zinc-100 px-1">#{h.step_order}</span>}
         <span className="truncate">{h.service}</span>
@@ -47,12 +49,21 @@ function HopNode({ data }: { data: any }) {
         <div className="mt-1 truncate text-[10px] font-medium text-amber-700" title={h.condition.map((c: any) => c.text).join(' and ')}>⎇ {condLabel(h.condition)}</div>
       ) : h.kind === 'datastore' && <div className="mt-1 text-[10px] text-fuchsia-700">{h.operation} · at rest: {p.at_rest}</div>}
       {h.kind === 'origin' && h.warnings.length > 0 && <div className="mt-1 line-clamp-1 text-[10px] text-amber-700">{h.warnings[0]}</div>}
+      {h.kind === 'unmapped' && <div className="mt-1 flex items-center gap-1 text-[10px] text-zinc-500"><span className="truncate">Receiving side unknown · upload to trace</span>{h.warnings.length > 0 && <span className="ml-auto shrink-0 font-medium text-red-600">⚠ {h.warnings.length}</span>}</div>}
+      {h.truncated > 0 && (
+        data.more
+          ? <button onClick={(e) => { e.stopPropagation(); data.more(); }} title="Show deeper steps" className="absolute -bottom-2.5 right-2 rounded-full border border-zinc-300 bg-white px-1.5 text-[10px] text-zinc-600 shadow-sm hover:bg-zinc-100">+{h.truncated} more · go deeper</button>
+          : <span className="absolute -bottom-2.5 right-2 rounded-full border border-zinc-300 bg-white px-1.5 text-[10px] text-zinc-500">+{h.truncated} past max depth</span>
+      )}
       <Handle type="source" position={Position.Right} className="!bg-zinc-400" />
     </div>
   );
 }
 const nodeTypes = { hop: HopNode };
 const condLabel = (c: any[]) => c.map((x) => x.label).join(' and ');
+
+const DEPTHS = [1, 2, 3, 4, 6, 10];
+const nextDepth = (d: number) => DEPTHS.find((x) => x > d) ?? null;
 
 export function FlowPage({ org, k }: { org: string; k: string }) {
   const [depth, setDepth] = useState(2);
@@ -110,7 +121,11 @@ export function FlowPage({ org, k }: { org: string; k: string }) {
           edges: conns.map(({ id, from, to, target: h }) => ({
             id, source: from, target: to, type: 'smoothstep',
             animated: h.passport.identity === 'none',
-            style: { stroke: h.kind === 'datastore' ? '#c026d3' : byId.get(from)?.upstream ? '#71717a' : h.warnings.length && !h.upstream ? '#dc2626' : '#a1a1aa', strokeWidth: 1.4 },
+            style: {
+              stroke: h.kind === 'datastore' ? '#c026d3' : byId.get(from)?.upstream ? '#71717a' : h.warnings.length && !h.upstream ? '#dc2626' : '#a1a1aa', strokeWidth: 1.4,
+              // A call that leaves the map: dashed, like the card it ends at.
+              ...(h.kind === 'unmapped' ? { strokeDasharray: '5 4' } : {}),
+            },
           })),
         });
       });
@@ -137,7 +152,8 @@ export function FlowPage({ org, k }: { org: string; k: string }) {
     return () => { clearTimeout(timer); clearTimeout(safety); };
   }, [layout, landed, k]);
 
-  const nodes = useMemo(() => layout?.nodes.map((n) => ({ ...n, data: { ...n.data, selected: n.id === sel } })) ?? [], [layout, sel]);
+  const deeper = nextDepth(depth);
+  const nodes = useMemo(() => layout?.nodes.map((n) => ({ ...n, data: { ...n.data, selected: n.id === sel, more: deeper ? () => setDepth(deeper) : null } })) ?? [], [layout, sel, deeper]);
   if (!f.data) return <Loading error={f.error} />;
   const hops: any[] = f.data.hops;
   const hop = hops.find((h) => h.id === sel) ?? hops[0];
@@ -158,10 +174,14 @@ export function FlowPage({ org, k }: { org: string; k: string }) {
             Flow · <a className="hover:underline" href={href(org, 'service', { name: entry.service })}>{entry.service}</a></div>
           <h1 className="mono truncate text-[15px] font-semibold"><a className="hover:underline" href={href(org, 'endpoint', { key: k })}>{entry.title}</a></h1>
           {origins.length > 0 && <div className="mt-0.5 text-[12px] text-zinc-600">Starts from: {origins.map((o, i) => <button key={o.id} onClick={() => setSel(o.id)} className="mr-2 rounded bg-emerald-50 px-1.5 text-emerald-800 hover:underline">{o.title}{o.title === 'No known caller' ? ` (${o.service})` : ''}</button>)}</div>}
-          <div className="text-zinc-500">{s.upstream ? `${s.upstream} upstream · ` : ''}{s.hops} hops · {s.services} services · {s.datastores} data stores · depth {s.max_depth} · <span className={s.warnings ? 'text-red-600' : ''}>{s.warnings} warnings</span> · {f.data.findings.length} findings on path</div>
+          <div className="text-zinc-500">{s.upstream ? `${s.upstream} upstream · ` : ''}{s.hops} hops · {s.services} services · {s.datastores} data stores · depth {s.max_depth} · <span className={s.warnings ? 'text-red-600' : ''}>{s.warnings} warnings</span> · {f.data.findings.length} findings on path
+            {s.leaves_map > 0 && <> · <button onClick={() => setSel(hops.find((h) => h.kind === 'unmapped')!.id)} title={`Services not uploaded: ${[...new Set(hops.filter((h) => h.kind === 'unmapped').map((h) => h.service))].join(', ')}`} className="text-zinc-700 underline decoration-dashed underline-offset-2">{s.leaves_map} {s.leaves_map === 1 ? 'call leaves' : 'calls leave'} the map</button></>}
+            {s.unresolved > 0 && <> · <span className="text-amber-700">{s.unresolved} unresolved</span></>}
+            {s.truncated > 0 && <> · {deeper ? <button onClick={() => setDepth(deeper)} className="text-zinc-700 underline decoration-dashed underline-offset-2">{s.truncated} more steps past depth {depth}</button> : <span>{s.truncated} more steps past depth {depth}</span>}</>}
+          </div>
         </div>
         <div className="flex items-center gap-2">
-          <label className="text-zinc-500">Depth <select value={depth} onChange={(e) => setDepth(Number(e.target.value))} className="rounded border border-zinc-200 px-1 py-0.5">{[1, 2, 3, 4, 6, 10].map((d) => <option key={d}>{d}</option>)}</select></label>
+          <label className="text-zinc-500">Depth <select value={depth} onChange={(e) => setDepth(Number(e.target.value))} className="rounded border border-zinc-200 px-1 py-0.5">{DEPTHS.map((d) => <option key={d}>{d}</option>)}</select></label>
           <a href={`/api/v1/orgs/${encodeURIComponent(org)}/flow/dossier.md?key=${encodeURIComponent(k)}`} className="rounded-md bg-zinc-900 px-3 py-1.5 font-medium text-white hover:bg-zinc-700">Download dossier (.md)</a>
         </div>
       </div>
@@ -187,6 +207,13 @@ export function FlowPage({ org, k }: { org: string; k: string }) {
               {hop.endpoint_key && <a href={href(org, 'endpoint', { key: hop.endpoint_key })} className="text-[12px] text-sky-700 hover:underline">Open endpoint →</a>}
               {hop.datastore_key && <a href={href(org, 'datastore', { key: hop.datastore_key })} className="text-[12px] text-sky-700 hover:underline">Open data store →</a>}
             </div>
+            {(hop.note || hop.truncated > 0) && (
+              <div className="rounded border border-zinc-200 bg-zinc-50 p-2 text-[12px] text-zinc-700">
+                {hop.note && <div>{hop.note}</div>}
+                {hop.kind === 'unmapped' && <a href={href(org, 'coverage')} className="text-sky-700 hover:underline">See every service the map is missing →</a>}
+                {hop.truncated > 0 && <div>{hop.truncated} further step{hop.truncated === 1 ? '' : 's'} past depth {depth}. {deeper && <button onClick={() => setDepth(deeper)} className="text-sky-700 hover:underline">Show depth {deeper}</button>}</div>}
+              </div>
+            )}
             {hop.warnings.length > 0 && (
               <div className="rounded border border-red-200 bg-red-50 p-2 text-[12px] text-red-800">
                 {hop.warnings.map((w: string, i: number) => <div key={i}>⚠ {w}</div>)}

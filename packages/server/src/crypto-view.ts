@@ -68,7 +68,7 @@ function bindingLabel(m: Model, b: { kind: string; key: string } | null | undefi
   if (b.kind === 'outbound_call') {
     const c = m.calls.get(b.key);
     const edge = m.edges.find((x) => x.call_key === b.key);
-    const to = edge?.to_service ?? edge?.external_name ?? c?.host?.value ?? null;
+    const to = edge?.to_service ?? edge?.target_host ?? edge?.external_name ?? c?.host?.value ?? null;
     return c ? `${c.method ?? c.protocol} ${c.path ?? c.topic ?? c.url_template ?? ''}${to ? ` → ${to}` : ''}`.trim() : b.key;
   }
   if (b.kind === 'datastore') { const d = m.datastores.get(b.key); return d ? `${d.engine} · ${d.instance_name ?? 'default'}` : b.key; }

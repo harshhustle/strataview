@@ -87,7 +87,7 @@ test('Python: Celery tasks and beat, kafka-python loops, Redis pattern subscript
   assert.deepEqual(out(beat.key), ['Celery_Publish tasks.charge -> billing-worker|N/A|tasks.charge']);
   const task = ep('billing-worker|N/A|tasks.charge');
   assert.equal(task.data.protocol, 'Celery_Consumer');
-  assert.deepEqual(out(task.key), ['REST http://payments:8080/charge -> unresolved', 'Redis_Publish billing.charged -> billing-worker|N/A|billing.*']);
+  assert.deepEqual(out(task.key), ['REST /charge -> unmapped', 'Redis_Publish billing.charged -> billing-worker|N/A|billing.*']);
   assert.ok(m.edgesByEndpoint.get(task.key)!.some((e) => (e.resolution ?? []).includes('constant BILLING_CHARGED = billing.charged')), 'channel constant from the shared events-lib repo');
 
   // kafka-python: the function holding the loop is the handler; .delay() is a Celery publish.

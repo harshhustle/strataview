@@ -168,7 +168,7 @@ function endpointPath(m: Model, ep: Ep): string[] {
 function edgePath(m: Model, e: Edge): string[] {
   const from = e.from_endpoint ? `${e.from_service} · ${m.endpoints.get(e.from_endpoint)?.data.path ?? ''}` : e.from_service;
   const via = `${e.protocol === 'REST' ? (e.tls === false ? 'HTTP (plaintext)' : 'HTTP') : e.protocol}${e.path ? ` ${e.path}` : ''}`;
-  const to = e.to_endpoint ? `${e.to_service} · ${m.endpoints.get(e.to_endpoint)?.data.method} ${m.endpoints.get(e.to_endpoint)?.data.path}` : e.to_service ?? e.external_name ?? '?';
+  const to = e.to_endpoint ? `${e.to_service} · ${m.endpoints.get(e.to_endpoint)?.data.method} ${m.endpoints.get(e.to_endpoint)?.data.path}` : e.to_service ?? e.target_host ?? e.external_name ?? '?';
   return [from, via, to];
 }
 
@@ -401,12 +401,12 @@ export function explain(m: Model, rule: string, ctx: Ctx, generic: string): { co
     case 'R06': {
       if (ctx.edge) {
         const e = ctx.edge;
-        ex.facts = [{ text: `${e.from_service} calls ${e.to_service ?? e.external_name} over plain ${e.protocol === 'REST' ? 'HTTP' : e.protocol}.`, citation: first(e.citations) }];
+        ex.facts = [{ text: `${e.from_service} calls ${e.to_service ?? e.target_host ?? e.external_name} over plain ${e.protocol === 'REST' ? 'HTTP' : e.protocol}.`, citation: first(e.citations) }];
         if (e.highest_sensitivity) ex.facts.push({ text: `The call carries ${e.highest_sensitivity} data.` });
         if (e.crosses_trust_boundary) ex.facts.push({ text: 'The call crosses a trust boundary.' });
         if (e.status === 'external') ex.facts.push({ text: 'The target is outside the estate.' });
         ex.path = edgePath(m, e);
-        ex.scenario = `Anyone on the network path between ${e.from_service} and ${e.to_service ?? e.external_name} can read ${e.highest_sensitivity ? `the ${e.highest_sensitivity} data` : 'the traffic'} and change it in transit, including any credentials in headers.`;
+        ex.scenario = `Anyone on the network path between ${e.from_service} and ${e.to_service ?? e.target_host ?? e.external_name} can read ${e.highest_sensitivity ? `the ${e.highest_sensitivity} data` : 'the traffic'} and change it in transit, including any credentials in headers.`;
         ex.fix = { summary: 'Call the target over https, or run both services in a mesh with mutual TLS.' };
       } else {
         const ds = ctx.ds;
@@ -533,7 +533,9 @@ export function explain(m: Model, rule: string, ctx: Ctx, generic: string): { co
       const us = ctx.unresolved ?? [];
       ex.facts = us.slice(0, 8).map((e) => ({ text: `${e.method ?? e.protocol} ${e.path ?? ''}: ${e.resolution.at(-1)}`, citation: first(e.citations) }));
       ex.path = [ctx.svc?.name ?? us[0]?.from_service ?? ''];
-      ex.scenario = 'Calls that cannot be linked are left out of flows and attack paths, so data reaching other services through them is not traced.';
+      ex.scenario = us.some((e) => e.status === 'unmapped')
+        ? 'Flows stop where a call reaches a service that was not uploaded, so what that service does with the data (its checks, stores and further calls) is not traced.'
+        : 'Calls that cannot be linked are left out of flows and attack paths, so data reaching other services through them is not traced.';
       conf = { confidence: 'scanner', reason: 'Reported by the linker.' };
       break;
     }

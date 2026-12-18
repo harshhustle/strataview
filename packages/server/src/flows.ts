@@ -5,6 +5,8 @@
  * With `upstream`, it also walks back from the entry to where the request starts:
  * an internet user through a gateway route, an event and its publishers, a calling
  * service, or "no known caller" when the origin is outside the model.
+ * Downstream, the mirror: a call to a service that was not uploaded ends in an `unmapped` hop ("not in map"), and a
+ * hop cut off by the depth limit carries `truncated` with the number of steps not shown.
  */
 import type { Model } from './model.ts';
 import { sensitiveFields } from './model.ts';
@@ -15,7 +17,7 @@ export interface Hop {
   parent: string | null;
   depth: number;
   step_order: number | null;
-  kind: 'endpoint' | 'datastore' | 'external' | 'unresolved' | 'service' | 'origin' | 'gateway' | 'event';
+  kind: 'endpoint' | 'datastore' | 'external' | 'unmapped' | 'unresolved' | 'service' | 'origin' | 'gateway' | 'event';
   service: string;
   title: string;
   endpoint_key?: string;
@@ -24,6 +26,10 @@ export interface Hop {
   operation?: string;
   edge_key?: string;
   repeat?: boolean;
+  /** Steps (calls and data store accesses) this hop makes that are past the depth limit and not shown. */
+  truncated?: number;
+  /** What the model does not cover at this hop (not uploaded, unresolved, third party). Not a security warning. */
+  note?: string;
   /** Before the entry: a caller, gateway or origin. Its depth is minus its distance to the entry. */
   upstream?: boolean;
   passport: {
@@ -65,7 +71,15 @@ export interface Flow {
   /** Upstream hops come first, origins before their callees, then the entry and its downstream hops. */
   hops: Hop[];
   links: FlowLink[];
-  summary: { hops: number; services: number; datastores: number; max_depth: number; warnings: number; upstream: number; origins: number };
+  summary: {
+    hops: number; services: number; datastores: number; max_depth: number; warnings: number; upstream: number; origins: number;
+    /** Calls that go to services not in the model (unmapped hops). */
+    leaves_map: number;
+    /** Calls whose target could not be worked out, or whose endpoint was not found. */
+    unresolved: number;
+    /** Steps hidden by the depth limit, summed over the hops that were cut. */
+    truncated: number;
+  };
   /** Each sensitive field along the downstream path: cleartext or protected at every hop. */
   data_protection: FieldTrail[];
 }
@@ -77,7 +91,7 @@ const NO_PASSPORT = { transport: '—', authn: '—', identity: '—', authz: '�
 export function buildFlow(m: Model, entryKey: string, maxDepth = 10, opts: { upstream?: boolean } = {}): Flow {
   const hops: Hop[] = [];
   const entry = m.endpoints.get(entryKey);
-  if (!entry) return { entry: entryKey, entry_id: '', hops, links: [], summary: { hops: 0, services: 0, datastores: 0, max_depth: 0, warnings: 0, upstream: 0, origins: 0 }, data_protection: [] };
+  if (!entry) return { entry: entryKey, entry_id: '', hops, links: [], summary: { hops: 0, services: 0, datastores: 0, max_depth: 0, warnings: 0, upstream: 0, origins: 0, leaves_map: 0, unresolved: 0, truncated: 0 }, data_protection: [] };
   let n = 0;
   const onPath = new Set<string>();
 
@@ -120,13 +134,13 @@ export function buildFlow(m: Model, entryKey: string, maxDepth = 10, opts: { ups
     };
   };
 
-  const walk = (key: string, hop: Hop, depth: number, inherited: Protector[]) => {
-    if (depth >= maxDepth) return;
+  type Step = { order: number; kind: 'call' | 'db'; ref: string; op?: string; condition?: Condition[] };
+  /** An endpoint's steps in execution order, and its outbound edges grouped by call. */
+  const stepsOf = (key: string) => {
     const ep = m.endpoints.get(key)!;
     const out = m.edgesByEndpoint.get(key) ?? [];
     const byCall = new Map<string, any[]>();
     for (const e of out) byCall.set(e.call_key, [...(byCall.get(e.call_key) ?? []), e]);
-    type Step = { order: number; kind: 'call' | 'db'; ref: string; op?: string; condition?: Condition[] };
     const steps: Step[] = [];
     const usedCalls = new Set<string>();
     for (const s of ep.data.execution_steps ?? []) {
@@ -141,10 +155,20 @@ export function buildFlow(m: Model, entryKey: string, maxDepth = 10, opts: { ups
       for (const ds of m.datastores.values())
         for (const a of ds.access ?? []) if (a.endpoint === key) steps.push({ order: 900, kind: 'db', ref: `${ds.key}#${a.container}`, op: a.operation });
     steps.sort((a, b) => a.order - b.order);
+    return { steps, byCall };
+  };
+
+  const walk = (key: string, hop: Hop, depth: number, inherited: Protector[]) => {
+    const { steps, byCall } = stepsOf(key);
+    if (depth >= maxDepth) {
+      const hidden = steps.reduce((a, s) => a + (s.kind === 'db' ? (m.datastores.has(s.ref.split('#')[0]) ? 1 : 0) : (byCall.get(s.ref)?.length ?? 0)), 0);
+      if (hidden) hop.truncated = hidden;
+      return;
+    }
+    const ep = m.endpoints.get(key)!;
     // Crypto that protects data: inherited from callers, this endpoint's own, then each crypto call as it happens.
     const prot: Protector[] = [...inherited];
     if (ep.crypto_local) prot.push({ hop: hop.id, label: `crypto in ${ep.service} ${ep.data.method} ${ep.data.path}`, ...(hop.condition ? { condition: hop.condition } : {}) });
-
     for (const s of steps) {
       if (s.kind === 'db') {
         const [dsKey, container] = s.ref.split('#');
@@ -177,7 +201,7 @@ export function buildFlow(m: Model, entryKey: string, maxDepth = 10, opts: { ups
       const before = [...prot];
       for (const e of byCall.get(s.ref) ?? []) {
         const cond = e.condition ?? s.condition;
-        if (e.categories?.includes('crypto')) prot.push({ hop: `h${n}`, label: `${e.to_service ?? e.external_name ?? '?'} ${`${e.method ?? ''} ${e.path ?? ''}`.trim() || e.protocol}`, ...(cond?.length ? { condition: cond } : {}) });
+        if (e.categories?.includes('crypto')) prot.push({ hop: `h${n}`, label: `${e.to_service ?? e.target_host ?? e.external_name ?? '?'} ${`${e.method ?? ''} ${e.path ?? ''}`.trim() || e.protocol}`, ...(cond?.length ? { condition: cond } : {}) });
         if (e.to_endpoint) {
           const child = epHop(e.to_endpoint, hop, depth + 1, e, s.order);
           child.request_fields = m.calls.get(e.call_key)?.request_fields?.length ? m.calls.get(e.call_key).request_fields : child.request_fields;
@@ -193,20 +217,40 @@ export function buildFlow(m: Model, entryKey: string, maxDepth = 10, opts: { ups
           walk(e.to_endpoint, child, depth + 1, before);
           onPath.delete(e.to_endpoint);
         } else {
-          const kind = e.status === 'external' ? 'external' : e.status === 'service_only' ? 'service' : 'unresolved';
-          hops.push({
-            id: `h${n++}`, parent: hop.id, depth: depth + 1, step_order: s.order, kind, service: e.to_service ?? e.external_name ?? '?',
-            title: `${e.method ?? ''} ${e.path ?? ''}`.trim() || e.protocol, edge_key: e.key,
-            passport: { transport: e.tls === true ? 'TLS' : e.tls === false ? 'Plain HTTP' : 'Unknown', authn: 'Unknown', identity: e.auth?.identity_propagation ?? 'Unknown', authz: 'Unknown', validation: 'Unknown', at_rest: '—' },
-            request_fields: m.calls.get(e.call_key)?.request_fields ?? [], response_fields: m.calls.get(e.call_key)?.response_fields ?? [],
-            warnings: [kind === 'unresolved' ? `Unresolved call: ${e.resolution.at(-1)}` : kind === 'service' ? 'Target endpoint not identified' : `External service ${e.external_name}`],
-            ...(e.categories?.length ? { categories: e.categories } : {}),
-            ...(cond?.length ? { condition: cond } : {}),
-            ...(before.length ? { protected_by: before } : {}),
-          });
+          hops.push(leafHop(e, hop, depth + 1, s.order, cond, before));
         }
       }
     }
+  };
+
+  /** A call that ends outside the model: a service not uploaded, a third party, or a target that is not known. */
+  const leafHop = (e: any, parent: Hop, depth: number, order: number, cond: Condition[] | undefined, before: Protector[]): Hop => {
+    const kind: Hop['kind'] = e.status === 'external' ? 'external' : e.status === 'unmapped' ? 'unmapped' : e.status === 'service_only' ? 'service' : 'unresolved';
+    // Past this call the receiving side is unknown; what the caller sends is still known.
+    const beyond = kind === 'unmapped' ? 'Not in map' : kind === 'external' ? 'Third party' : 'Unknown';
+    const call = m.calls.get(e.call_key);
+    const warnings: string[] = [];
+    if (e.tls === false && (e.status === 'external' || e.crosses_trust_boundary || ['PII', 'PCI', 'Secret'].includes(e.highest_sensitivity)))
+      warnings.push(`Plain-text transport${e.highest_sensitivity ? ` carrying ${e.highest_sensitivity} data` : ''}`);
+    const note =
+      kind === 'unmapped' ? `${e.target_host} is not in the map: upload it to trace this call further. Controls on the receiving side are unknown.`
+      : kind === 'external' ? `External service ${e.external_name}`
+      : kind === 'service' ? `${e.to_service} is in the map, but no endpoint matches this call`
+      : `Unresolved call: ${e.resolution.at(-1)}`;
+    return {
+      id: `h${n++}`, parent: parent.id, depth, step_order: order, kind,
+      service: e.to_service ?? e.target_host ?? e.external_name ?? '?',
+      title: `${e.method ?? ''} ${e.path ?? ''}`.trim() || e.protocol, edge_key: e.key,
+      passport: {
+        transport: e.tls === true ? 'TLS' : e.tls === false ? 'Plain HTTP' : 'Unknown', authn: beyond, identity: e.auth?.identity_propagation ?? 'Unknown',
+        authz: beyond, validation: beyond, at_rest: '—',
+      },
+      request_fields: call?.request_fields ?? [], response_fields: call?.response_fields ?? [],
+      warnings, note,
+      ...(e.categories?.length ? { categories: e.categories } : {}),
+      ...(cond?.length ? { condition: cond } : {}),
+      ...(before.length ? { protected_by: before } : {}),
+    };
   };
 
   // An internal entry with exactly one caller: describe the call that reaches it rather than its zone.
@@ -230,6 +274,9 @@ export function buildFlow(m: Model, entryKey: string, maxDepth = 10, opts: { ups
       warnings: all.reduce((a, h) => a + h.warnings.length, 0),
       upstream: up.length,
       origins: up.filter((h) => h.kind === 'origin').length,
+      leaves_map: hops.filter((h) => h.kind === 'unmapped').length,
+      unresolved: hops.filter((h) => h.kind === 'unresolved' || h.kind === 'service').length,
+      truncated: hops.reduce((a, h) => a + (h.truncated ?? 0), 0),
     },
     data_protection: fieldTrails(hops),
   };
@@ -430,6 +477,8 @@ export function flowDossier(m: Model, flow: Flow): string {
     ...(flow.summary.origins ? [`- **Starts from:** ${flow.hops.filter((h) => h.kind === 'origin').map((h) => h.title).join('; ')}`] : []),
     `- **Exposure:** ${ep.visibility}${ep.exposure ? ` (${ep.exposure})` : ''}`,
     `- **Hops:** ${flow.summary.hops} across ${flow.summary.services} services, ${flow.summary.datastores} data store accesses, max depth ${flow.summary.max_depth}`,
+    ...(flow.summary.leaves_map ? [`- **Leaves the map:** ${flow.summary.leaves_map} call(s) go to services not uploaded: ${[...new Set(flow.hops.filter((h) => h.kind === 'unmapped').map((h) => h.service))].join(', ')}`] : []),
+    ...(flow.summary.truncated ? [`- **Cut by depth limit:** ${flow.summary.truncated} step(s) not shown`] : []),
     `- **Generated:** ${new Date().toISOString()} by StrataView`,
     '',
     '## Hops',
@@ -440,7 +489,7 @@ export function flowDossier(m: Model, flow: Flow): string {
     '',
     '## Data carried',
     '',
-    ...flow.hops.flatMap((h, i) => [`### ${i + 1}. ${h.service} — ${h.title}`, '', `- Request: ${fieldList(h.request_fields)}`, `- Response / stored: ${fieldList(h.response_fields)}`, ...h.warnings.map((w) => `- ⚠️ ${w}`), '']),
+    ...flow.hops.flatMap((h, i) => [`### ${i + 1}. ${h.service} — ${h.title}`, '', `- Request: ${fieldList(h.request_fields)}`, `- Response / stored: ${fieldList(h.response_fields)}`, ...h.warnings.map((w) => `- ⚠️ ${w}`), ...(h.note ? [`- ℹ️ ${h.note}`] : []), ...(h.truncated ? [`- ℹ️ ${h.truncated} further step(s) past the depth limit`] : []), '']),
     ...protectionSection(flow),
     ...conditionSection(flow),
     ...handoffSection(flow),
