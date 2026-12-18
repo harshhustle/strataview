@@ -10,6 +10,8 @@ import type { Store, EntityRow, GroupingEntry, RepoRow } from './store.ts';
 export type GroupSource = 'human' | 'llm' | 'bundle' | 'rule' | 'heuristic';
 import { link, type Edge } from './linker.ts';
 import { runRules, type Finding } from './rules.ts';
+import { categorize } from './categories.ts';
+import { buildTables, type Table } from './tables.ts';
 
 export interface Svc {
   name: string;
@@ -28,6 +30,8 @@ export interface Svc {
   endpoint_keys: string[];
   datastore_keys: string[];
   crypto_keys: string[];
+  /** Kinds of work (crypto, auth, notification…), from the taxonomy's service_categories. */
+  categories: string[];
   locked_fields: string[];
 }
 export interface Ep {
@@ -36,6 +40,9 @@ export interface Ep {
   data: any;
   visibility: string;
   exposure: string | null; // e.g. "via ts-gateway-service route /api/v1/orderservice/**"
+  categories: string[];
+  /** Its handler (or a call it makes) encrypts, decrypts or hashes data with a crypto asset bound to it. */
+  crypto_local?: boolean;
   locked_fields: string[];
 }
 export interface Model {
@@ -53,6 +60,8 @@ export interface Model {
   edgesByEndpoint: Map<string, Edge[]>; // outgoing, keyed by source endpoint
   inboundByEndpoint: Map<string, Edge[]>;
   inboundByService: Map<string, Edge[]>;
+  /** Writers and readers of each table across services, keyed by engine|container. */
+  tables: Map<string, Table>;
   findings: Finding[];
   /** Per repo: remote, tracked branch and the commit the model was last scanned at. */
   repos: Map<string, RepoRow>;
@@ -173,6 +182,7 @@ export function buildModel(org: string, version: number, taxonomy: Taxonomy, row
         datastore_keys: [],
         crypto_keys: [],
         locked_fields: locked,
+        categories: [],
       };
       services.set(name, s);
     }
@@ -185,7 +195,7 @@ export function buildModel(org: string, version: number, taxonomy: Taxonomy, row
     if (r.kind === 'endpoint') {
       tagFields(d.request_schema, tag);
       tagFields(d.response_schema, tag);
-      endpoints.set(r.key, { key: r.key, service: d.service, data: d, visibility: d.visibility ?? 'Internal_Mesh', exposure: null, locked_fields: r.locked_fields });
+      endpoints.set(r.key, { key: r.key, service: d.service, data: d, visibility: d.visibility ?? 'Internal_Mesh', exposure: null, locked_fields: r.locked_fields, categories: [] });
       ensureSvc(d.service)!.endpoint_keys.push(r.key);
     } else if (r.kind === 'outbound_call') {
       tagFields(d.request_fields, tag);
@@ -250,15 +260,22 @@ export function buildModel(org: string, version: number, taxonomy: Taxonomy, row
 
   const model: Model = {
     org, version, taxonomy, services, endpoints, calls, datastores, crypto, facts,
-    edges: [], edgesByEndpoint: new Map(), inboundByEndpoint: new Map(), inboundByService: new Map(),
+    edges: [], edgesByEndpoint: new Map(), inboundByEndpoint: new Map(), inboundByService: new Map(), tables: new Map(),
     findings: [], repos: new Map(repos.map((r) => [r.repo, r])), builtAt: new Date().toISOString(),
   };
   model.edges = link(model);
+  // Conditions sit on the call, or on the execution step that makes it.
+  const stepCond = new Map<string, any[]>();
+  for (const ep of endpoints.values()) for (const st of ep.data.execution_steps ?? []) if (st.condition?.length && st.target_ref) stepCond.set(st.target_ref, st.condition);
   for (const e of model.edges) {
+    const cond = model.calls.get(e.call_key)?.condition ?? stepCond.get(e.call_key);
+    if (cond?.length) e.condition = cond;
     if (e.from_endpoint) push(model.edgesByEndpoint, e.from_endpoint, e);
     if (e.to_endpoint) push(model.inboundByEndpoint, e.to_endpoint, e);
     if (e.to_service) push(model.inboundByService, e.to_service, e);
   }
+  categorize(model);
+  model.tables = buildTables(model);
   model.findings = runRules(model, triage);
   return model;
 }

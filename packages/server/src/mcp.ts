@@ -18,6 +18,7 @@ import { isSecurity } from './rules.ts';
 import { cryptoGaps } from './cbom.ts';
 import { TIERS } from '@strataview/schema';
 import { findEndpoints, endpointContext, flowOutline, dataUsage, checkout } from './nav.ts';
+import { tableRows } from './tables.ts';
 
 const strip = (s: any): any => JSON.parse(JSON.stringify(s, (k, v) => (k === 'additionalProperties' || k === '$id' ? undefined : v)));
 
@@ -136,6 +137,12 @@ const TOOLS = [
     description:
       'Navigation: data store containers (tables, collections, key patterns) matching a container name, field name, engine or service, with the owning service, sharing services and every endpoint that reads or writes them. Use it for schema changes and to find who depends on a table.',
     inputSchema: { type: 'object', properties: { container: { type: 'string' }, field: { type: 'string' }, engine: { type: 'string' }, service: { type: 'string' }, limit: { type: 'integer' } } },
+  },
+  {
+    name: 'strataview_list_tables',
+    description:
+      'Navigation: who writes and who reads each table (collection, key pattern) across services, with the sensitive fields recorded on it. shared_only lists tables touched by more than one service: data handed from one flow to another through a database. Use it to follow a write path to its read path.',
+    inputSchema: { type: 'object', properties: { container: { type: 'string' }, service: { type: 'string' }, engine: { type: 'string' }, shared_only: { type: 'boolean' }, limit: { type: 'integer' } } },
   },
 ];
 
@@ -282,6 +289,8 @@ function buildServer(org: string, store: Store, cache: ModelCache, role: Role) {
         return text(flowOutline(m, a.key, a.max_depth));
       case 'strataview_find_data_usage':
         return text(dataUsage(m, a));
+      case 'strataview_list_tables':
+        return text(tableRows(m, a));
     }
     return text({ error: `unknown tool ${req.params.name}` });
   });

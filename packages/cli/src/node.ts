@@ -14,7 +14,7 @@
  *  - validation: joi / zod / celebrate / express-validator / ajv usage
  */
 import path from 'node:path';
-import { Ctx, parserFor, read, walkFiles, exists, joinPath, normPath, type Node, type Citation } from './common.ts';
+import { Ctx, underCall, conditionField, parserFor, read, walkFiles, exists, joinPath, normPath, type Node, type Citation } from './common.ts';
 import type { Fact } from './infra.ts';
 import type { Reach } from '@strataview/schema';
 
@@ -173,7 +173,7 @@ export async function scanNode(ctx: Ctx, javaDirs: Set<string>) {
           const ds = storeFor(s.engine);
           if (s.container && !ds.containers.some((c: any) => c.name === s.container))
             ds.containers.push({ name: s.container, kind: s.engine === 'MongoDB' ? 'collection' : s.engine === 'Redis' ? 'key_pattern' : 'table', schema_source: 'inferred_from_code', fields: s.fields ?? [], citations: [s.citation] });
-          exec.push({ step_order: order++, step_type: 'DB_Query', target_type: 'datastore', target_ref: `${ds.key}#${s.container}`, operation: s.op, summary: s.summary, citation: s.citation });
+          exec.push({ step_order: order++, step_type: 'DB_Query', target_type: 'datastore', target_ref: `${ds.key}#${s.container}`, operation: s.op, summary: s.summary, citation: s.citation, ...conditionField(s.citation) });
           if (!ds.access.some((a: any) => a.endpoint === key && a.container === s.container && a.operation === s.op)) ds.access.push({ endpoint: key, container: s.container, operation: s.op });
         } else {
           const ck = `${s.citation.file_path}:${s.citation.line_start}@${key}`;
@@ -181,7 +181,7 @@ export async function scanNode(ctx: Ctx, javaDirs: Set<string>) {
           seenCall.add(ck);
           const call: any = { key: ck, service: svc, source_endpoint: key, step_order: order, protocol: s.protocol, method: s.method, url_template: s.url, topic: s.topic, is_async: s.kind === 'publish' || undefined, auth: { identity_propagation: s.forwardsAuth ? 'forwarded_user_token' : 'Unknown', source: 'parser' }, request_fields: s.fields ?? [], citations: [s.citation] };
           out.outbound_calls.push(call);
-          exec.push({ step_order: order++, step_type: s.kind === 'publish' ? 'Publish_Event' : 'Outbound_Call', target_type: 'outbound_call', target_ref: ck, summary: s.summary, citation: s.citation });
+          exec.push({ step_order: order++, step_type: s.kind === 'publish' ? 'Publish_Event' : 'Outbound_Call', target_type: 'outbound_call', target_ref: ck, summary: s.summary, citation: s.citation, ...conditionField(s.citation) });
         }
       }
       return exec;
@@ -551,7 +551,7 @@ export async function scanNode(ctx: Ctx, javaDirs: Set<string>) {
           if (f) target = { node: f, mod };
         }
       }
-      if (target) walkHandler(target.node, target.mod, epKey, steps, fields, signals, visiting, depth + 1);
+      if (target) underCall(call, () => walkHandler(target.node, target.mod, epKey, steps, fields, signals, visiting, depth + 1));
     }
     visiting.delete(sig);
   }

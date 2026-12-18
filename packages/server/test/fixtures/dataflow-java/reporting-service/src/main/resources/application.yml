@@ -1,0 +1,6 @@
+spring:
+  application:
+    name: reporting-service
+  data:
+    cassandra:
+      keyspace-name: profiles

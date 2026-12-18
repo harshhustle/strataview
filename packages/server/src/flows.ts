@@ -8,6 +8,7 @@
  */
 import type { Model } from './model.ts';
 import { sensitiveFields } from './model.ts';
+import { tableOf, isRead } from './tables.ts';
 
 export interface Hop {
   id: string;
@@ -36,6 +37,24 @@ export interface Hop {
   request_fields: any[];
   response_fields: any[];
   warnings: string[];
+  /** Kinds of work the target does (crypto, auth, notification…). */
+  categories?: string[];
+  /** The step runs only when these hold (a header, feature flag, config value or request field). */
+  condition?: Condition[];
+  /** Data stores: other endpoints that read what this step writes (or write what it reads), through the same table. */
+  handoff?: { direction: 'read_by' | 'written_by'; service: string; endpoint: string; operation: string }[];
+  /** Crypto steps earlier on this path that may have protected the data this hop carries. */
+  protected_by?: Protector[];
+}
+export interface Condition { kind: string; name: string | null; text: string; negated: boolean; label: string }
+interface Protector { hop: string; label: string; condition?: Condition[] }
+/** One sensitive field and its state at every hop that carries or stores it. */
+export interface FieldTrail {
+  field: string;
+  sensitivity: string;
+  steps: { hop: string; service: string; title: string; carried: 'request' | 'stored' | 'response'; state: 'protected' | 'likely_protected' | 'conditional' | 'cleartext'; via: string | null; to_crypto?: boolean }[];
+  /** Worst state where the field leaves the entry service: stored or sent on. */
+  verdict: 'protected' | 'likely_protected' | 'conditional' | 'cleartext';
 }
 /** Upstream connection: `from` calls (or leads to) `to`. Downstream hops use `parent` instead. */
 export interface FlowLink { from: string; to: string; edge_key?: string }
@@ -47,6 +66,8 @@ export interface Flow {
   hops: Hop[];
   links: FlowLink[];
   summary: { hops: number; services: number; datastores: number; max_depth: number; warnings: number; upstream: number; origins: number };
+  /** Each sensitive field along the downstream path: cleartext or protected at every hop. */
+  data_protection: FieldTrail[];
 }
 
 const fmtAuthz = (a: any) => (a ? `${a.model}${a.rules?.length ? `: ${a.rules.slice(0, 2).join('; ')}` : ''}` : 'Unknown');
@@ -56,7 +77,7 @@ const NO_PASSPORT = { transport: '—', authn: '—', identity: '—', authz: '�
 export function buildFlow(m: Model, entryKey: string, maxDepth = 10, opts: { upstream?: boolean } = {}): Flow {
   const hops: Hop[] = [];
   const entry = m.endpoints.get(entryKey);
-  if (!entry) return { entry: entryKey, entry_id: '', hops, links: [], summary: { hops: 0, services: 0, datastores: 0, max_depth: 0, warnings: 0, upstream: 0, origins: 0 } };
+  if (!entry) return { entry: entryKey, entry_id: '', hops, links: [], summary: { hops: 0, services: 0, datastores: 0, max_depth: 0, warnings: 0, upstream: 0, origins: 0 }, data_protection: [] };
   let n = 0;
   const onPath = new Set<string>();
 
@@ -94,30 +115,35 @@ export function buildFlow(m: Model, entryKey: string, maxDepth = 10, opts: { ups
       request_fields: d.request_schema ?? [],
       response_fields: d.response_schema ?? [],
       warnings,
+      ...(ep.categories?.length ? { categories: ep.categories } : {}),
+      ...(edge?.condition?.length ? { condition: edge.condition } : {}),
     };
   };
 
-  const walk = (key: string, hop: Hop, depth: number) => {
+  const walk = (key: string, hop: Hop, depth: number, inherited: Protector[]) => {
     if (depth >= maxDepth) return;
     const ep = m.endpoints.get(key)!;
     const out = m.edgesByEndpoint.get(key) ?? [];
     const byCall = new Map<string, any[]>();
     for (const e of out) byCall.set(e.call_key, [...(byCall.get(e.call_key) ?? []), e]);
-    type Step = { order: number; kind: 'call' | 'db'; ref: string; op?: string };
+    type Step = { order: number; kind: 'call' | 'db'; ref: string; op?: string; condition?: Condition[] };
     const steps: Step[] = [];
     const usedCalls = new Set<string>();
     for (const s of ep.data.execution_steps ?? []) {
       if ((s.target_type === 'outbound_call' || s.step_type === 'Outbound_Call' || s.step_type === 'Publish_Event') && s.target_ref) {
-        steps.push({ order: s.step_order, kind: 'call', ref: s.target_ref });
+        steps.push({ order: s.step_order, kind: 'call', ref: s.target_ref, condition: s.condition });
         usedCalls.add(s.target_ref);
       } else if ((s.target_type === 'datastore' || s.step_type === 'DB_Query') && s.target_ref)
-        steps.push({ order: s.step_order, kind: 'db', ref: s.target_ref, op: s.operation ?? undefined });
+        steps.push({ order: s.step_order, kind: 'db', ref: s.target_ref, op: s.operation ?? undefined, condition: s.condition });
     }
     for (const [ck, es] of byCall) if (!usedCalls.has(ck)) steps.push({ order: es[0].step_order ?? 999, kind: 'call', ref: ck });
     if (!steps.some((s) => s.kind === 'db'))
       for (const ds of m.datastores.values())
         for (const a of ds.access ?? []) if (a.endpoint === key) steps.push({ order: 900, kind: 'db', ref: `${ds.key}#${a.container}`, op: a.operation });
     steps.sort((a, b) => a.order - b.order);
+    // Crypto that protects data: inherited from callers, this endpoint's own, then each crypto call as it happens.
+    const prot: Protector[] = [...inherited];
+    if (ep.crypto_local) prot.push({ hop: hop.id, label: `crypto in ${ep.service} ${ep.data.method} ${ep.data.path}`, ...(hop.condition ? { condition: hop.condition } : {}) });
 
     for (const s of steps) {
       if (s.kind === 'db') {
@@ -139,16 +165,24 @@ export function buildFlow(m: Model, entryKey: string, maxDepth = 10, opts: { ups
             at_rest: `${ds.encryption_at_rest?.enabled ? 'Encrypted' : 'Not recorded'}${enc.length ? `; field-encrypted: ${enc.join(', ')}` : ''}`,
           },
           request_fields: [], response_fields: cont?.fields ?? [],
-          warnings: sens.filter((f: any) => !f.encryption?.is_encrypted).length
-            ? [`Stores ${sens.filter((f: any) => !f.encryption?.is_encrypted).map((f: any) => `${f.name} (${f.sensitivity})`).join(', ')} without field-level encryption`]
+          warnings: sens.filter((f: any) => !f.encryption?.is_encrypted).length && !isRead(s.op)
+            ? [storeWarning(sens.filter((f: any) => !f.encryption?.is_encrypted), prot)]
             : [],
+          ...(s.condition?.length ? { condition: s.condition } : {}),
+          ...(prot.length ? { protected_by: [...prot] } : {}),
+          ...handoff(dsKey, container, key, s.op),
         });
         continue;
       }
+      const before = [...prot];
       for (const e of byCall.get(s.ref) ?? []) {
+        const cond = e.condition ?? s.condition;
+        if (e.categories?.includes('crypto')) prot.push({ hop: `h${n}`, label: `${e.to_service ?? e.external_name ?? '?'} ${`${e.method ?? ''} ${e.path ?? ''}`.trim() || e.protocol}`, ...(cond?.length ? { condition: cond } : {}) });
         if (e.to_endpoint) {
           const child = epHop(e.to_endpoint, hop, depth + 1, e, s.order);
           child.request_fields = m.calls.get(e.call_key)?.request_fields?.length ? m.calls.get(e.call_key).request_fields : child.request_fields;
+          if (cond?.length) child.condition = cond;
+          if (before.length) child.protected_by = before;
           hops.push(child);
           if (onPath.has(e.to_endpoint)) {
             child.repeat = true;
@@ -156,7 +190,7 @@ export function buildFlow(m: Model, entryKey: string, maxDepth = 10, opts: { ups
             continue;
           }
           onPath.add(e.to_endpoint);
-          walk(e.to_endpoint, child, depth + 1);
+          walk(e.to_endpoint, child, depth + 1, before);
           onPath.delete(e.to_endpoint);
         } else {
           const kind = e.status === 'external' ? 'external' : e.status === 'service_only' ? 'service' : 'unresolved';
@@ -166,6 +200,9 @@ export function buildFlow(m: Model, entryKey: string, maxDepth = 10, opts: { ups
             passport: { transport: e.tls === true ? 'TLS' : e.tls === false ? 'Plain HTTP' : 'Unknown', authn: 'Unknown', identity: e.auth?.identity_propagation ?? 'Unknown', authz: 'Unknown', validation: 'Unknown', at_rest: '—' },
             request_fields: m.calls.get(e.call_key)?.request_fields ?? [], response_fields: m.calls.get(e.call_key)?.response_fields ?? [],
             warnings: [kind === 'unresolved' ? `Unresolved call: ${e.resolution.at(-1)}` : kind === 'service' ? 'Target endpoint not identified' : `External service ${e.external_name}`],
+            ...(e.categories?.length ? { categories: e.categories } : {}),
+            ...(cond?.length ? { condition: cond } : {}),
+            ...(before.length ? { protected_by: before } : {}),
           });
         }
       }
@@ -177,7 +214,7 @@ export function buildFlow(m: Model, entryKey: string, maxDepth = 10, opts: { ups
   const root = epHop(entryKey, null, 0, entry.visibility !== 'Public_Internet' && inbound.length === 1 ? inbound[0] : null, null);
   hops.push(root);
   onPath.add(entryKey);
-  walk(entryKey, root, 0);
+  walk(entryKey, root, 0, []);
   const { up, links } = opts.upstream ? upstream(m, entryKey, root, epHop) : { up: [], links: [] };
   const all = [...up, ...hops];
   return {
@@ -194,7 +231,70 @@ export function buildFlow(m: Model, entryKey: string, maxDepth = 10, opts: { ups
       upstream: up.length,
       origins: up.filter((h) => h.kind === 'origin').length,
     },
+    data_protection: fieldTrails(hops),
   };
+
+  /** Other endpoints that pick up what this step writes through the same table (or wrote what it reads). */
+  function handoff(dsKey: string, container: string, self: string, op?: string): Pick<Hop, 'handoff'> {
+    const t = tableOf(m, dsKey, container);
+    if (!t) return {};
+    const read = isRead(op);
+    const other = (read ? t.writers : t.readers).filter((u) => u.endpoint !== self);
+    if (!other.length) return {};
+    return { handoff: other.slice(0, 20).map((u) => ({ direction: read ? 'written_by' : 'read_by', service: u.service, endpoint: u.endpoint, operation: u.operation })) };
+  }
+}
+
+const condText = (c?: Condition[]) => (c ?? []).map((x) => x.label).join(' and ');
+
+function storeWarning(fields: any[], prot: Protector[]): string {
+  const list = fields.map((f: any) => `${f.name} (${f.sensitivity})`).join(', ');
+  if (!prot.length) return `Stores ${list} without field-level encryption`;
+  const always = prot.find((p) => !p.condition?.length);
+  if (always) return `Stores ${list} with no field-level encryption recorded; ${always.label} runs earlier and may protect it (not proven)`;
+  return `Stores ${list}; it is protected ${prot.map((p) => `${condText(p.condition)} (${p.label})`).join(' or ')}. Otherwise it is stored in cleartext`;
+}
+
+/** Variants of a field name that hold a protected form: encryptedEmail, email_hash, cardToken, maskedPan… */
+const PROTECTED_NAME = /encrypt|cipher|hash|digest|token(?!s?_?(type|expir))|masked|redact|hmac|_enc$|^enc_|enc[A-Z]|secure/i;
+const STATE_RANK = { protected: 0, likely_protected: 1, conditional: 2, cleartext: 3 } as const;
+
+function fieldTrails(hops: Hop[]): FieldTrail[] {
+  const trails = new Map<string, FieldTrail>();
+  const visit = (h: Hop, fields: any[] | undefined, carried: FieldTrail['steps'][number]['carried'], prefix = '') => {
+    for (const f of fields ?? []) {
+      if (f.children?.length) visit(h, f.children, carried, prefix ? `${prefix}.${f.name}` : f.name);
+      if (!['PII', 'PCI', 'Secret'].includes(f.sensitivity)) continue;
+      const id = String(f.name).replace(/[_\-]/g, '').toLowerCase();
+      let state: FieldTrail['verdict'] = 'cleartext';
+      let via: string | null = null;
+      if (f.encryption?.is_encrypted || f.protected === true || PROTECTED_NAME.test(f.name)) {
+        state = 'protected';
+        via = f.encryption?.is_encrypted ? `field-level encryption${f.encryption.algorithm ? ` (${f.encryption.algorithm})` : ''}` : 'stored or sent in a protected form';
+      } else if (h.categories?.includes('crypto')) {
+        via = 'sent to a crypto service to be protected';
+      } else if (h.protected_by?.length) {
+        const always = h.protected_by.find((p) => !p.condition?.length);
+        state = always ? 'likely_protected' : 'conditional';
+        via = always ? always.label : h.protected_by.map((p) => `${condText(p.condition)} (${p.label})`).join(' or ');
+      }
+      const t = trails.get(id) ?? trails.set(id, { field: f.name, sensitivity: f.sensitivity, steps: [], verdict: 'protected' }).get(id)!;
+      if (!t.steps.some((s) => s.hop === h.id && s.carried === carried)) t.steps.push({ hop: h.id, service: h.service, title: h.title, carried, state, via, ...(state === 'cleartext' && h.categories?.includes('crypto') ? { to_crypto: true } : {}) });
+    }
+  };
+  for (const h of hops) {
+    if (h.upstream || h.kind === 'origin') continue;
+    if (h.kind === 'datastore') { if (!isRead(h.operation)) visit(h, h.response_fields, 'stored'); }
+    else visit(h, h.request_fields, 'request');
+  }
+  for (const t of trails.values()) {
+    // The entry receiving cleartext from its caller is expected; judge where the field goes next.
+    // Cleartext sent to a crypto service is how it gets protected, not a leak.
+    const onward = t.steps.filter((s) => s.hop !== hops[0]?.id && !s.to_crypto);
+    const judged = onward.length ? onward : t.steps;
+    t.verdict = judged.reduce<FieldTrail['verdict']>((w, s) => (STATE_RANK[s.state] > STATE_RANK[w] ? s.state : w), 'protected');
+  }
+  return [...trails.values()].sort((a, b) => STATE_RANK[b.verdict] - STATE_RANK[a.verdict] || a.field.localeCompare(b.field));
 }
 
 const UP_MAX_HOPS = 40;
@@ -336,11 +436,14 @@ export function flowDossier(m: Model, flow: Flow): string {
     '',
     '| # | Depth | Kind | Service | Operation | Transport | AuthN | Identity | AuthZ | Validation | At rest |',
     '|---|---|---|---|---|---|---|---|---|---|---|',
-    ...flow.hops.map((h, i) => `| ${i + 1} | ${h.depth} | ${h.kind} | ${h.service} | ${h.title.replace(/\|/g, '\\|')} | ${h.passport.transport} | ${h.passport.authn} | ${h.passport.identity} | ${h.passport.authz.replace(/\|/g, '\\|')} | ${h.passport.validation} | ${h.passport.at_rest} |`),
+    ...flow.hops.map((h, i) => `| ${i + 1} | ${h.depth} | ${h.kind} | ${h.service}${h.categories?.length ? ` [${h.categories.join(', ')}]` : ''} | ${h.title.replace(/\|/g, '\\|')}${h.condition?.length ? ` _(${condText(h.condition).replace(/\|/g, '\\|')})_` : ''} | ${h.passport.transport} | ${h.passport.authn} | ${h.passport.identity} | ${h.passport.authz.replace(/\|/g, '\\|')} | ${h.passport.validation} | ${h.passport.at_rest} |`),
     '',
     '## Data carried',
     '',
     ...flow.hops.flatMap((h, i) => [`### ${i + 1}. ${h.service} — ${h.title}`, '', `- Request: ${fieldList(h.request_fields)}`, `- Response / stored: ${fieldList(h.response_fields)}`, ...h.warnings.map((w) => `- ⚠️ ${w}`), '']),
+    ...protectionSection(flow),
+    ...conditionSection(flow),
+    ...handoffSection(flow),
     '## Findings on this flow',
     '',
     ...(findings.length
@@ -349,4 +452,38 @@ export function flowDossier(m: Model, flow: Flow): string {
     '',
   ];
   return lines.join('\n');
+}
+
+const STATE_LABEL = { protected: 'protected', likely_protected: 'likely protected', conditional: 'conditional', cleartext: 'cleartext' } as const;
+
+function protectionSection(flow: Flow): string[] {
+  if (!flow.data_protection.length) return [];
+  const num = new Map(flow.hops.map((h, i) => [h.id, i + 1]));
+  return [
+    '## Data protection',
+    '',
+    'Each sensitive field, at every hop that carries or stores it. _Likely protected_: a crypto step runs earlier on the path, but the scanner cannot prove the field passes through it. _Conditional_: the protection runs only when a header, flag or setting says so.',
+    '',
+    '| Field | Sensitivity | Verdict | Hops |',
+    '|---|---|---|---|',
+    ...flow.data_protection.map((t) => `| ${t.field} | ${t.sensitivity} | ${t.verdict === 'cleartext' || t.verdict === 'conditional' ? `**${STATE_LABEL[t.verdict]}**` : STATE_LABEL[t.verdict]} | ${t.steps.map((s) => `#${num.get(s.hop)} ${s.carried} ${STATE_LABEL[s.state]}${s.via ? ` (${s.via})` : ''}`).join('; ').replace(/\|/g, '\\|')} |`),
+    '',
+  ];
+}
+
+function conditionSection(flow: Flow): string[] {
+  const hs = flow.hops.map((h, i) => [h, i + 1] as const).filter(([h]) => h.condition?.length);
+  if (!hs.length) return [];
+  return ['## Conditional steps', '', ...hs.map(([h, i]) => `- #${i} ${h.service} — ${h.title}: ${h.condition!.map((c) => `${c.label} (\`${c.text}\`)`).join(' and ')}`), ''];
+}
+
+function handoffSection(flow: Flow): string[] {
+  const hs = flow.hops.map((h, i) => [h, i + 1] as const).filter(([h]) => h.handoff?.length);
+  if (!hs.length) return [];
+  return [
+    '## Data handed off through tables',
+    '',
+    ...hs.map(([h, i]) => `- #${i} ${h.title} is ${h.handoff![0].direction === 'read_by' ? 'read by' : 'written by'} ${h.handoff!.map((x) => `${x.endpoint} (${x.operation})`).join(', ')}`),
+    '',
+  ];
 }

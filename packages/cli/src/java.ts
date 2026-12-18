@@ -14,7 +14,7 @@
  */
 import path from 'node:path';
 import YAML from 'yaml';
-import { Ctx, parserFor, read, walkFiles, exists, unwrapType, genericArgs, flatten, parseProperties, springPlaceholders, literalOrDefault, joinPath, normPath, type Node, type Citation } from './common.ts';
+import { Ctx, underCall, conditionField, parserFor, read, walkFiles, exists, unwrapType, genericArgs, flatten, parseProperties, springPlaceholders, literalOrDefault, joinPath, normPath, type Node, type Citation } from './common.ts';
 import type { Fact } from './infra.ts';
 import type { Reach } from '@strataview/schema';
 
@@ -835,7 +835,7 @@ export async function scanJava(ctx: Ctx): Promise<JavaScanResult | null> {
         targets = recvClass.kind === 'interface' ? (implsOf.get(recvClass.name) ?? []).flatMap((c) => methodsOf(c, name)) : methodsOf(recvClass, name);
         if (!targets.length) targets = methodsOf(recvClass, name);
       }
-      for (const t of targets.filter((t) => t.params.length === args.length || targets.length === 1).slice(0, 2)) collectSteps(cx, t, epKey, steps, visiting, depth + 1);
+      for (const t of targets.filter((t) => t.params.length === args.length || targets.length === 1).slice(0, 2)) underCall(inv, () => collectSteps(cx, t, epKey, steps, visiting, depth + 1));
     }
     // Method references (service::handle) handed to stream functions, executors or callbacks.
     if (!shallow)
@@ -849,7 +849,7 @@ export async function scanJava(ctx: Ctx): Promise<JavaScanResult | null> {
         }
         if (!recv) continue;
         const targets = recv.kind === 'interface' ? (implsOf.get(recv.name) ?? []).flatMap((c) => methodsOf(c, name)) : methodsOf(recv, name);
-        for (const t of targets.slice(0, 2)) collectSteps(cx, t, epKey, steps, visiting, depth + 1);
+        for (const t of targets.slice(0, 2)) underCall(ref, () => collectSteps(cx, t, epKey, steps, visiting, depth + 1));
       }
     visiting.delete(sig);
   }
@@ -1064,14 +1064,14 @@ export async function scanJava(ctx: Ctx): Promise<JavaScanResult | null> {
     const seenCall = new Set<string>();
     for (const s of steps) {
       if (s.kind === 'db') {
-        exec.push({ step_order: order++, step_type: 'DB_Query', target_type: 'datastore', target_ref: `${s.datastore}#${s.container}`, operation: s.op, summary: s.summary, citation: s.citation });
+        exec.push({ step_order: order++, step_type: 'DB_Query', target_type: 'datastore', target_ref: `${s.datastore}#${s.container}`, operation: s.op, summary: s.summary, citation: s.citation, ...conditionField(s.citation) });
         const ds = cx.stores.get(s.datastore);
         if (ds && !ds.access.some((a: any) => a.endpoint === key && a.container === s.container && a.operation === s.op)) ds.access.push({ endpoint: key, container: s.container, operation: s.op });
       } else {
         if (seenCall.has(s.call.key)) continue;
         seenCall.add(s.call.key);
         s.call.step_order = order;
-        exec.push({ step_order: order++, step_type: s.kind === 'publish' ? 'Publish_Event' : 'Outbound_Call', target_type: 'outbound_call', target_ref: s.call.key, summary: s.summary, citation: s.call.citations[0] });
+        exec.push({ step_order: order++, step_type: s.kind === 'publish' ? 'Publish_Event' : 'Outbound_Call', target_type: 'outbound_call', target_ref: s.call.key, summary: s.summary, citation: s.call.citations[0], ...conditionField(s.call.citations[0]) });
         cx.result.outbound_calls.push(s.call);
       }
     }

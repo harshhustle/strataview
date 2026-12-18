@@ -34,6 +34,8 @@ export interface Ctx {
   asset?: any;
   reasons?: string[];
   exposed?: boolean;
+  trails?: any[];
+  conditions?: string[];
 }
 
 const unknown = (x: any) => x == null || x === 'Unknown';
@@ -514,6 +516,17 @@ export function explain(m: Model, rule: string, ctx: Ctx, generic: string): { co
     case 'R20':
     case 'R21': {
       conf = explainCrypto(m, rule, ctx, ex, st);
+      break;
+    }
+    case 'R22': {
+      const ts = ctx.trails ?? [];
+      ex.facts = [
+        { text: `The crypto step runs ${list((ctx.conditions ?? []).map(code), 3)}.` },
+        ...ts.slice(0, 6).map((t: any) => ({ text: `${code(t.field)} (${t.sensitivity}): ${t.steps.filter((s: any) => s.state === 'conditional').map((s: any) => `${s.carried === 'stored' ? 'stored by' : 'sent to'} ${s.service} ${s.title}`).join('; ')}` })),
+      ];
+      ex.path = [ep!.service, op];
+      ex.scenario = `A request without the header or flag (or with it switched off) skips the protection, and ${list(ts.map((t: any) => code(t.field)), 4)} ${ts.some((t: any) => t.steps.some((s: any) => s.carried === 'stored')) ? 'end up stored' : 'travel on'} in cleartext. Callers decide whether the data is protected.`;
+      conf = { confidence: 'scanner', reason: 'The condition and the crypto call come from the code; that the field passes through the crypto call is inferred from the order of steps.' };
       break;
     }
     case 'R14': {

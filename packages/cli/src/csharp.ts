@@ -22,7 +22,7 @@
  *    ConnectionMultiplexer
  */
 import path from 'node:path';
-import { Ctx, parserFor, read, walkFiles, exists, joinPath, normPath, type Node } from './common.ts';
+import { Ctx, underCall, parserFor, read, walkFiles, exists, joinPath, normPath, type Node } from './common.ts';
 import { Stores, Reacher, emitSteps, constantFacts, unresolvedTopic, authOf, validationOf, engineOf, routePath, newSignals, SQL_RE, type Step, type AuthSignals } from './pack.ts';
 
 const VERB_ATTR: Record<string, string> = { HttpGet: 'GET', HttpPost: 'POST', HttpPut: 'PUT', HttpDelete: 'DELETE', HttpPatch: 'PATCH', HttpHead: 'HEAD', HttpOptions: 'OPTIONS' };
@@ -759,7 +759,7 @@ export async function scanCSharp(ctx: Ctx, taken: Set<string>) {
         }
         // Recurse
         const target = resolveCallee(inv);
-        if (target) walk(target.node, target.cls, epKey, steps, fields, signals, visiting, depth + 1);
+        if (target) underCall(inv, () => walk(target.node, target.cls, epKey, steps, fields, signals, visiting, depth + 1));
       }
       visiting.delete(sig);
     }

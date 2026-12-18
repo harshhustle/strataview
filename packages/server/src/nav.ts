@@ -188,7 +188,7 @@ export function flowOutline(m: Model, key: string, maxDepth = 10) {
     entry: key,
     summary: f.summary,
     checkouts: checkouts(m, f.hops.map((h) => h.service)),
-    columns: ['#', 'parent', 'depth', 'kind', 'service', 'operation', 'location'],
+    columns: ['#', 'parent', 'depth', 'kind', 'service', 'operation', 'location', 'notes'],
     hops: f.hops.map((h, i) => [
       i,
       h.parent ? idx.get(h.parent) ?? null : null,
@@ -201,8 +201,19 @@ export function flowOutline(m: Model, key: string, maxDepth = 10) {
         : h.datastore_key
           ? loc(m.datastores.get(h.datastore_key)?.containers?.find((c: any) => c.name === h.container)?.citations?.[0]) ?? loc(m.datastores.get(h.datastore_key)?.citations?.[0])
           : null,
+      notes(h),
     ]),
+    data_protection: f.data_protection.map((t) => ({ field: t.field, sensitivity: t.sensitivity, verdict: t.verdict, steps: t.steps.map((s) => `#${idx.get(s.hop)} ${s.carried} ${s.state}${s.via ? ` via ${s.via}` : ''}`) })),
   };
+}
+
+/** Categories, conditions and table handoffs of a hop in one short string (null when it has none). */
+function notes(h: any): string | null {
+  const n: string[] = [];
+  if (h.categories?.length) n.push(`[${h.categories.join(', ')}]`);
+  if (h.condition?.length) n.push(h.condition.map((c: any) => c.label).join(' and '));
+  if (h.handoff?.length) n.push(`${h.handoff[0].direction === 'read_by' ? 'read by' : 'written by'} ${h.handoff.slice(0, 4).map((x: any) => x.endpoint).join(', ')}${h.handoff.length > 4 ? '…' : ''}`);
+  return n.length ? n.join('; ') : null;
 }
 
 /**

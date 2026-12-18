@@ -34,6 +34,10 @@ export interface Edge {
   auth: any;
   highest_sensitivity: string | null;
   citations: any[];
+  /** Kinds of work the target does (crypto, auth…); set by categorize after linking. */
+  categories?: string[];
+  /** Runs only when a header, flag, config value or request field says so (from the call's citation). */
+  condition?: any[];
 }
 
 const PUBLISH = /Produce|Publish/i;

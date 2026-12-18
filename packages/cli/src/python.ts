@@ -17,7 +17,7 @@
  *  - validation: Pydantic, marshmallow, DRF serializers, Django forms, WTForms, jsonschema
  */
 import path from 'node:path';
-import { Ctx, parserFor, read, walkFiles, exists, joinPath, normPath, HTTP_VERBS, type Node } from './common.ts';
+import { Ctx, underCall, parserFor, read, walkFiles, exists, joinPath, normPath, HTTP_VERBS, type Node } from './common.ts';
 import { Stores, Reacher, emitSteps, constantFacts, unresolvedTopic, authOf, validationOf, engineOf, routePath, newSignals, SQL_RE, AUTH_NAME, type Step, type AuthSignals } from './pack.ts';
 
 const MANIFESTS = /^(requirements[\w.-]*\.txt|pyproject\.toml|Pipfile|setup\.py|setup\.cfg|manage\.py)$/;
@@ -1132,7 +1132,7 @@ export async function scanPython(ctx: Ctx, taken: Set<string>) {
           const meth = c ? methodOf(c, attr) : null;
           if (meth) target = { node: meth.node, mod: modOf(meth.cls), cls: c };
         }
-        if (target) walk(target.node, target.mod, target.cls, epKey, steps, fields, signals, visiting, depth + 1);
+        if (target) underCall(call, () => walk(target.node, target.mod, target.cls, epKey, steps, fields, signals, visiting, depth + 1));
       }
       visiting.delete(sig);
     }

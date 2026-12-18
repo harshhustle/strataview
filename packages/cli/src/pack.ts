@@ -3,7 +3,7 @@
  * chain collected into execution steps and outbound calls, auth summaries, and the call-chain reach record that
  * binds crypto uses to endpoints.
  */
-import type { Ctx, Node, Citation } from './common.ts';
+import { conditionField, type Ctx, type Node, type Citation } from './common.ts';
 import type { Reach } from '@strataview/schema';
 
 export const SQL_RE = /\b(select\b[\s\S]*?\bfrom|insert\s+into|update|delete\s+from)\s+[`"\[]?([\w.]+)[`"\]]?/i;
@@ -90,7 +90,7 @@ export function emitSteps(svc: string, epKey: string, steps: Step[], stores: Sto
       const sk = `db:${s.citation.file_path}:${s.citation.line_start}`;
       if (seen.has(sk)) continue;
       seen.add(sk);
-      exec.push({ step_order: order++, step_type: 'DB_Query', target_type: 'datastore', target_ref: `${ds.key}#${container ?? ''}`, operation: s.op, summary: s.summary, citation: s.citation });
+      exec.push({ step_order: order++, step_type: 'DB_Query', target_type: 'datastore', target_ref: `${ds.key}#${container ?? ''}`, operation: s.op, summary: s.summary, citation: s.citation, ...conditionField(s.citation) });
       if (container && !ds.access.some((a: any) => a.endpoint === epKey && a.container === container && a.operation === s.op)) ds.access.push({ endpoint: epKey, container, operation: s.op });
     } else {
       const ck = `${s.citation.file_path}:${s.citation.line_start}@${epKey}`;
@@ -98,9 +98,9 @@ export function emitSteps(svc: string, epKey: string, steps: Step[], stores: Sto
       seen.add(ck);
       calls.push({
         key: ck, service: svc, source_endpoint: epKey, step_order: order, protocol: s.protocol, method: s.method, url_template: s.url, topic: s.topic, is_async: s.kind === 'publish' || undefined,
-        auth: { identity_propagation: s.forwardsAuth ? 'forwarded_user_token' : 'Unknown', source: 'parser' }, request_fields: s.fields ?? [], citations: [s.citation],
+        auth: { identity_propagation: s.forwardsAuth ? 'forwarded_user_token' : 'Unknown', source: 'parser' }, request_fields: s.fields ?? [], citations: [s.citation], ...conditionField(s.citation),
       });
-      exec.push({ step_order: order++, step_type: s.kind === 'publish' ? 'Publish_Event' : 'Outbound_Call', target_type: 'outbound_call', target_ref: ck, summary: s.summary, citation: s.citation });
+      exec.push({ step_order: order++, step_type: s.kind === 'publish' ? 'Publish_Event' : 'Outbound_Call', target_type: 'outbound_call', target_ref: ck, summary: s.summary, citation: s.citation, ...conditionField(s.citation) });
     }
   }
   return exec;
