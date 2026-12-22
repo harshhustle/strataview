@@ -156,6 +156,47 @@ const MIGRATIONS = [
      created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
      PRIMARY KEY (org_id, kind, key, pointer)
    )`,
+  // Threat model: a person's decision per threat (keyed by the stable threat id), threats people or agents added,
+  // and signed-off snapshots. status_then is the computed status at decision time, to notice when it changes.
+  `CREATE TABLE IF NOT EXISTS threat_decisions (
+     org_id TEXT NOT NULL REFERENCES orgs(id),
+     threat_id TEXT NOT NULL,
+     status TEXT NOT NULL,
+     rationale TEXT NOT NULL,
+     owner TEXT,
+     due TEXT,
+     status_then TEXT NOT NULL,
+     decided_by TEXT NOT NULL,
+     decided_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+     PRIMARY KEY (org_id, threat_id)
+   )`,
+  `CREATE TABLE IF NOT EXISTS custom_threats (
+     id SERIAL PRIMARY KEY,
+     org_id TEXT NOT NULL REFERENCES orgs(id),
+     target_kind TEXT NOT NULL,
+     target_key TEXT NOT NULL,
+     stride TEXT NOT NULL,
+     title TEXT NOT NULL,
+     threat TEXT NOT NULL,
+     mitigation TEXT NOT NULL,
+     severity TEXT NOT NULL,
+     citations JSONB NOT NULL DEFAULT '[]',
+     source TEXT NOT NULL,
+     confirmed BOOLEAN NOT NULL,
+     created_by TEXT NOT NULL,
+     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+   )`,
+  `CREATE TABLE IF NOT EXISTS threat_signoffs (
+     id SERIAL PRIMARY KEY,
+     org_id TEXT NOT NULL REFERENCES orgs(id),
+     scope TEXT NOT NULL,
+     key TEXT NOT NULL,
+     reviewer TEXT NOT NULL,
+     note TEXT,
+     snapshot JSONB NOT NULL,
+     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+   )`,
+  `CREATE INDEX IF NOT EXISTS threat_signoffs_scope ON threat_signoffs(org_id, scope, key)`,
 ];
 
 export async function openDb(): Promise<Db> {

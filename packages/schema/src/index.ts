@@ -98,6 +98,16 @@ export const Coverage = Open({
   notes: OptStr,
 });
 
+/** A control that works for the whole service. detected false: someone checked and there is none; "Unknown": not found. */
+export const ServiceControl = Open({
+  detected: Type.Union([Type.Boolean(), Type.Null(), Type.Literal('Unknown')]),
+  coverage: OptStr, // all | some | Unknown: every public endpoint (rate limiting) or every sensitive change (audit logging)
+  library: OptStr,
+  source: Type.Optional(Source),
+  notes: OptStr,
+  citations: Cites,
+});
+
 export const Service = Open({
   name: Str,
   repo: OptStr,
@@ -119,6 +129,8 @@ export const Service = Open({
   secret_management: Type.Optional(
     Type.Array(Open({ secret_type: Str, provider: Str, has_literal_default: OptBool, name: OptStr, citations: Cites })),
   ),
+  rate_limiting: Type.Optional(ServiceControl), // incoming requests per caller
+  audit_logging: Type.Optional(ServiceControl), // who changed what
   coverage: Type.Optional(Coverage),
   citations: Cites,
 });

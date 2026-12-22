@@ -19,6 +19,8 @@ import { cryptoGaps } from './cbom.ts';
 import { TIERS } from '@strataview/schema';
 import { findEndpoints, endpointContext, flowOutline, dataUsage, checkout } from './nav.ts';
 import { tableRows } from './tables.ts';
+import { ThreatReview } from './threat-review.ts';
+import { STRIDE } from './threats.ts';
 
 const strip = (s: any): any => JSON.parse(JSON.stringify(s, (k, v) => (k === 'additionalProperties' || k === '$id' ? undefined : v)));
 
@@ -144,6 +146,37 @@ const TOOLS = [
       'Navigation: who writes and who reads each table (collection, key pattern) across services, with the sensitive fields recorded on it. shared_only lists tables touched by more than one service: data handed from one flow to another through a database. Use it to follow a write path to its read path.',
     inputSchema: { type: 'object', properties: { container: { type: 'string' }, service: { type: 'string' }, engine: { type: 'string' }, shared_only: { type: 'boolean' }, limit: { type: 'integer' } } },
   },
+  {
+    name: 'strataview_get_threat_model',
+    description:
+      'STRIDE threat model computed from the scanned code. scope "flow" (key = entry endpoint key), "service" (key = service name) or "estate" (no key). Returns totals plus open and unknown threats, one compact row each; ask for status "mitigated" separately. decision is what an architect decided: respect it, do not work on a threat that has one.',
+    inputSchema: { type: 'object', properties: { scope: { type: 'string', enum: ['flow', 'service', 'estate'] }, key: { type: 'string' }, status: { type: 'string', enum: ['open', 'unknown', 'mitigated'] }, limit: { type: 'integer' } }, required: ['scope'] },
+  },
+  {
+    name: 'strataview_list_unknown_threats',
+    description:
+      'Threats StrataView cannot settle because a fact is missing. Each row names the fact (needs) and where to start reading. Read the code at the repo\'s model_commit, then upsert that fact on the target entity with citations and source "llm"; the threat then becomes open or mitigated by itself. If the code does not answer it, leave it unknown.',
+    inputSchema: { type: 'object', properties: { service: { type: 'string' }, template: { type: 'string', description: 'Catalogue id, e.g. TM-E-02' }, limit: { type: 'integer' } } },
+  },
+  {
+    name: 'strataview_add_threat',
+    description:
+      'Suggest a threat the catalogue does not cover, such as a business-logic flaw you saw in the code. Attach it to one target from the model and cite the code. It is marked as an agent suggestion and counts only after a person confirms it. Do not re-add catalogue threats or findings.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        target_kind: { type: 'string', enum: ['endpoint', 'edge', 'datastore', 'container', 'service', 'secret', 'crypto_asset'] },
+        target_key: { type: 'string', description: 'The entity key; a container is "<datastore key>#<container name>"' },
+        stride: { type: 'string', enum: STRIDE },
+        severity: { type: 'string', enum: ['Critical', 'High', 'Medium', 'Low'] },
+        title: { type: 'string' },
+        threat: { type: 'string', description: 'What an attacker does and what they get, in one or two sentences' },
+        mitigation: { type: 'string', description: 'The control that would stop it' },
+        citations: { type: 'array', minItems: 1, items: { type: 'object', properties: { file_path: { type: 'string' }, line_start: { type: 'integer' }, line_end: { type: 'integer' }, snippet: { type: 'string' }, commit_sha: { type: 'string' } }, required: ['file_path', 'line_start'] } },
+      },
+      required: ['target_kind', 'target_key', 'stride', 'severity', 'title', 'threat', 'mitigation', 'citations'],
+    },
+  },
 ];
 
 function docsPath() {
@@ -152,9 +185,11 @@ function docsPath() {
 }
 
 /** Tools that change data; they need the editor role. */
-const WRITES = new Set(['strataview_upsert', 'strataview_set_grouping']);
+const WRITES = new Set(['strataview_upsert', 'strataview_set_grouping', 'strataview_add_threat']);
 
-function buildServer(org: string, store: Store, cache: ModelCache, role: Role) {
+function buildServer(org: string, store: Store, cache: ModelCache, role: Role, who: string) {
+  const review = new ThreatReview(store.database);
+  const place = (c: any) => `${c.file_path}:${c.line_start}`;
   const server = new Server({ name: 'strataview', version: '0.3.2' }, { capabilities: { tools: {}, resources: {} } });
   const text = (o: any) => ({ content: [{ type: 'text', text: typeof o === 'string' ? o : JSON.stringify(o) }] });
 
@@ -291,6 +326,40 @@ function buildServer(org: string, store: Store, cache: ModelCache, role: Role) {
         return text(dataUsage(m, a));
       case 'strataview_list_tables':
         return text(tableRows(m, a));
+      case 'strataview_get_threat_model': {
+        const t = ['flow', 'service', 'estate'].includes(a.scope) ? await review.get(m, a.scope, a.scope === 'estate' ? '' : a.key ?? '') : null;
+        if (!t) return text({ error: `no ${a.scope} "${a.key ?? ''}"; scope is flow (endpoint key), service (name) or estate` });
+        const { signoffs, diff } = await review.history(org, t);
+        const rows = t.threats.filter((x) => (a.status ? x.status === a.status : x.status !== 'mitigated'));
+        return text({
+          scope: t.scope, key: t.key, summary: t.summary, not_covered: t.gaps.slice(0, 20),
+          last_signoff: signoffs[0] ? { reviewer: signoffs[0].reviewer, at: signoffs[0].at, changes_since: diff!.changes.length } : null,
+          total: rows.length,
+          columns: ['id', 'status', 'severity', 'stride', 'title', 'target', 'reason', 'needs', 'findings', 'decision', 'locations'],
+          rows: rows.slice(0, Math.min(a.limit ?? 100, 500)).map((x) => [x.id, x.confirmed ? x.status : 'suggested', x.severity, x.stride, x.title, x.target.label, x.reason, x.needs, x.findings.map((f) => f.ref || f.rule),
+            x.decision ? `${x.decision.status}${x.decision.revisit ? ` (needs another look: ${x.decision.revisit})` : ''}` : null, x.citations.map(place)]),
+        });
+      }
+      case 'strataview_list_unknown_threats': {
+        const all = (await review.get(m, 'estate', ''))!.threats.filter((x) => x.status === 'unknown' && !(x.decision && !x.decision.revisit) && (!a.service || x.service === a.service));
+        const rows = all.filter((x) => !a.template || x.template === a.template);
+        const shown = rows.slice(0, Math.min(a.limit ?? 100, 500));
+        const by = new Map<string, number>();
+        for (const x of all) by.set(`${x.template} ${x.title}`, (by.get(`${x.template} ${x.title}`) ?? 0) + 1);
+        return text({
+          total: rows.length, by_template: Object.fromEntries(by),
+          checkouts: Object.fromEntries([...new Set(shown.map((x) => m.services.get(x.service)?.data.repo).filter(Boolean))].map((repo) => [repo, checkout(m, repo)])),
+          columns: ['id', 'title', 'target_kind', 'target_key', 'reason', 'needs', 'locations'],
+          rows: shown.map((x) => [x.id, x.title, x.target.kind, x.target.key, x.reason, x.needs, (x.citations.length ? x.citations : x.at).map(place)]),
+        });
+      }
+      case 'strataview_add_threat':
+        try {
+          return text({ id: await review.add(m, who, 'llm', a), status: 'suggested; a person must confirm it before it counts' });
+        } catch (e: any) {
+          if (!e.statusCode) throw e;
+          return { ...text({ error: e.message }), isError: true };
+        }
     }
     return text({ error: `unknown tool ${req.params.name}` });
   });
@@ -314,7 +383,7 @@ export function registerMcp(app: FastifyInstance, store: Store, cache: ModelCach
       if (kit.rank(role) < kit.rank('editor')) return rpcError(reply, 403, `Org "${org}" does not exist, and creating it needs the editor role.`);
       await store.ensureOrg(org);
     }
-    const server = buildServer(org, store, cache, role);
+    const server = buildServer(org, store, cache, role, who.p.email);
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     reply.hijack();
     reply.raw.on('close', () => {

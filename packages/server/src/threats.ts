@@ -1,5 +1,5 @@
 /**
- * Threat model of one request flow or one service, generated from the org model: a data-flow diagram (DFD) and STRIDE
+ * Threat model of one request flow, one service or the whole estate, generated from the org model: a data-flow diagram (DFD) and STRIDE
  * threats for its elements.
  *
  * Every threat comes from a template in CATALOGUE and gets a computed status:
@@ -19,6 +19,7 @@ import { highestSensitivity, isTriggered, sensitiveFields } from './model.ts';
 import type { Edge } from './linker.ts';
 import type { Finding } from './rules.ts';
 import { buildFlow } from './flows.ts';
+import { assess } from './pqc.ts';
 import { endpointCrypto } from './crypto-view.ts';
 import { isRead } from './tables.ts';
 
@@ -63,11 +64,31 @@ const def = <K extends Target['kind']>(t: Omit<TemplateInfo, 'target'> & { targe
 const idParamsOf = (path: string) => [...path.matchAll(/\{([^}]+)\}/g)].map((x) => x[1]).filter((p) => /id$|Id$|_id$|^id$|number$|No$/i.test(p));
 const writersOf = (ds: any, container: string): string[] => (ds.access ?? []).filter((a: any) => a.container === container && !isRead(a.operation)).map((a: any) => a.endpoint);
 const sensitiveIn = (c: any): any[] => (c.fields ?? []).filter((f: any) => SENSITIVE.includes(f.sensitivity));
-const findingsOn = (m: Model, rules: string[], key: string) => m.findings.filter((f) => rules.includes(f.rule) && f.target_key === key);
+/** Findings by target and crypto assets by what they are bound to, built once per model. */
+const indexes = new WeakMap<Model, { findings: Map<string, Finding[]>; bound: Map<string, any[]> }>();
+function indexOf(m: Model) {
+  let x = indexes.get(m);
+  if (!x) {
+    x = { findings: new Map(), bound: new Map() };
+    const put = <V>(map: Map<string, V[]>, k: string, v: V) => { const a = map.get(k); if (a) a.push(v); else map.set(k, [v]); };
+    for (const f of m.findings) put(x.findings, f.target_key, f);
+    for (const a of m.crypto.values()) if (a.bound_to?.key) put(x.bound, a.bound_to.key, a);
+    indexes.set(m, x);
+  }
+  return x;
+}
+const findingsOn = (m: Model, rules: string[], key: string) => (indexOf(m).findings.get(key) ?? []).filter((f) => rules.includes(f.rule));
+
+/** A service-wide control as recorded: covers everything, exists somewhere, confirmed absent, or not known. */
+function controlOf(c: any): { state: 'all' | 'some' | 'none' | 'unknown'; what: string; citations: any[] } {
+  const what = c?.library ? nice(c.library) : 'a control';
+  return { state: c?.detected === true ? (c.coverage === 'all' ? 'all' : 'some') : c?.detected === false ? 'none' : 'unknown', what, citations: c?.citations ?? [] };
+}
+const viaRoute = (ep: Ep) => /^via (\S+) route (.+)$/.exec(ep.exposure ?? '');
 
 /** Transport security of a call: its TLS flag, overruled by a TLS weakness (R19) bound to the same call. */
 function transport(m: Model, e: Edge): Verdict {
-  const weak = m.findings.find((f) => f.rule === 'R19' && m.crypto.get(f.target_key)?.bound_to?.key === e.call_key);
+  const weak = (indexOf(m).bound.get(e.call_key) ?? []).flatMap((a) => findingsOn(m, ['R19'], a.key))[0];
   if (weak) return { status: 'open', reason: `TLS is used but weakened. ${weak.description}`, citations: weak.citations };
   if (e.tls === true) return { status: 'mitigated', reason: 'The call uses TLS', citations: e.citations };
   if (e.tls === false) return { status: 'open', reason: `The call uses plain ${e.protocol === 'REST' ? 'HTTP' : e.protocol}`, citations: e.citations };
@@ -155,7 +176,11 @@ export const CATALOGUE: Template[] = [
     check: (m, { svc }) => {
       const mine = new Set(svc.endpoint_keys);
       const writes = [...m.datastores.values()].some((ds) => (ds.containers ?? []).some((c: any) => sensitiveIn(c).length && writersOf(ds, c.name).some((k) => mine.has(k))));
-      return writes ? { status: 'unknown', reason: 'The service changes sensitive data; StrataView does not detect audit logging yet', needs: 'audit logging (no such fact yet)' } : null;
+      if (!writes) return null;
+      const c = controlOf(svc.data.audit_logging);
+      if (c.state === 'all') return { status: 'mitigated', reason: `Sensitive changes are recorded (${c.what})`, citations: c.citations };
+      if (c.state === 'none') return { status: 'open', reason: 'The service changes sensitive data and writes no audit log', citations: [...c.citations, ...(svc.data.citations ?? [])] };
+      return { status: 'unknown', reason: c.state === 'some' ? `Audit logging exists (${c.what}), but nothing proves it covers every sensitive change` : 'The service changes sensitive data and the scanner found no audit logging', needs: 'audit_logging on the service (detected, coverage "all")', citations: c.citations };
     },
   }),
   def({
@@ -238,7 +263,19 @@ export const CATALOGUE: Template[] = [
     id: 'TM-D-01', stride: 'Denial of service', target: 'service', title: 'Service exhausted by too many requests',
     threat: 'Anyone outside can send enough requests to slow or stop the service.', mitigation: 'Limit requests per caller at the gateway or in the service.',
     cwe: ['CWE-770'], capec: 'CAPEC-125', rules: [], threagile: 'dos-risky-access-across-trust-boundary',
-    check: (m, { svc }) => (svc.endpoint_keys.some((k) => isPublic(m.endpoints.get(k)!)) ? { status: 'unknown', reason: 'The service is reachable from outside; StrataView does not detect rate limiting yet', needs: 'rate limiting (no such fact yet)' } : null),
+    check: (m, { svc }) => {
+      const pub = svc.endpoint_keys.map((k) => m.endpoints.get(k)!).filter(isPublic);
+      if (!pub.length) return null;
+      const own = controlOf(svc.data.rate_limiting);
+      if (own.state === 'all') return { status: 'mitigated', reason: `Requests are limited (${own.what})`, citations: own.citations };
+      // Limited before it arrives: every public endpoint sits behind a gateway that limits everything.
+      const gws = [...new Set(pub.map((e) => viaRoute(e)?.[1] ?? ''))];
+      const at = gws.map((g) => controlOf(m.services.get(g)?.data.rate_limiting));
+      if (gws.every(Boolean) && at.every((c) => c.state === 'all')) return { status: 'mitigated', reason: `Requests are limited at ${gws.join(', ')} (${at[0].what})`, citations: at.flatMap((c) => c.citations) };
+      if (own.state === 'none' && gws.every((g, i) => !g || at[i].state === 'none')) return { status: 'open', reason: 'The service is reachable from outside and nothing limits requests', citations: [...own.citations, ...(svc.data.citations ?? [])] };
+      const some = [own, ...at].find((c) => c.state === 'some' || c.state === 'all');
+      return { status: 'unknown', reason: some ? `Rate limiting exists (${some.what}), but nothing proves it covers every public endpoint` : 'The service is reachable from outside and the scanner found no rate limiting', needs: 'rate_limiting on the service or its gateway (detected, coverage "all")', citations: some?.citations };
+    },
   }),
   def({
     id: 'TM-E-01', stride: 'Elevation of privilege', target: 'endpoint', title: 'Any signed-in caller can use the function',
@@ -267,6 +304,76 @@ export const CATALOGUE: Template[] = [
       return { status: 'unknown', reason: `${which} comes from the caller; no ownership check was found, and nobody has confirmed there is none`, needs: 'authz.ownership_check on the endpoint' };
     },
   }),
+  def({
+    id: 'TM-T-03', stride: 'Tampering', target: 'container', title: 'Another service changes the data directly',
+    threat: 'A second service writes to the store and bypasses the checks of the service that owns it.', mitigation: "Send changes through the owning service, or give the second service its own store.",
+    cwe: ['CWE-668'], capec: null, rules: [], threagile: 'unguarded-direct-datastore-access',
+    check: (m, { ds, container: c }) => {
+      const others = [...new Set(writersOf(ds, c.name).map((k) => m.endpoints.get(k)?.service).filter((s): s is string => !!s && s !== ds.service))];
+      return others.length ? { status: 'open', reason: `${listOf(others)} ${others.length === 1 ? 'writes' : 'write'} to a store owned by ${ds.service}`, citations: c.citations ?? ds.citations } : null;
+    },
+  }),
+  def({
+    id: 'TM-I-08', stride: 'Information disclosure', target: 'crypto_asset', title: 'Encrypted data recorded now, decrypted later',
+    threat: 'Someone records ciphertext today and decrypts it once a quantum computer can.', mitigation: 'Move to ML-KEM, or a hybrid of X25519 and ML-KEM.',
+    cwe: ['CWE-327'], capec: null, rules: ['R23'], threagile: null,
+    check: (m, { asset: a }) => {
+      const f = findingsOn(m, ['R23'], a.key)[0];
+      if (f) return { status: 'open', reason: f.description, citations: a.citations };
+      const q = assess(m, a);
+      return q?.wave === 'unknown' ? { status: 'unknown', reason: `Not quantum-safe. ${q.reason}`, needs: 'purpose and bound_to on the crypto asset' } : null;
+    },
+  }),
+  def({
+    id: 'TM-I-09', stride: 'Information disclosure', target: 'endpoint', title: 'Protection skipped when a flag or header is off',
+    threat: 'The data goes out or is stored in clear text on the path where the protection does not run.', mitigation: 'Protect on every path, or reject the request when protection cannot run.',
+    cwe: ['CWE-693'], capec: null, rules: ['R22'], threagile: null,
+    check: (m, { ep }) => { const f = findingsOn(m, ['R22'], ep.key)[0]; return f ? { status: 'open', reason: f.description, citations: f.citations.length ? f.citations : ep.data.citations } : null; },
+  }),
+  def({
+    id: 'TM-I-10', stride: 'Information disclosure', target: 'crypto_asset', title: 'Cryptographic key read from the repository',
+    threat: 'Anyone with the source code can decrypt data or sign tokens.', mitigation: 'Load the key at run time from a vault or KMS, and rotate it.',
+    cwe: ['CWE-321'], capec: null, rules: ['R21'], threagile: 'accidental-secret-leak',
+    check: (m, { asset: a }) => {
+      if (a.asset_type !== 'related-crypto-material' || /public|salt|vector|nonce/i.test(a.material?.type ?? '')) return null;
+      const f = findingsOn(m, ['R21'], a.key)[0];
+      if (f) return { status: 'open', reason: f.description, citations: a.citations };
+      const at = a.material?.stored_in;
+      if (['vault', 'kms', 'keystore', 'env'].includes(at)) return { status: 'mitigated', reason: `The key comes from ${at === 'env' ? 'the environment' : `a ${at === 'kms' ? 'KMS' : at}`}, not from code`, citations: a.citations };
+      return { status: 'unknown', reason: 'Where the key is stored is not known', needs: 'material.stored_in on the crypto asset' };
+    },
+  }),
+  def({
+    id: 'TM-D-02', stride: 'Denial of service', target: 'crypto_asset', title: 'Connections fail when a certificate expires',
+    threat: 'Clients refuse the connection, or people turn verification off to get by.', mitigation: 'Renew the certificate automatically.',
+    cwe: ['CWE-298'], capec: null, rules: ['R24'], threagile: null,
+    check: (m, { asset: a }) => {
+      if (a.asset_type !== 'certificate') return null;
+      const f = findingsOn(m, ['R24'], a.key)[0];
+      if (f) return { status: 'open', reason: f.description, citations: a.citations };
+      const end = new Date(a.certificate?.not_after ?? NaN);
+      return Number.isNaN(end.getTime()) ? { status: 'unknown', reason: 'When the certificate expires is not known', needs: 'certificate.not_after on the crypto asset' } : { status: 'mitigated', reason: `Valid until ${end.toISOString().slice(0, 10)}`, citations: a.citations };
+    },
+  }),
+  def({
+    id: 'TM-D-03', stride: 'Denial of service', target: 'edge', title: 'Call depends on a retired service',
+    threat: 'The service stops getting fixes, then disappears, and the caller fails with it.', mitigation: 'Move the caller off the retired service.',
+    cwe: ['CWE-1104'], capec: null, rules: ['R12'], threagile: null,
+    check: (m, { edge: e }) => { const f = findingsOn(m, ['R12'], e.key)[0]; return f ? { status: 'open', reason: f.description, citations: e.citations } : null; },
+  }),
+  def({
+    id: 'TM-E-03', stride: 'Elevation of privilege', target: 'service', title: 'Internal service reached without passing the gateway',
+    threat: 'Callers skip the checks the gateway makes for everyone else.', mitigation: 'Expose the service only through the gateway.',
+    cwe: ['CWE-923'], capec: null, rules: [], threagile: 'unguarded-access-from-internet',
+    check: (m, { svc }) => {
+      const pub = svc.endpoint_keys.map((k) => m.endpoints.get(k)!).filter(isPublic);
+      if (!pub.length || svc.boundary_rank <= 1 || svc.tier === 'Frontend' || svc.tier === 'Gateway / BFF') return null;
+      const routes = new Set(pub.map((e) => viaRoute(e)).map((r) => (r ? `${r[1]}|${r[2]}` : '')));
+      const direct = pub.filter((e) => !viaRoute(e));
+      if (direct.length) return { status: 'unknown', reason: `${direct.length} public ${direct.length === 1 ? 'endpoint has' : 'endpoints have'} no gateway route in the model`, needs: 'the gateway_route that leads to them, or a corrected visibility' };
+      return { status: 'mitigated', reason: `Public endpoints are reached through ${[...new Set([...routes].map((r) => r.split('|')[0]))].join(', ')}`, citations: m.facts.filter((f) => f.kind === 'gateway_route' && routes.has(`${f.scope}|${f.name}`)).flatMap((f) => f.citations ?? []) };
+    },
+  }),
 ];
 
 export interface Threat {
@@ -289,7 +396,27 @@ export interface Threat {
   element: string;
   target: { kind: Target['kind']; key: string; label: string };
   citations: any[];
+  /** The service that owns the target. */
+  service: string;
+  /** Where the target is in the code: the place to look to settle an unknown threat. */
+  at: any[];
+  /** catalogue, or who added it: a person, or an agent (then `confirmed` says whether a person agreed). */
+  source: 'catalogue' | 'human' | 'llm';
+  confirmed: boolean;
+  decision: Decision | null;
   findings: { ref: string; id: string; rule: string; severity: string; status: string }[];
+}
+export interface Decision {
+  status: 'Accepted' | 'Mitigated_Elsewhere' | 'Transferred' | 'Not_Applicable';
+  rationale: string;
+  owner: string | null;
+  due: string | null;
+  by: string;
+  at: string;
+  /** Computed status when it was decided. */
+  status_then: ThreatStatus;
+  /** Why it needs another look: the status changed since, or the due date passed. */
+  revisit: string | null;
 }
 export interface DfdElement {
   id: string;
@@ -301,6 +428,8 @@ export interface DfdElement {
   in_scope: boolean;
   key: string | null;
   entry_points: string[];
+  /** Estate scope: the services or data stores drawn as this one element. */
+  members?: string[];
   note?: string;
 }
 export interface DfdFlow {
@@ -315,7 +444,7 @@ export interface DfdFlow {
   edge_keys: string[];
 }
 export interface ThreatModel {
-  scope: 'flow' | 'service';
+  scope: 'flow' | 'service' | 'estate';
   key: string;
   title: string;
   generated_at: string;
@@ -323,7 +452,8 @@ export interface ThreatModel {
   elements: DfdElement[];
   flows: DfdFlow[];
   threats: Threat[];
-  summary: { mitigated: number; open: number; unknown: number };
+  /** needs_decision: open or unknown with no standing decision. unconfirmed: an agent added it and nobody agreed yet. */
+  summary: { mitigated: number; open: number; unknown: number; needs_decision: number; decided: number; unconfirmed: number };
   /** What the diagram cannot show, so a reader does not take silence for safety. */
   gaps: string[];
 }
@@ -334,26 +464,35 @@ const edgeTarget = (e: Edge) => e.to_service ?? e.target_host ?? e.external_name
 const edgeLabel = (e: Edge) => `${e.from_service} → ${edgeTarget(e)}${e.path ? ` (${[e.method, e.path].filter(Boolean).join(' ')})` : ''}`;
 /** `${env:NAME:default}` reads as its default, or as NAME when there is none. */
 const plainName = (s: string) => s.replace(/\$\{(?:env|cfg):([^:}]+)(?::([^}]*))?\}/g, (_x, n, d) => d || n);
-const svcId = (n: string) => `process|${n}`;
-const dsId = (k: string) => `datastore|${k}`;
+
+export interface TargetRef { kind: string; key: string; element: string; label: string; service: string; at: any[] }
+/** What a model's threats can attach to, by `kind|key`: for threats people add. */
+const targetIndex = new WeakMap<ThreatModel, Map<string, TargetRef>>();
+export const targetsOf = (t: ThreatModel) => targetIndex.get(t)!;
 
 class Builder {
   elements = new Map<string, DfdElement>();
   flows = new Map<string, DfdFlow>();
   targets = new Map<string, { t: Target; element: string; label: string }>();
   gaps = new Set<string>();
-  constructor(private m: Model) {}
+  constructor(private m: Model, private estate = false) {}
+  private group = (service: string) => { const s = this.m.services.get(service); return `${s?.domain_cluster ?? service}|${s?.trust_boundary ?? ''}`; };
+  /** Element ids. In estate scope, services share one element per domain and trust boundary, and so do their stores. */
+  pid(name: string) { return this.estate ? `domain|${this.group(name)}` : `process|${name}`; }
+  did(ds: any) { return this.estate ? `stores|${this.group(ds.service)}` : `datastore|${ds.key}`; }
 
   private put(e: DfdElement) {
     const cur = this.elements.get(e.id);
     if (!cur) { this.elements.set(e.id, e); return e; }
     cur.in_scope ||= e.in_scope;
     for (const p of e.entry_points) if (!cur.entry_points.includes(p)) cur.entry_points.push(p);
+    for (const x of e.members ?? []) if (!cur.members!.includes(x)) cur.members!.push(x);
     return cur;
   }
   process(name: string, in_scope: boolean, entry?: string): string {
     const s = this.m.services.get(name);
-    return this.put({ id: svcId(name), type: 'process', name, boundary: s?.trust_boundary ?? null, in_scope, key: name, entry_points: entry ? [entry] : [] }).id;
+    if (this.estate) return this.put({ id: this.pid(name), type: 'process', name: s?.domain_cluster ?? name, boundary: s?.trust_boundary ?? null, in_scope, key: null, entry_points: [], members: [name] }).id;
+    return this.put({ id: this.pid(name), type: 'process', name, boundary: s?.trust_boundary ?? null, in_scope, key: name, entry_points: entry ? [entry] : [] }).id;
   }
   external(id: string, name: string, note?: string): string {
     return this.put({ id: `external|${id}`, type: 'external_entity', name, boundary: null, in_scope: false, key: null, entry_points: [], ...(note ? { note } : {}) }).id;
@@ -362,9 +501,12 @@ class Builder {
     return this.put({ id: `topic|${name}`, type: 'datastore', name, boundary: null, in_scope: false, key: null, entry_points: [], note: 'message topic' }).id;
   }
   datastore(ds: any, in_scope: boolean): string {
-    return this.put({ id: dsId(ds.key), type: 'datastore', name: `${ds.engine}${ds.instance_name ? ` ${plainName(ds.instance_name)}` : ''}`, boundary: this.m.services.get(ds.service)?.trust_boundary ?? null, in_scope, key: ds.key, entry_points: [] }).id;
+    const s = this.m.services.get(ds.service);
+    if (this.estate) return this.put({ id: this.did(ds), type: 'datastore', name: `${s?.domain_cluster ?? ds.service} data`, boundary: s?.trust_boundary ?? null, in_scope, key: null, entry_points: [], members: [ds.key] }).id;
+    return this.put({ id: this.did(ds), type: 'datastore', name: `${ds.engine}${ds.instance_name ? ` ${plainName(ds.instance_name)}` : ''}`, boundary: s?.trust_boundary ?? null, in_scope, key: ds.key, entry_points: [] }).id;
   }
   flow(from: string, to: string, x: { label: string; tls: boolean | null; data: string[]; edge?: string }): string {
+    if (this.estate && from === to) return from; // inside one domain: no arrow, the threat belongs to the domain
     const id = `flow|${from}>${to}`;
     const a = this.elements.get(from)!.boundary, b = this.elements.get(to)!.boundary;
     const f = this.flows.get(id);
@@ -397,57 +539,76 @@ class Builder {
     const ep = this.m.endpoints.get(key)!;
     const el = this.process(ep.service, true, key);
     this.target({ kind: 'endpoint', key, ep }, el, `${epLabel(this.m, key)} in ${ep.service}`);
-    for (const r of endpointCrypto(this.m, key)) this.cryptoTarget(this.m.crypto.get(r.key));
+    // Estate scope adds every service's assets in one go instead.
+    if (!this.estate) for (const r of endpointCrypto(this.m, key)) this.cryptoTarget(this.m.crypto.get(r.key));
   }
   cryptoTarget(a: any) {
-    if (a && (!a.status || a.status === 'active')) this.target({ kind: 'crypto_asset', key: a.key, asset: a }, svcId(a.service), `${a.name ?? a.algorithm ?? a.key} in ${a.service}`);
+    if (a && (!a.status || a.status === 'active')) this.target({ kind: 'crypto_asset', key: a.key, asset: a }, this.pid(a.service), `${a.name ?? a.algorithm ?? a.key} in ${a.service}`);
   }
   serviceTargets(name: string) {
     const svc = this.m.services.get(name);
     if (!svc) return;
-    this.target({ kind: 'service', key: name, svc }, svcId(name), name);
-    for (const s of svc.data.secret_management ?? []) this.target({ kind: 'secret', key: `${name}#${s.name ?? s.secret_type}`, svc, secret: s }, svcId(name), `${s.name ?? s.secret_type} in ${name}`);
+    this.target({ kind: 'service', key: name, svc }, this.pid(name), name);
+    for (const s of svc.data.secret_management ?? []) this.target({ kind: 'secret', key: `${name}#${s.name ?? s.secret_type}`, svc, secret: s }, this.pid(name), `${s.name ?? s.secret_type} in ${name}`);
   }
   storeTargets(ds: any, only?: string) {
-    const el = dsId(ds.key);
-    this.target({ kind: 'datastore', key: ds.key, ds }, el, this.elements.get(el)!.name);
-    for (const c of ds.containers ?? []) if (!only || c.name === only) this.target({ kind: 'container', key: `${ds.key}#${c.name}`, ds, container: c }, el, `${c.kind} ${c.name}`);
+    const el = this.did(ds);
+    this.target({ kind: 'datastore', key: ds.key, ds }, el, `${ds.engine}${ds.instance_name ? ` ${plainName(ds.instance_name)}` : ''} of ${ds.service}`);
+    for (const c of ds.containers ?? []) if (!only || c.name === only) this.target({ kind: 'container', key: `${ds.key}#${c.name}`, ds, container: c }, el, `${c.kind} ${c.name} of ${ds.service}`);
   }
   storeFlow(service: string, ds: any, op: string | undefined, container?: string) {
     const tags = (ds.containers ?? []).filter((c: any) => !container || c.name === container).flatMap((c: any) => sensitiveIn(c).map((f) => f.sensitivity));
-    return this.flow(svcId(service), dsId(ds.key), { label: op ?? 'access', tls: ds.connection?.tls ?? null, data: tags });
+    return this.flow(this.pid(service), this.did(ds), { label: op ?? 'access', tls: ds.connection?.tls ?? null, data: tags });
   }
 
   finish(scope: ThreatModel['scope'], key: string, title: string): ThreatModel {
     const threats: Threat[] = [];
+    if (this.estate) for (const e of this.elements.values()) if (e.members) e.note = `${e.members.length} ${e.type === 'process' ? 'service' : 'data store'}${e.members.length === 1 ? '' : 's'}`;
     for (const { t, element, label } of this.targets.values())
       for (const tpl of CATALOGUE) if (tpl.target === t.kind) { const x = evaluate(this.m, tpl, t, element, label); if (x) threats.push(x); }
-    const rank = { open: 0, unknown: 1, mitigated: 2 };
-    threats.sort((a, b) => rank[a.status] - rank[b.status] || SEV.indexOf(b.severity ?? 'Info') - SEV.indexOf(a.severity ?? 'Info') || a.id.localeCompare(b.id));
-    const count = (s: ThreatStatus) => threats.filter((x) => x.status === s).length;
+    threats.sort(worstThreat);
     const used = new Set([...this.elements.values()].map((e) => e.boundary));
-    return {
+    const out: ThreatModel = {
       scope, key, title, generated_at: new Date().toISOString(),
       boundaries: this.m.taxonomy.trust_boundaries.filter((b) => used.has(b.id)).map(({ id, label, rank }) => ({ id, label, rank })),
       elements: [...this.elements.values()], flows: [...this.flows.values()], threats,
-      summary: { mitigated: count('mitigated'), open: count('open'), unknown: count('unknown') }, gaps: [...this.gaps],
+      summary: summarize(threats), gaps: [...this.gaps],
     };
+    targetIndex.set(out, new Map([...this.targets].map(([k, x]) => [k, { kind: x.t.kind, key: x.t.key, element: x.element, label: x.label, service: ownerOf(x.t), at: placeOf(x.t) }])));
+    return out;
   }
+}
+
+const RANK = { open: 0, unknown: 1, mitigated: 2 };
+export const worstThreat = (a: Threat, b: Threat) => RANK[a.status] - RANK[b.status] || SEV.indexOf(b.severity ?? 'Info') - SEV.indexOf(a.severity ?? 'Info') || a.id.localeCompare(b.id);
+export function summarize(ts: Threat[]): ThreatModel['summary'] {
+  const mine = ts.filter((t) => t.confirmed);
+  const n = (f: (t: Threat) => boolean) => mine.filter(f).length;
+  const standing = (t: Threat) => !!t.decision && !t.decision.revisit;
+  return {
+    mitigated: n((t) => t.status === 'mitigated'), open: n((t) => t.status === 'open'), unknown: n((t) => t.status === 'unknown'),
+    needs_decision: n((t) => t.status !== 'mitigated' && !standing(t)), decided: n(standing), unconfirmed: ts.length - mine.length,
+  };
+}
+const ownerOf = (t: Target): string => t.kind === 'endpoint' ? t.ep.service : t.kind === 'edge' ? t.edge.from_service : t.kind === 'datastore' || t.kind === 'container' ? t.ds.service : t.kind === 'crypto_asset' ? t.asset.service : t.svc.name;
+function placeOf(t: Target): any[] {
+  const c = t.kind === 'endpoint' ? t.ep.data.citations : t.kind === 'edge' ? t.edge.citations : t.kind === 'datastore' ? t.ds.connection?.citations ?? t.ds.citations
+    : t.kind === 'container' ? t.container.citations ?? t.ds.citations : t.kind === 'secret' ? t.secret.citations : t.kind === 'service' ? t.svc.data.citations : t.asset.citations;
+  return (c ?? []).slice(0, 2);
 }
 
 function evaluate(m: Model, tpl: Template, t: Target, element: string, label: string): Threat | null {
   let v = tpl.check(m, t);
   if (!v) return null;
   if (v.status === 'mitigated' && !v.citations?.length) v = { status: 'unknown', reason: `${v.reason}, but no code location backs this up`, needs: 'a citation for the recorded control' };
-  const cryptoKeys = t.kind === 'edge' ? new Set([...m.crypto.values()].filter((a) => a.bound_to?.key === t.edge.call_key).map((a) => a.key)) : null;
-  const keys = t.kind === 'datastore' ? [t.key, `${t.key}#transport`] : [t.key];
-  const fs = m.findings.filter((f) => tpl.rules.includes(f.rule) && (keys.includes(f.target_key) || cryptoKeys?.has(f.target_key)));
+  const keys = t.kind === 'datastore' ? [t.key, `${t.key}#transport`] : t.kind === 'edge' ? [t.key, ...(indexOf(m).bound.get(t.edge.call_key) ?? []).map((a) => a.key)] : [t.key];
+  const fs = keys.flatMap((k) => findingsOn(m, tpl.rules, k));
   const { check: _c, rules: _r, target: _t, threagile: _g, id, ...info } = tpl;
   return {
     id: `${id}|${t.key}`, template: id, ...info, status: v.status, reason: v.reason, needs: v.needs ?? null,
     severity: v.status !== 'open' ? null : fs.reduce<Finding['severity']>((w, f) => (SEV.indexOf(f.severity) > SEV.indexOf(w) ? f.severity : w), 'Low'),
     element, target: { kind: t.kind, key: t.key, label },
-    citations: (v.citations ?? []).slice(0, 3),
+    citations: (v.citations ?? []).slice(0, 3), service: ownerOf(t), at: placeOf(t), source: 'catalogue', confirmed: true, decision: null,
     findings: fs.map((f) => ({ ref: f.ref, id: f.id, rule: f.rule, severity: f.severity, status: f.status })),
   };
 }
@@ -466,7 +627,7 @@ export function flowThreats(m: Model, key: string): ThreatModel | null {
       at.set(h.id, b.external(`origin|${h.title}`, h.title));
     } else if (h.kind === 'event') at.set(h.id, b.topic(h.title));
     else if (h.upstream) at.set(h.id, b.process(h.service, false, h.endpoint_key));
-    else if (h.kind === 'endpoint') { at.set(h.id, svcId(h.service)); b.endpointTargets(h.endpoint_key!); }
+    else if (h.kind === 'endpoint') { at.set(h.id, b.pid(h.service)); b.endpointTargets(h.endpoint_key!); }
     if (h.truncated) b.gaps.add(`${h.service} ${h.title}: ${h.truncated} further step(s) past the depth limit`);
   }
   for (const h of flow.hops) {
@@ -525,74 +686,39 @@ export function serviceThreats(m: Model, name: string): ThreatModel | null {
   return b.finish('service', name, name);
 }
 
-// ---------------------------------------------------------------- Report
-
-/** Names come from scanned code: neutralise anything Mermaid, HTML or a Markdown table would act on. */
-const mm = (s: string) => s.replace(/[#"<>&`\\|]/g, (c) => `#${c.charCodeAt(0)};`).replace(/\s+/g, ' ');
-const cell = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\\/g, '\\\\').replace(/\|/g, '\\|').replace(/\s+/g, ' ');
-
-export function dfdMermaid(t: ThreatModel): string {
-  const id = new Map(t.elements.map((e, i) => [e.id, `n${i}`]));
-  const node = (e: DfdElement) => {
-    const n = mm(e.name) + (e.note ? `<br/>(${mm(e.note)})` : e.type === 'process' && e.in_scope && t.scope === 'flow' && e.entry_points.length ? `<br/>${e.entry_points.slice(0, 3).map((k) => mm(k.split('|').slice(1).join(' '))).join('<br/>')}${e.entry_points.length > 3 ? `<br/>+${e.entry_points.length - 3} more` : ''}` : '');
-    const x = id.get(e.id);
-    return `${e.type === 'process' ? `${x}(["${n}"])` : e.type === 'datastore' ? `${x}[("${n}")]` : `${x}["${n}"]`}${e.in_scope ? '' : ':::context'}`;
-  };
-  const lines = ['flowchart LR'];
-  t.boundaries.forEach((b, i) => lines.push(`  subgraph b${i}["${mm(b.label)}"]`, ...t.elements.filter((e) => e.boundary === b.id).map((e) => `    ${node(e)}`), '  end'));
-  const known = new Set(t.boundaries.map((b) => b.id));
-  for (const e of t.elements) if (!e.boundary || !known.has(e.boundary)) lines.push(`  ${node(e)}`);
-  const plain: number[] = [];
-  t.flows.forEach((f, i) => {
-    if (f.tls === false) plain.push(i);
-    const label = [f.label, f.data.join('/'), f.tls === true ? 'TLS' : f.tls === false ? 'no TLS' : ''].filter(Boolean).join(' · ');
-    lines.push(`  ${id.get(f.from)} -->${label ? `|"${mm(label)}"|` : ''} ${id.get(f.to)}`);
-  });
-  lines.push('  classDef context stroke-dasharray:4 3,opacity:0.75');
-  t.boundaries.forEach((_b, i) => lines.push(`  style b${i} fill:none,stroke:#d97706,stroke-dasharray:6 4`));
-  if (plain.length) lines.push(`  linkStyle ${plain.join(',')} stroke:#dc2626`);
-  return lines.join('\n');
+/** The whole estate, one element per domain and trust boundary, with the threats of every service. Built once per model. */
+const estates = new WeakMap<Model, ThreatModel>();
+export function estateThreats(m: Model): ThreatModel {
+  const hit = estates.get(m);
+  if (hit) return hit;
+  const b = new Builder(m, true);
+  for (const s of m.services.values()) {
+    b.process(s.name, true);
+    b.serviceTargets(s.name);
+    for (const k of s.crypto_keys) b.cryptoTarget(m.crypto.get(k));
+  }
+  for (const ep of m.endpoints.values()) {
+    b.endpointTargets(ep.key);
+    if (!isPublic(ep)) continue;
+    const caller = ep.visibility === 'Partner_External' ? 'Partner' : 'Internet user';
+    b.flow(b.external(`origin|${caller}`, caller), b.process(viaRoute(ep)?.[1] ?? ep.service, true), { label: '', tls: null, data: [] });
+  }
+  for (const e of m.edges) b.target({ kind: 'edge', key: e.key, edge: e }, b.edge(e, true), edgeLabel(e));
+  for (const f of m.facts) if (f.kind === 'gateway_route' && m.services.has(f.scope)) {
+    const to = [...m.endpoints.values()].find((ep) => viaRoute(ep)?.[1] === f.scope && viaRoute(ep)?.[2] === f.name)?.service;
+    if (to) b.flow(b.process(f.scope, true), b.process(to, true), { label: 'route', tls: null, data: [] });
+  }
+  for (const ds of m.datastores.values()) {
+    b.datastore(ds, true);
+    b.storeTargets(ds);
+    const by = new Set<string>((ds.access ?? []).map((a: any) => m.endpoints.get(a.endpoint)?.service).filter(Boolean));
+    for (const s of by.size ? by : [ds.service]) b.storeFlow(s, ds, undefined);
+  }
+  const t = b.finish('estate', '', 'Whole estate');
+  estates.set(m, t);
+  return t;
 }
 
-const HEAD: Record<ThreatStatus, string> = { open: 'Open', unknown: 'Unknown', mitigated: 'Mitigated' };
-const TRIAGE: Record<string, string> = { Accepted_Risk: 'risk accepted', False_Positive: 'marked false positive', Fixed: 'marked fixed' };
-
-export function threatReport(t: ThreatModel): string {
-  const cite = (c: any) => `\`${String(c.file_path).replace(/[`|\r\n]/g, '')}:${c.line_start}\``;
-  const section = (s: ThreatStatus, intro: string) => {
-    const mine = t.threats.filter((x) => x.status === s);
-    if (!mine.length) return [];
-    const groups = new Map<string, Threat[]>();
-    for (const x of mine) groups.set(x.template, [...(groups.get(x.template) ?? []), x]);
-    return [
-      `## ${HEAD[s]} (${mine.length})`, '', intro, '',
-      ...[...groups.values()].flatMap((xs) => [
-        `### ${xs[0].template} ${xs[0].title} (${xs.length})`, '',
-        `${xs[0].stride} · ${[...xs[0].cwe, xs[0].capec].filter(Boolean).join(', ')}. ${xs[0].threat}${s === 'mitigated' ? '' : ` **Control:** ${xs[0].mitigation}`}`, '',
-        s === 'open' ? '| Where | Severity | Why | Finding | Evidence |' : s === 'unknown' ? '| Where | Why | What would settle it |' : '| Where | Why | Evidence |',
-        s === 'open' ? '|---|---|---|---|---|' : '|---|---|---|',
-        ...xs.map((x) => {
-          const ev = x.citations.map(cite).join(', ') || 'none recorded';
-          const fs = x.findings.map((f) => `${f.ref || f.rule}${TRIAGE[f.status] ? ` (${TRIAGE[f.status]})` : ''}`).join(', ') || '—';
-          const where = cell(x.target.label);
-          return s === 'open' ? `| ${where} | ${x.severity} | ${cell(x.reason)} | ${fs} | ${ev} |` : s === 'unknown' ? `| ${where} | ${cell(x.reason)} | ${cell(x.needs ?? '—')} |` : `| ${where} | ${cell(x.reason)} | ${ev} |`;
-        }), '',
-      ]),
-    ];
-  };
-  const by = (st: Stride, s: ThreatStatus) => t.threats.filter((x) => x.stride === st && x.status === s).length;
-  return [
-    `# Threat model: ${cell(t.title)}`, '',
-    `Generated by StrataView from the scanned code on ${t.generated_at.slice(0, 10)}. A draft for an architect to review: it covers the ${CATALOGUE.length} threats in the catalogue, not business logic.`, '',
-    '| STRIDE | Open | Unknown | Mitigated |', '|---|---|---|---|',
-    ...STRIDE.map((s) => `| ${s} | ${by(s, 'open')} | ${by(s, 'unknown')} | ${by(s, 'mitigated')} |`),
-    `| **Total** | **${t.summary.open}** | **${t.summary.unknown}** | **${t.summary.mitigated}** |`, '',
-    '## Data-flow diagram', '',
-    'Orange dashed boxes are trust boundaries. Dashed elements are neighbours, shown for context and not assessed. Red arrows are not encrypted.', '',
-    '```mermaid', dfdMermaid(t), '```', '',
-    ...(t.gaps.length ? ['## Not covered', '', ...t.gaps.map((g) => `- ${cell(g)}`), ''] : []),
-    ...section('open', 'The model shows that the control is missing.'),
-    ...section('unknown', 'The model cannot tell. A person or a coding agent can fill in the missing fact.'),
-    ...section('mitigated', 'The control is in place, with the code that shows it.'),
-  ].join('\n');
+export function buildThreats(m: Model, scope: string, key: string): ThreatModel | null {
+  return scope === 'flow' ? flowThreats(m, key) : scope === 'service' ? serviceThreats(m, key) : scope === 'estate' ? estateThreats(m) : null;
 }

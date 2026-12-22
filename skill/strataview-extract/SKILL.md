@@ -117,6 +117,23 @@ only where the material lives (`material.stored_in`: `literal`, `repository_file
 }
 ```
 
+## Threat model
+
+The threat model is computed from the facts you extract. You do not set a threat's status; you supply the missing fact.
+
+1. `strataview_list_unknown_threats {service?}` lists threats that wait on a fact, with `needs` (the fact) and where to
+   start reading. Read the code at `model_commit` and upsert that fact with citations and `source: "llm"`. The threat then
+   turns open or mitigated by itself. If the code does not answer it, leave it unknown.
+2. Two facts sit on the service: `rate_limiting` (incoming requests per caller) and `audit_logging` (who changed what):
+   `{"detected": true, "coverage": "all", "library": "Bucket4j", "source": "llm", "citations": [...]}`. Use
+   `coverage: "all"` only when it covers every public endpoint, or every change to sensitive data; otherwise `"some"`.
+   Use `detected: false` only when you checked the service and what sits in front of it. A client-side throttle on
+   outgoing calls is not rate limiting, and ordinary application logs are not an audit log.
+3. `strataview_add_threat` suggests a threat the catalogue cannot know, such as a business-logic flaw you saw in the code.
+   Cite the code. It counts only after a person confirms it, so suggest few and make each one concrete.
+4. `strataview_get_threat_model {scope, key}` shows the result. Threats with a `decision` were settled by an architect:
+   leave them alone.
+
 ## Design documents and diagrams
 
 You may use any design material you can read: architecture and design docs, data flow diagrams (DFDs), threat
