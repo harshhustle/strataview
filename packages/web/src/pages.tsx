@@ -281,7 +281,7 @@ export function EndpointPage({ org, k }: { org: string; k: string }) {
         }
       />
       <div className="grid grid-cols-3 gap-4 p-6">
-        <div className="col-span-2 grid gap-4">
+        <div className="col-span-2 grid grid-cols-1 gap-4">
           {editing && (
             <Card title="Human override (locks the field against future scans)">
               <div className="grid grid-cols-2 gap-3">
