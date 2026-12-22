@@ -2,11 +2,10 @@
  * Cryptography: the crypto inventory (CBOM) as a table, the post-quantum migration order, and a page per asset with the algorithm, where its key
  * comes from, what it protects and the findings against it.
  */
-import { Fragment, useMemo, useState, type ReactNode } from 'react';
+import { useMemo, useState, type ReactNode } from 'react';
 import { go, href, useApi } from './api.ts';
-import { Card, Chip, Cite, Empty, Fields, Loading, SensTag, Sev, Source, Stat, Stats, cx } from './ui.tsx';
-import { Header } from './pages.tsx';
-import { findingPage } from './findings.tsx';
+import { Body, Chip, Cite, Empty, Facts, Fields, Header, LinkBtn, Loading, Panel, Pick, Search, Section, SensTag, Sev, Source, Split, Stat, Stats, Tabs, Tag, cx, human } from './ui.tsx';
+import { FindingList } from './findings.tsx';
 
 const O = (org: string) => `/orgs/${encodeURIComponent(org)}`;
 const SEV_RANK: Record<string, number> = { Critical: 0, High: 1, Medium: 2, Low: 3 };
@@ -26,14 +25,14 @@ const BOUND: Record<string, string> = { endpoint: 'Endpoint', outbound_call: 'Ou
 
 /** Key source as a signal: managed outside the code is good, in the code or repository is bad. */
 function KeyChip({ label, managed }: { label: string; managed: boolean | null }) {
-  if (label === 'No key') return <span className="text-[12px] text-zinc-400">No key</span>;
+  if (label === 'No key') return <span className="text-zinc-400">No key</span>;
   const t = label === 'Unknown' ? 'warn' : managed ? 'good' : /Hard-coded|committed/.test(label) ? 'bad' : 'warn';
   return <Chip t={t}>{label}</Chip>;
 }
 function Quantum({ q }: { q: boolean | string | null }) {
-  if (q === true) return <span className="text-[12px] text-emerald-700">Yes</span>;
-  if (q === false) return <span className="text-[12px] text-amber-800">No</span>;
-  return <span className="text-[12px] text-zinc-400">Unknown</span>;
+  if (q === true) return <span className="text-zinc-600">Yes</span>;
+  if (q === false) return <Chip t="warn">No</Chip>;
+  return <span className="text-zinc-400">Unknown</span>;
 }
 
 // ---------------------------------------------------------------- Inventory
@@ -44,12 +43,9 @@ type Row = {
   location: string | null; findings: number; worst: string | null;
 };
 
-const cbomLink = (org: string) => <a href={`/api/v1${O(org)}/cbom?format=cyclonedx-1.6`} download={`${org}-cbom.json`} className="rounded-md border border-zinc-300 bg-surface px-2.5 py-1 text-[12.5px] hover:border-zinc-400 hover:bg-zinc-50">Download CBOM (CycloneDX 1.6)</a>;
-function Tabs({ org, on }: { org: string; on: 'inventory' | 'pq' }) {
-  const T = ({ k, label, to }: { k: string; label: string; to: string }) => (
-    <a href={to} aria-current={on === k ? 'page' : undefined} className={cx('-mb-px border-b-2 px-1 py-2 text-[13px]', on === k ? 'border-ray-500 font-medium text-zinc-950' : 'border-transparent text-zinc-500 hover:text-zinc-900')}>{label}</a>
-  );
-  return <nav className="flex gap-5 border-b border-zinc-200 px-6"><T k="inventory" label="Inventory" to={href(org, 'crypto')} /><T k="pq" label="Post-quantum migration" to={href(org, 'crypto', { view: 'pq' })} /></nav>;
+const cbomLink = (org: string) => <LinkBtn href={`/api/v1${O(org)}/cbom?format=cyclonedx-1.6`} download={`${org}-cbom.json`} title="CycloneDX 1.6">Download CBOM</LinkBtn>;
+function CryptoTabs({ org, on }: { org: string; on: 'inventory' | 'pq' }) {
+  return <Tabs value={on} onChange={(k) => go(org, 'crypto', { view: k === 'pq' ? 'pq' : undefined })} tabs={[{ k: 'inventory', label: 'Inventory' }, { k: 'pq', label: 'Post-quantum migration' }]} />;
 }
 
 export function CryptoPage({ org, params }: { org: string; params: URLSearchParams }) {
@@ -72,15 +68,15 @@ function Migration({ org }: { org: string }) {
   const life = d ? Object.entries(d.lifetimes as Record<string, number>).map(([k, v]) => `${k} ${v} ${v === 1 ? 'year' : 'years'}`).join(', ') : '';
   return (
     <div className="flex h-full flex-col">
-      <Header title="Cryptography" sub={d ? `${d.rows.length} assets use algorithms a quantum computer could break` : ''} right={cbomLink(org)} />
-      <Tabs org={org} on="pq" />
+      <Header title="Cryptography" sub={d ? `${d.rows.length} assets use algorithms a quantum computer could break` : ' '} right={cbomLink(org)} />
+      <CryptoTabs org={org} on="pq" />
       {!d ? <Loading error={r.error} /> : (
-        <div className="min-h-0 flex-1 overflow-auto px-6 pb-6 pt-4">
+        <div className="min-h-0 flex-1 overflow-auto px-5 pb-8 pt-5 md:px-8">
           <Stats cols={5}>
-            {['first', 'next', 'unknown', 'later'].map((w) => <a key={w} href={`#wave-${w}`} onClick={(e) => { e.preventDefault(); document.getElementById(`wave-${w}`)?.scrollIntoView({ behavior: 'smooth' }); }} className="hover:bg-zinc-50"><Stat label={WAVE[w].title} value={d.counts[w]} t={d.counts[w] ? WAVE[w].t : undefined} /></a>)}
+            {['first', 'next', 'unknown', 'later'].map((w) => <a key={w} href={`#wave-${w}`} onClick={(e) => { e.preventDefault(); document.getElementById(`wave-${w}`)?.scrollIntoView({ behavior: 'smooth' }); }} className="hover:!bg-zinc-50"><Stat label={WAVE[w].title} value={d.counts[w]} t={d.counts[w] ? WAVE[w].t : undefined} /></a>)}
             <Stat label="Already quantum-safe" value={d.counts.safe} sub={d.counts.not_assessed ? `${d.counts.not_assessed} more not assessed` : undefined} />
           </Stats>
-          <p className="mt-3 max-w-[90ch] text-[13px] text-zinc-600">
+          <p className="mt-4 max-w-[90ch] text-zinc-600">
             NIST deprecates RSA, elliptic-curve and Diffie-Hellman algorithms after <b>{d.timeline.deprecated_after}</b> and disallows them after <b>{d.timeline.disallowed_after}</b>, at any key size (<a className="text-ray-700 hover:underline" href={d.timeline.url} target="_blank" rel="noreferrer">{d.timeline.source}</a>).
             {' '}The order assumes data stays sensitive for: {life}. Change this with <code className="mono rounded bg-zinc-100 px-1 text-[12px]">data_lifetime_years</code> in <a className="text-ray-700 hover:underline" href={href(org, 'settings')}>Settings</a>.
           </p>
@@ -89,24 +85,25 @@ function Migration({ org }: { org: string }) {
             const rows: MRow[] = d.rows.filter((x: MRow) => x.wave === w);
             if (!rows.length) return null;
             return (
-              <section key={w} id={`wave-${w}`} className="mt-6">
+              <section key={w} id={`wave-${w}`} className="mt-9">
                 <h2 className="text-[15px] font-semibold text-zinc-950">{WAVE[w].title} <span className="font-normal text-zinc-500">{rows.length}</span></h2>
-                <p className="mb-2 max-w-[90ch] text-[12.5px] text-zinc-600">{WAVE[w].text}</p>
+                <p className="mb-3 mt-0.5 max-w-[90ch] text-[13px] text-zinc-500">{WAVE[w].text}</p>
+                <Panel><div className="overflow-x-auto">
                 <table className="w-full min-w-[980px] table-fixed border-separate border-spacing-0 text-[13px]">
                   <colgroup><col className="w-[24%]" /><col className="w-[22%]" /><col className="w-[30%]" /><col className="w-[24%]" /></colgroup>
-                  <thead><tr>{['Asset', 'Used in', w === 'later' ? 'Why later' : 'Data and why', 'Replace with'].map((h) => <th key={h} className="border-b border-zinc-200 px-2 py-2 text-left text-[12px] font-medium text-zinc-500">{h}</th>)}</tr></thead>
+                  <thead><tr>{['Asset', 'Used in', w === 'later' ? 'Why later' : 'Data and why', 'Replace with'].map((h) => <th key={h} className="border-b border-zinc-200 px-4 py-2 text-left text-[12.5px] font-medium text-zinc-500">{h}</th>)}</tr></thead>
                   <tbody>
                     {rows.map((x) => (
-                      <tr key={x.key} className="align-top hover:bg-ray-50/60">
-                        <td className="border-b border-zinc-100 px-2 py-2">
+                      <tr key={x.key} className="align-top hover:bg-zinc-50 [&:last-child>td]:border-0">
+                        <td className="border-b border-zinc-100 px-4 py-3">
                           <a className="mono block truncate font-medium text-ray-700 hover:underline" title={x.name} href={cryptoPage(org, x.key)}>{x.name}</a>
                           <div className="truncate text-[11.5px] text-zinc-500">{TYPE[x.asset_type] ?? x.asset_type}{x.purpose !== 'Unknown' ? ` · ${PURPOSE[x.purpose] ?? x.purpose}` : ''}</div>
                         </td>
-                        <td className="border-b border-zinc-100 px-2 py-2">
+                        <td className="border-b border-zinc-100 px-4 py-3">
                           <div className="truncate" title={x.service}>{x.service}{x.public && <span className="ml-1.5"><Chip t="warn">public</Chip></span>}</div>
                           <div className="mono truncate text-[11.5px] text-zinc-500" title={x.bound_label ?? x.location ?? ''}>{x.bound_label ?? x.location ?? ''}</div>
                         </td>
-                        <td className="border-b border-zinc-100 px-2 py-2">
+                        <td className="border-b border-zinc-100 px-4 py-3">
                           {w !== 'later' && x.data && x.data.length > 0 && (
                             <div className="mb-1 flex flex-wrap gap-1">
                               {x.data.slice(0, 4).map((f, i) => <span key={i} className="inline-flex items-center gap-1 text-[12px]" title={f.where}><span className="mono">{f.name}</span><SensTag s={f.tag} /></span>)}
@@ -115,11 +112,12 @@ function Migration({ org }: { org: string }) {
                           )}
                           <div className="text-[12px] text-zinc-600">{x.reason}</div>
                         </td>
-                        <td className="border-b border-zinc-100 px-2 py-2 text-[12.5px] text-zinc-800">{x.replacement}</td>
+                        <td className="border-b border-zinc-100 px-4 py-3 text-[12.5px] text-zinc-800">{x.replacement}</td>
                       </tr>
                     ))}
                   </tbody>
                 </table>
+                </div></Panel>
               </section>
             );
           })}
@@ -133,24 +131,24 @@ function Migration({ org }: { org: string }) {
 export function CryptoCard({ org, rows, empty }: { org: string; rows: (Row & { via: string | null })[]; empty?: string }) {
   if (!rows?.length && !empty) return null;
   return (
-    <Card title={`Cryptography (${rows.length})`}>
+    <Section title={`Cryptography (${rows.length})`}>
       {rows.length ? (
-        <ul className="space-y-2">
+        <ul className="space-y-3">
           {rows.map((x) => (
             <li key={x.key} className="min-w-0">
               <div className="flex items-center gap-2">
                 <a className="mono min-w-0 truncate text-[12.5px] font-medium text-ray-700 hover:underline" title={x.name} href={cryptoPage(org, x.key)}>{x.name}</a>
-                {x.worst && <Sev s={x.worst} />}
+                {x.worst && <Sev s={x.worst} icon />}
               </div>
-              <div className="text-[11.5px] text-zinc-500">
+              <div className="text-[12.5px] text-zinc-500">
                 {x.purpose === 'Unknown' ? 'Purpose unknown' : PURPOSE[x.purpose] ?? x.purpose}{x.key_source !== 'No key' && x.key_source !== 'Unknown' ? ` · key: ${x.key_source.toLowerCase()}` : ''}{x.quantum_safe === false ? ' · not quantum-safe' : ''}
               </div>
-              {x.via && <div className="mono truncate text-[11px] text-zinc-500" title={x.via}>in {x.via}</div>}
+              {x.via && <div className="mono truncate text-[12px] text-zinc-500" title={x.via}>in {x.via}</div>}
             </li>
           ))}
         </ul>
-      ) : <div className="text-[12.5px] text-zinc-500">{empty}</div>}
-    </Card>
+      ) : <p className="text-zinc-500">{empty}</p>}
+    </Section>
   );
 }
 
@@ -174,14 +172,9 @@ function Inventory({ org, params }: { org: string; params: URLSearchParams }) {
     unbound: data.filter((x) => !x.bound_kind).length,
     pq: data.filter((x) => x.quantum_safe === false).length,
   };
-  const Select = ({ k, label, o, fmt }: { k: string; label: string; o: string[]; fmt?: (v: string) => string }) => (
-    <select aria-label={label} value={f[k] ?? ''} onChange={(e) => set(k, e.target.value)} className={cx('h-8 rounded-md border bg-surface px-2 text-[12.5px]', f[k] ? 'border-ray-400 text-ray-800' : 'border-zinc-300')}>
-      <option value="">{label}: all</option>
-      {o.map((v) => <option key={v} value={v}>{fmt ? fmt(v) : v}</option>)}
-    </select>
-  );
+  const Select = ({ k, label, o, fmt }: { k: string; label: string; o: string[]; fmt?: (v: string) => string }) => <Pick label={label} options={o} value={f[k] ?? ''} onPick={(v) => set(k, v)} fmt={fmt ?? ((v) => v)} />;
   const Tile = ({ state, label, value, t }: { state: string; label: string; value: number; t?: 'bad' | 'warn' }) => (
-    <button onClick={() => set('state', f.state === state ? '' : state)} className={cx('text-left hover:bg-zinc-50', f.state === state && 'bg-ray-50')}>
+    <button onClick={() => set('state', f.state === state ? '' : state)} className={cx('text-left', f.state === state ? '!bg-ray-50' : 'hover:!bg-zinc-50')}>
       <Stat label={label} value={value} t={value ? t : undefined} />
     </button>
   );
@@ -190,50 +183,50 @@ function Inventory({ org, params }: { org: string; params: URLSearchParams }) {
     <div className="flex h-full flex-col">
       <Header
         title="Cryptography"
-        sub={r.data ? `${data.length} crypto assets in ${new Set(data.map((x) => x.service)).size} services: algorithms, protocols, certificates and key material` : ''}
+        sub={r.data ? `${data.length} algorithms, protocols, certificates and keys found in ${new Set(data.map((x) => x.service)).size} services` : ' '}
         right={cbomLink(org)}
       />
-      <Tabs org={org} on="inventory" />
-      <div className="px-6 pt-4">
+      <CryptoTabs org={org} on="inventory" />
+      <div className="px-5 pt-5 md:px-8">
         <Stats cols={5}>
-          <button onClick={() => set('state', '')} className={cx('text-left hover:bg-zinc-50', !f.state && 'bg-ray-50')}><Stat label="All assets" value={data.length} /></button>
+          <button onClick={() => set('state', '')} className={cx('text-left', !f.state ? '!bg-ray-50' : 'hover:!bg-zinc-50')}><Stat label="All assets" value={data.length} /></button>
           <Tile state="findings" label="With open findings" value={stat.findings} t="bad" />
           <Tile state="in_code" label="Keys in code or repo" value={stat.hardcoded} t="bad" />
           <Tile state="unbound" label="Not linked to an endpoint" value={stat.unbound} t="warn" />
           <Tile state="not_quantum_safe" label="Not quantum-safe" value={stat.pq} t="warn" />
         </Stats>
       </div>
-      <div className="flex flex-wrap items-center gap-2 px-6 py-3">
-        <input value={text} onChange={(e) => setText(e.target.value)} placeholder="Search name, algorithm, library, file…" className="h-8 w-72 rounded-md border border-zinc-300 bg-surface px-2.5 text-[12.5px]" />
+      <div className="flex flex-wrap items-center gap-2 px-5 py-4 md:px-8">
+        <Search value={text} onChange={(e) => setText(e.target.value)} placeholder="Search name, algorithm, library or file" className="w-72" />
         <Select k="type" label="Type" o={opts.type} fmt={(v) => TYPE[v] ?? v} />
         <Select k="purpose" label="Purpose" o={opts.purpose} fmt={(v) => PURPOSE[v] ?? v} />
         <Select k="key" label="Key source" o={opts.key} />
         <Select k="service" label="Service" o={opts.service} />
-        {(Object.keys(f).length > 0 || text) && <button onClick={() => { setF({}); setText(''); }} className="text-[12px] text-zinc-500 hover:underline">Clear filters</button>}
-        <span className="ml-auto text-[12px] text-zinc-500">{rows.length} shown</span>
+        {(Object.keys(f).length > 0 || text) && <button onClick={() => { setF({}); setText(''); }} className="h-8 rounded-lg px-3 text-[13px] font-medium text-zinc-600 hover:bg-zinc-100">Clear</button>}
+        {rows.length !== data.length && <span className="ml-auto text-[13px] tabular-nums text-zinc-500">{rows.length} of {data.length}</span>}
       </div>
-      <div className="min-h-0 flex-1 overflow-auto px-6 pb-6">
+      <div className="min-h-0 flex-1 overflow-auto px-5 pb-8 md:px-8">
         {!r.data ? <Loading error={r.error} /> : (
           <table className="w-full min-w-[1120px] table-fixed border-separate border-spacing-0 text-[13px]">
             <colgroup><col className="min-w-64" /><col className="w-36" /><col className="w-48" /><col className="w-44" /><col className="w-48" /><col className="w-24" /><col className="w-24" /></colgroup>
             <thead className="sticky top-0 z-10 bg-surface">
-              <tr>{['Asset', 'Purpose', 'Service', 'Key source', 'Protects', 'Quantum-safe', 'Findings'].map((h) => <th key={h} className="border-b border-zinc-200 px-2 py-2 text-left text-[11.5px] font-medium uppercase tracking-wide text-zinc-500">{h}</th>)}</tr>
+              <tr>{['Asset', 'Purpose', 'Service', 'Key source', 'Protects', 'Quantum-safe', 'Findings'].map((h) => <th key={h} className="border-b border-zinc-200 px-4 py-2 text-left text-[12.5px] font-medium text-zinc-500">{h}</th>)}</tr>
             </thead>
             <tbody>
               {rows.map((x) => (
-                <tr key={x.key} onClick={() => go(org, 'crypto-asset', { key: x.key })} className="cursor-pointer hover:bg-ray-50/60">
-                  <td className="border-b border-zinc-100 px-2 py-2">
+                <tr key={x.key} onClick={() => go(org, 'crypto-asset', { key: x.key })} className="cursor-pointer hover:bg-zinc-50">
+                  <td className="border-b border-zinc-100 px-4 py-3">
                     <div className="mono truncate font-medium text-zinc-900" title={x.name}>{x.name}</div>
                     <div className="truncate text-[11.5px] text-zinc-500">{TYPE[x.asset_type] ?? x.asset_type}{x.primitive ? ` · ${PRIMITIVE[x.primitive] ?? x.primitive}` : ''}{x.library ? ` · ${x.library}` : ''}</div>
                   </td>
-                  <td className="border-b border-zinc-100 px-2 py-2 text-[12px]">{x.purpose === 'Unknown' ? <span className="text-zinc-400">Unknown</span> : PURPOSE[x.purpose] ?? x.purpose}</td>
-                  <td className="truncate border-b border-zinc-100 px-2 py-2 text-[12px]" title={x.service}>{x.service}</td>
-                  <td className="border-b border-zinc-100 px-2 py-2"><KeyChip label={x.key_source} managed={x.key_managed} /></td>
-                  <td className="border-b border-zinc-100 px-2 py-2">
-                    {x.bound_label ? <><div className="mono truncate text-[12px]" title={x.bound_label}>{x.bound_label}</div><div className="text-[11px] text-zinc-500">{BOUND[x.bound_kind!] ?? x.bound_kind}</div></> : <span className="text-[12px] text-zinc-400">Not linked</span>}
+                  <td className="border-b border-zinc-100 px-4 py-3">{x.purpose === 'Unknown' ? <span className="text-zinc-400">Unknown</span> : PURPOSE[x.purpose] ?? x.purpose}</td>
+                  <td className="truncate border-b border-zinc-100 px-4 py-3" title={x.service}>{x.service}</td>
+                  <td className="border-b border-zinc-100 px-4 py-3"><KeyChip label={x.key_source} managed={x.key_managed} /></td>
+                  <td className="border-b border-zinc-100 px-4 py-3">
+                    {x.bound_label ? <><div className="mono truncate text-[12px]" title={x.bound_label}>{x.bound_label}</div><div className="text-[11px] text-zinc-500">{BOUND[x.bound_kind!] ?? x.bound_kind}</div></> : <span className="text-zinc-400">Not linked</span>}
                   </td>
-                  <td className="border-b border-zinc-100 px-2 py-2"><Quantum q={x.quantum_safe} /></td>
-                  <td className="border-b border-zinc-100 px-2 py-2">{x.findings ? <span className="inline-flex items-center gap-1.5"><Sev s={x.worst} />{x.findings > 1 && <span className="text-[11px] text-zinc-500">×{x.findings}</span>}</span> : <span className="text-[12px] text-zinc-400">None</span>}</td>
+                  <td className="border-b border-zinc-100 px-4 py-3"><Quantum q={x.quantum_safe} /></td>
+                  <td className="border-b border-zinc-100 px-4 py-3">{x.findings ? <span className="inline-flex items-center gap-2"><Sev s={x.worst} icon /><span className="tabular-nums text-zinc-700">{x.findings}</span></span> : null}</td>
                 </tr>
               ))}
               {!rows.length && <tr><td colSpan={7}><Empty>{data.length ? 'No crypto assets match these filters' : 'No crypto assets yet. Scan a repository or import a CBOM (see the README).'}</Empty></td></tr>}
@@ -247,15 +240,7 @@ function Inventory({ org, params }: { org: string; params: URLSearchParams }) {
 
 // ---------------------------------------------------------------- Asset page
 
-function Dl({ rows }: { rows: [string, ReactNode][] }) {
-  const shown = rows.filter(([, v]) => v != null && v !== '' && v !== false);
-  if (!shown.length) return <div className="text-zinc-400">Nothing recorded</div>;
-  return (
-    <dl className="grid grid-cols-[140px_minmax(0,1fr)] gap-x-3 gap-y-2 text-[13px]">
-      {shown.map(([k, v]) => <Fragment key={k}><dt className="text-zinc-500">{k}</dt><dd className="min-w-0 break-words text-zinc-800">{v}</dd></Fragment>)}
-    </dl>
-  );
-}
+const Dl = ({ rows }: { rows: [string, ReactNode][] }) => <Facts wide rows={rows} />;
 const yesNo = (v: unknown, bad: 'true' | 'false') => (v == null ? null : <Chip t={String(v) === bad ? 'bad' : 'good'}>{v ? 'Yes' : 'No'}</Chip>);
 const unk = (v: any): any => (v == null || v === '' || v === 'Unknown' ? null : v);
 
@@ -365,39 +350,56 @@ export function CryptoAssetPage({ org, k }: { org: string; k: string }) {
 
   return (
     <div>
-      <div className="border-b border-zinc-200 px-6 pb-4 pt-5">
-        <div className="flex items-center gap-1.5 text-[12px] text-zinc-500">
-          <a href={href(org, 'crypto')} className="hover:underline">Cryptography</a> /
-          <a href={href(org, 'crypto', { service: a.service })} className="hover:underline">{a.service}</a>
-        </div>
-        <div className="mt-2 flex flex-wrap items-center gap-2">
-          <span className="rounded-md bg-zinc-100 px-1.5 py-0.5 text-[11.5px] font-medium text-zinc-700">{TYPE[a.asset_type] ?? a.asset_type}</span>
-          {worst ? <Sev s={worst} /> : <span className="text-[12px] text-emerald-700">No open findings</span>}
-          <Source s={a.source} />
-        </div>
-        <h1 className="mono mt-2 text-[22px] font-semibold leading-tight tracking-[-0.015em] text-zinc-950">{a.name}</h1>
-        <div className="mt-1 text-zinc-600">{purpose.label} in <a className="hover:underline" href={href(org, 'service', { name: a.service })}>{a.service}</a></div>
-      </div>
-
-      <div className="grid grid-cols-[minmax(0,1fr)_340px] gap-4 p-6">
-        <div className="grid content-start gap-4">
-          <Card title="What it is used for">
-            <p className="text-[14px] leading-relaxed text-zinc-800">{purpose.text}</p>
+      <Header
+        crumbs={[['Cryptography', href(org, 'crypto')], [a.service, href(org, 'crypto', { service: a.service })]]}
+        title={<span className="mono text-[21px]">{a.name}</span>}
+        sub={<span className="flex flex-wrap items-center gap-x-3 gap-y-1">{worst ? <Sev s={worst} /> : null}<span>{purpose.label} in <a className="text-zinc-700 hover:underline" href={href(org, 'service', { name: a.service })}>{a.service}</a></span><Tag>{TYPE[a.asset_type] ?? a.asset_type}</Tag></span>}
+      />
+      <Body className="border-t border-zinc-100">
+        <Split rail={<>
+          <Section title={`Findings (${findings.length})`}><FindingList brief org={org} items={findings} empty="No rule fires on this asset." /></Section>
+          {migration && (
+            <Section title="Post-quantum migration" right={<a className="text-[12px] text-ray-700 hover:underline" href={href(org, 'crypto', { view: 'pq' })}>See the order</a>}>
+              <div className="font-medium text-zinc-900">{WAVE[migration.wave].title}</div>
+              <p className="mt-1 text-[12.5px] text-zinc-600">{migration.reason}.</p>
+              <p className="mt-2 text-[12.5px] text-zinc-600">Replace with: <span className="text-zinc-800">{migration.replacement}</span></p>
+            </Section>
+          )}
+          {related.length > 0 && (
+            <Section title="Related crypto in the same file">
+              <ul className="space-y-1.5">
+                {related.map((x: any) => (
+                  <li key={x.key}><a className="mono text-[12.5px] text-ray-700 hover:underline" href={cryptoPage(org, x.key)}>{x.name}</a> <span className="text-[11.5px] text-zinc-500">{TYPE[x.asset_type] ?? x.asset_type}{x.purpose !== 'Unknown' ? ` · ${PURPOSE[x.purpose] ?? x.purpose}` : ''}</span></li>
+                ))}
+              </ul>
+            </Section>
+          )}
+          <Section title="Details">
+            <Dl rows={[
+              ['Service', <a className="hover:underline" href={href(org, 'service', { name: a.service })}>{a.service}</a>],
+              ['Purpose', purpose.label],
+              ['Found by', <>{a.source === 'import' ? `CBOM import${a.tool ? ` (${a.tool})` : ''}` : a.source === 'llm' ? 'Agent' : a.source === 'human' ? 'A person' : 'Scanner'}</>],
+              ['Key', <span className="mono break-all text-[11.5px] text-zinc-500">{a.key}</span>],
+            ]} />
+          </Section>
+        </>}>
+          <Section title="What it is used for">
+            <p className="max-w-[82ch] text-[15px] leading-relaxed text-zinc-900">{purpose.text}</p>
             {a.notes && <p className="mt-2 text-zinc-600">{a.notes}</p>}
-          </Card>
-          <Card title={a.asset_type === 'protocol' ? 'Protocol' : a.asset_type === 'certificate' ? 'Certificate' : a.asset_type === 'related-crypto-material' ? 'Algorithm it is for' : 'Algorithm'}>
+          </Section>
+          <Section title={a.asset_type === 'protocol' ? 'Protocol' : a.asset_type === 'certificate' ? 'Certificate' : a.asset_type === 'related-crypto-material' ? 'Algorithm it is for' : 'Algorithm'}>
             <Dl rows={algorithm} />
-          </Card>
-          <Card title="Key: where it comes from">
+          </Section>
+          <Section title="Key: where it comes from">
             <div className="flex flex-wrap items-center gap-2"><KeyChip label={ks.label} managed={ks.managed} /></div>
             {ks.note && <p className="mt-2 text-[12.5px] text-zinc-600">{ks.note}{ks.from && <>: <a className="mono text-ray-700 hover:underline" href={cryptoPage(org, ks.from)}>open the key material</a></>}</p>}
             {ks.label === 'Unknown' && <p className="mt-2 text-[12.5px] text-zinc-600">The scanner did not find where the key is loaded from. An agent or a person can record it.</p>}
             {/Hard-coded|committed/.test(ks.label) && <p className="mt-2 text-[12.5px] text-red-800">Anyone with read access to the code has the key. Move it to a secrets manager or environment variable and rotate it.</p>}
             {a.material && <div className="mt-3"><Dl rows={[['Material', unk(a.material.type)], ['Size', a.material.size != null ? `${a.material.size} bits` : null], ['Format', unk(a.material.format)]]} /></div>}
-          </Card>
-          <Card title="What it protects"><Protects org={org} p={protects} /></Card>
+          </Section>
+          <Section title="What it protects"><Protects org={org} p={protects} /></Section>
           {encrypted_fields.length > 0 && (
-            <Card title="Stored fields marked encrypted in this service">
+            <Section title="Stored fields marked encrypted in this service">
               <table className="w-full text-[13px]"><tbody>
                 {encrypted_fields.map((x: any, i: number) => (
                   <tr key={i} className="border-b border-zinc-100 last:border-0">
@@ -408,54 +410,13 @@ export function CryptoAssetPage({ org, k }: { org: string; k: string }) {
                   </tr>
                 ))}
               </tbody></table>
-            </Card>
+            </Section>
           )}
-          <Card title={`Where it is in the code (${a.citations?.length ?? 0})`}>
+          <Section title={`Where it is in the code (${a.citations?.length ?? 0})`}>
             {a.citations?.length ? a.citations.map((c: any, i: number) => <Cite key={i} c={c} />) : <div className="text-zinc-400">No code location recorded</div>}
-          </Card>
-        </div>
-
-        <div className="grid content-start gap-4">
-          <Card title={`Findings (${findings.length})`}>
-            {findings.length ? (
-              <ul className="space-y-2">
-                {findings.map((f: any) => (
-                  <li key={f.id}>
-                    <a href={findingPage(org, f.ref)} className="block rounded-md border border-zinc-200 p-2 hover:border-zinc-300 hover:bg-zinc-50">
-                      <div className="flex items-center gap-2"><span className="mono text-[12px] font-medium text-ray-700">{f.ref}</span><Sev s={f.severity} />{f.status !== 'Open' && <span className="text-[11px] text-zinc-500">{f.status.replace('_', ' ')}</span>}</div>
-                      <div className="mt-1 text-[13px] font-medium text-zinc-900">{f.title}</div>
-                    </a>
-                  </li>
-                ))}
-              </ul>
-            ) : <div className="text-zinc-500">No rule fires on this asset.</div>}
-          </Card>
-          {migration && (
-            <Card title="Post-quantum migration" right={<a className="text-[12px] text-ray-700 hover:underline" href={href(org, 'crypto', { view: 'pq' })}>See the order</a>}>
-              <div className="font-medium text-zinc-900">{WAVE[migration.wave].title}</div>
-              <p className="mt-1 text-[12.5px] text-zinc-600">{migration.reason}.</p>
-              <p className="mt-2 text-[12.5px] text-zinc-600">Replace with: <span className="text-zinc-800">{migration.replacement}</span></p>
-            </Card>
-          )}
-          {related.length > 0 && (
-            <Card title="Related crypto in the same file">
-              <ul className="space-y-1.5">
-                {related.map((x: any) => (
-                  <li key={x.key}><a className="mono text-[12.5px] text-ray-700 hover:underline" href={cryptoPage(org, x.key)}>{x.name}</a> <span className="text-[11.5px] text-zinc-500">{TYPE[x.asset_type] ?? x.asset_type}{x.purpose !== 'Unknown' ? ` · ${PURPOSE[x.purpose] ?? x.purpose}` : ''}</span></li>
-                ))}
-              </ul>
-            </Card>
-          )}
-          <Card title="Details">
-            <Dl rows={[
-              ['Service', <a className="hover:underline" href={href(org, 'service', { name: a.service })}>{a.service}</a>],
-              ['Purpose', purpose.label],
-              ['Found by', <>{a.source === 'import' ? `CBOM import${a.tool ? ` (${a.tool})` : ''}` : a.source === 'llm' ? 'Agent' : a.source === 'human' ? 'A person' : 'Scanner'}</>],
-              ['Key', <span className="mono break-all text-[11.5px] text-zinc-500">{a.key}</span>],
-            ]} />
-          </Card>
-        </div>
-      </div>
+          </Section>
+                </Split>
+      </Body>
     </div>
   );
 }

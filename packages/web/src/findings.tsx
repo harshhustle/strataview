@@ -1,32 +1,28 @@
 /**
- * Findings: a datatable with one row per occurrence (SV-12-3), and a page per finding.
+ * Findings: grouped by problem (one rule) or by service, with the selected occurrence explained beside the list; a flat
+ * sortable table for people who want one; and a page per finding.
  * SV-12 is the issue (one rule in one service); SV-12-3 is one place it occurs.
  */
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
-  columnFilteringFeature,
-  createFilteredRowModel,
   createPaginatedRowModel,
   createSortedRowModel,
-  filterFn_equalsString,
-  filterFn_includesString,
-  globalFilteringFeature,
   rowPaginationFeature,
-  rowSelectionFeature,
   rowSortingFeature,
   sortFn_text,
   tableFeatures,
   useTable,
   type ColumnDef,
 } from '@tanstack/react-table';
-import { api, go, href, useApi } from './api.ts';
-import { Card, Cite, Confidence, Empty, Loading, PathChain, Sev, SEV_ORDER, cx } from './ui.tsx';
-import { Header, findingHref } from './pages.tsx';
+import { api, go, href, keepParams, useApi } from './api.ts';
+import {
+  Body, Btn, Cite, Code, Confidence, Empty, Facts, Fold, Header, Icon, LinkBtn, Loading, Panel, PathChain, Pick, Search, Section, Segmented, SevBar, SevFilter, Sev, SEV_ORDER, SEV_RANK,
+  SidePanel, Split, confidenceLabel, countSev, cx, human, plural,
+} from './ui.tsx';
+import { findingHref } from './pages.tsx';
 
 const O = (org: string) => `/orgs/${encodeURIComponent(org)}`;
-const SEV_RANK: Record<string, number> = { Critical: 0, High: 1, Medium: 2, Low: 3, Info: 4 };
 const CONF_ORDER = ['confirmed', 'agent', 'scanner', 'unassessed'];
-const CONF_LABEL: Record<string, string> = { confirmed: 'Confirmed', agent: 'Agent-judged', scanner: 'Scanner-detected', unassessed: 'Not yet assessed' };
 const TRIAGE = ['Open', 'Accepted_Risk', 'False_Positive', 'Fixed'];
 const EMPTY: any[] = [];
 
@@ -34,7 +30,7 @@ export const findingPage = (org: string, ref: string) => href(org, 'finding', { 
 
 /** Inline `code` in explanation text. */
 export function Md({ t }: { t: string }) {
-  return <>{t.split(/(`[^`]+`)/g).map((p, i) => (p.startsWith('`') && p.endsWith('`') ? <code key={i} className="mono rounded bg-zinc-100 px-1 text-[0.92em] text-zinc-800">{p.slice(1, -1)}</code> : p))}</>;
+  return <>{(t ?? '').split(/(`[^`]+`)/g).map((p, i) => (p.startsWith('`') && p.endsWith('`') ? <code key={i} className="mono break-words rounded bg-zinc-100 px-1 text-[0.9em] text-zinc-900">{p.slice(1, -1)}</code> : p))}</>;
 }
 
 /** What a finding is about, in a few words: the endpoint, call or data store. */
@@ -44,380 +40,427 @@ export function targetLabel(f: any) {
 }
 
 const refNum = (r: string) => (r ?? '').replace(/^SV-/, '').split('-').map(Number);
+const byRef = (a: any, b: any) => { const x = refNum(a.ref), y = refNum(b.ref); return x[0] - y[0] || (x[1] ?? 0) - (y[1] ?? 0); };
+const bySev = (a: any, b: any) => SEV_RANK[a.severity] - SEV_RANK[b.severity] || byRef(a, b);
 async function setStatus(org: string, items: any[], status: string, note?: string) {
   for (const x of items) await api(`${O(org)}/triage`, { method: 'PUT', body: JSON.stringify({ finding_id: x.id, status, note: note ?? x.note ?? '' }) });
 }
 
-// ---------------------------------------------------------------- table setup (module scope: stable inputs)
+// ---------------------------------------------------------------- Grouping
 
-const features = tableFeatures({
-  rowSortingFeature,
-  columnFilteringFeature,
-  globalFilteringFeature,
-  rowPaginationFeature,
-  rowSelectionFeature,
-  sortedRowModel: createSortedRowModel(),
-  filteredRowModel: createFilteredRowModel(),
-  paginatedRowModel: createPaginatedRowModel(),
-  sortFns: { text: sortFn_text },
-  filterFns: { includesString: filterFn_includesString, equalsString: filterFn_equalsString },
-});
+export interface Group { key: string; label: string; items: any[]; worst: string; fix?: string; subs: { ref: string; label: string; items: any[] }[] }
+/** Groups by problem or by service. Inside a group, each sub-group is one issue (the same rule in the same service). */
+export function groupFindings(items: any[], by: 'problem' | 'service'): Group[] {
+  const m = new Map<string, any[]>();
+  for (const f of items) { const k = by === 'problem' ? f.title : f.service; m.set(k, [...(m.get(k) ?? []), f]); }
+  return [...m].map(([key, list]) => {
+    list.sort(bySev);
+    const subs = new Map<string, any[]>();
+    for (const f of list) subs.set(f.group_ref, [...(subs.get(f.group_ref) ?? []), f]);
+    return { key, label: key, items: list, worst: list[0].severity, fix: by === 'problem' ? list[0].remediation : undefined, subs: [...subs].map(([ref, xs]) => ({ ref, label: by === 'problem' ? xs[0].service : xs[0].title, items: xs })) };
+  }).sort((a, b) => {
+    // Worst first, then whichever has more at that severity.
+    const n = (g: Group) => g.items.filter((x) => x.severity === g.worst).length;
+    return SEV_RANK[a.worst] - SEV_RANK[b.worst] || n(b) - n(a) || b.items.length - a.items.length;
+  });
+}
 
+/** A short list of findings for the page of the thing they are about. */
+export function FindingList({ org, items, empty = 'No findings', brief }: { org: string; items: any[]; empty?: string; brief?: boolean }) {
+  if (!items.length) return <p className="text-zinc-500">{empty}</p>;
+  return (
+    <Panel>
+      {[...items].sort((a, b) => Number(a.status !== 'Open') - Number(b.status !== 'Open') || bySev(a, b)).map((f) => (
+        <a key={f.id} href={findingPage(org, f.ref)} className={cx('group block border-b border-zinc-100 px-4 py-3 last:border-0 hover:bg-zinc-50', f.status !== 'Open' && 'opacity-65')}>
+          <div className="flex items-center gap-2.5"><Sev s={f.severity} icon /><span className="min-w-0 flex-1 font-medium text-zinc-950">{f.title}</span>{f.status !== 'Open' && <span className="text-[12px] text-zinc-500">{human(f.status)}</span>}<span className="mono text-[12px] text-zinc-400 group-hover:text-ray-700">{f.ref}</span></div>
+          {!brief && <p className="mt-0.5 line-clamp-2 pl-[24px] text-[13px] text-zinc-600"><Md t={f.explanation?.scenario || f.description} /></p>}
+        </a>
+      ))}
+    </Panel>
+  );
+}
+
+// ---------------------------------------------------------------- Flat table (module scope: stable inputs)
+
+const features = tableFeatures({ rowSortingFeature, rowPaginationFeature, sortedRowModel: createSortedRowModel(), paginatedRowModel: createPaginatedRowModel(), sortFns: { text: sortFn_text } });
 const columns: ColumnDef<typeof features, any>[] = [
-  {
-    id: 'select',
-    enableSorting: false,
-    header: ({ table }) => (
-      <input type="checkbox" aria-label="Select all on this page" checked={table.getIsAllPageRowsSelected()} onChange={() => table.toggleAllPageRowsSelected()} onClick={(e) => e.stopPropagation()} />
-    ),
-    cell: ({ row }) => <input type="checkbox" aria-label="Select row" checked={row.getIsSelected()} onClick={(e) => e.stopPropagation()} onChange={row.getToggleSelectedHandler()} />,
-  },
-  {
-    id: 'ref', accessorKey: 'ref', header: 'ID',
-    sortFn: (a, b) => { const x = refNum(a.original.ref), y = refNum(b.original.ref); return x[0] - y[0] || (x[1] ?? 0) - (y[1] ?? 0); },
-    cell: ({ row }) => <span className="mono whitespace-nowrap text-[12px] font-medium text-ray-700">{row.original.ref}</span>,
-  },
-  {
-    id: 'severity', accessorKey: 'severity', header: 'Severity', filterFn: 'equalsString',
-    sortFn: (a, b) => SEV_RANK[a.original.severity] - SEV_RANK[b.original.severity],
-    cell: ({ row }) => <Sev s={row.original.severity} />,
-  },
+  { id: 'severity', accessorKey: 'severity', header: 'Severity', sortFn: (a, b) => SEV_RANK[a.original.severity] - SEV_RANK[b.original.severity], cell: ({ row }) => <Sev s={row.original.severity} /> },
   {
     id: 'title', accessorFn: (f: any) => `${f.title} ${targetLabel(f)}`, header: 'Finding', sortFn: 'text',
-    cell: ({ row }) => (
-      <div className="min-w-0">
-        <div className="line-clamp-2 font-medium leading-snug text-zinc-900">{row.original.title}</div>
-        <div className="mono truncate text-[11.5px] text-zinc-500">{targetLabel(row.original)}</div>
-      </div>
-    ),
+    cell: ({ row }) => <><div className="truncate font-medium text-zinc-950">{row.original.title}</div><div className="mono truncate text-[12px] text-zinc-500">{targetLabel(row.original)}</div></>,
   },
-  { id: 'category', accessorKey: 'category', header: 'Category', filterFn: 'equalsString', sortFn: 'text', cell: ({ row }) => <span className="text-[12px] text-zinc-700">{row.original.category}</span> },
-  { id: 'service', accessorKey: 'service', header: 'Service', filterFn: 'equalsString', sortFn: 'text', cell: ({ row }) => <span className="text-[12px]">{row.original.service}</span> },
-  {
-    id: 'confidence', accessorKey: 'confidence', header: 'Confidence', filterFn: 'equalsString',
-    sortFn: (a, b) => CONF_ORDER.indexOf(a.original.confidence) - CONF_ORDER.indexOf(b.original.confidence),
-    cell: ({ row }) => <Confidence c={row.original.confidence} />,
-  },
-  { id: 'status', accessorKey: 'status', header: 'Status', sortFn: 'text', cell: ({ row }) => <span className="text-[12px] text-zinc-600">{row.original.status.replace('_', ' ')}</span> },
+  { id: 'service', accessorKey: 'service', header: 'Service', sortFn: 'text', cell: ({ row }) => <span className="block truncate" title={row.original.service}>{row.original.service}</span> },
+  { id: 'confidence', accessorKey: 'confidence', header: 'Confidence', sortFn: (a, b) => CONF_ORDER.indexOf(a.original.confidence) - CONF_ORDER.indexOf(b.original.confidence), cell: ({ row }) => <span className="text-zinc-600">{confidenceLabel(row.original.confidence)}</span> },
+  { id: 'ref', accessorKey: 'ref', header: 'ID', sortFn: (a, b) => byRef(a.original, b.original), cell: ({ row }) => <span className="mono whitespace-nowrap text-[12px] text-zinc-500">{row.original.ref}</span> },
 ];
 
-// ---------------------------------------------------------------- Findings list
-
-export function Findings({ org, params }: { org: string; params: URLSearchParams }) {
-  const status = params.get('status') ?? 'Open';
-  const f = useApi<any[]>(`${O(org)}/findings?status=${status}`);
-  const data = f.data ?? EMPTY;
-  const initialFilters = useMemo(
-    () => (['category', 'severity', 'service', 'confidence'] as const).flatMap((k) => (params.get(k) ? [{ id: k, value: params.get(k)! }] : [])),
-    // Filters come from the link only when the page opens.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [],
-  );
-  const table = useTable({
-    features,
-    columns,
-    data,
-    getRowId: (r: any) => r.id,
-    globalFilterFn: 'includesString',
-    getColumnCanGlobalFilter: (c: any) => ['ref', 'title', 'service', 'category'].includes(c.id),
-    initialState: {
-      sorting: [{ id: 'severity', desc: false }, { id: 'ref', desc: false }],
-      pagination: { pageIndex: 0, pageSize: 50 },
-      columnFilters: initialFilters,
-    },
-  });
-  const options = useMemo(() => {
-    const uniq = (k: string) => [...new Set(data.map((x) => x[k]))].sort();
-    return {
-      category: uniq('category'),
-      severity: SEV_ORDER.filter((s) => data.some((x) => x.severity === s)),
-      service: uniq('service'),
-      confidence: CONF_ORDER.filter((c) => data.some((x) => x.confidence === c)),
-    };
-  }, [data]);
-  const filterVal = (id: string) => (table.getColumn(id)?.getFilterValue() as string) ?? '';
-  const setFilter = (id: string, v: string) => table.getColumn(id)?.setFilterValue(v || undefined);
-  const selected = table.getSelectedRowModel().rows.map((r: any) => r.original);
-  const rows = table.getRowModel().rows;
-  const total = table.getFilteredRowModel().rows.length;
+function FlatTable({ data, sel, onSel, picked, onPick, editable }: { data: any[]; sel: string | null; onSel: (id: string) => void; picked: Set<string>; onPick: (ids: string[], on: boolean) => void; editable: boolean }) {
+  const table = useTable({ features, columns, data, getRowId: (r: any) => r.id, initialState: { sorting: [{ id: 'severity', desc: false }, { id: 'ref', desc: false }], pagination: { pageIndex: 0, pageSize: 50 } } });
   const { pageIndex, pageSize } = table.state.pagination;
-  const activeFilters = table.state.columnFilters.length + (table.state.globalFilter ? 1 : 0);
-  const byCategory = useMemo(() => data.reduce((a: Record<string, number>, x) => ((a[x.category] = (a[x.category] ?? 0) + 1), a), {}), [data]);
-
-  const Select = ({ id, label, opts, fmt }: { id: string; label: string; opts: string[]; fmt?: (v: string) => string }) => (
-    <select aria-label={label} value={filterVal(id)} onChange={(e) => setFilter(id, e.target.value)} className={cx('h-8 rounded-md border bg-surface px-2 text-[12.5px]', filterVal(id) ? 'border-ray-400 text-ray-800' : 'border-zinc-300')}>
-      <option value="">{label}: all</option>
-      {opts.map((o) => <option key={o} value={o}>{fmt ? fmt(o) : o}</option>)}
-    </select>
-  );
-
+  const rows = table.getRowModel().rows;
+  const ids = rows.map((r) => r.id);
+  const all = ids.length > 0 && ids.every((i) => picked.has(i));
   return (
-    <div className="flex h-full flex-col">
-      <Header
-        title="Findings"
-        sub={f.data ? `${data.length} ${status ? status.replace('_', ' ').toLowerCase() : ''} findings in ${new Set(data.map((x) => x.group_ref)).size} issues · IDs read SV-issue-occurrence` : ''}
-        right={<a href={href(org, 'coverage')} className="text-[12px] text-zinc-500 hover:underline">Coverage gaps are on the Coverage page →</a>}
-      />
-
-      <div className="flex flex-wrap gap-2 border-b border-zinc-200 px-6 py-3">
-        {Object.entries(byCategory).sort((a, b) => b[1] - a[1]).map(([c, n]) => (
-          <button key={c} onClick={() => setFilter('category', filterVal('category') === c ? '' : c)}
-            className={cx('rounded-md border px-3 py-1.5 text-left', filterVal('category') === c ? 'border-ray-500 bg-ray-50' : 'border-zinc-200 bg-surface hover:border-zinc-300')}>
-            <div className="text-[18px] font-semibold tabular-nums leading-tight text-zinc-900">{n}</div>
-            <div className="text-[11.5px] text-zinc-600">{c}</div>
-          </button>
-        ))}
-      </div>
-
-      <div className="flex flex-wrap items-center gap-2 px-6 py-3">
-        <input
-          value={(table.state.globalFilter as string) ?? ''} onChange={(e) => table.setGlobalFilter(e.target.value)}
-          placeholder="Search ID, finding, endpoint, service…" className="h-8 w-72 rounded-md border border-zinc-300 bg-surface px-2.5 text-[12.5px]"
-        />
-        <Select id="severity" label="Severity" opts={options.severity} />
-        <Select id="category" label="Category" opts={options.category} />
-        <Select id="service" label="Service" opts={options.service} />
-        <Select id="confidence" label="Confidence" opts={options.confidence} fmt={(c) => CONF_LABEL[c] ?? c} />
-        <select aria-label="Status" value={status} onChange={(e) => go(org, 'findings', { status: e.target.value })} className="h-8 rounded-md border border-zinc-300 bg-surface px-2 text-[12.5px]">
-          {[...TRIAGE, ''].map((s) => <option key={s} value={s}>Status: {s ? s.replace('_', ' ') : 'any'}</option>)}
-        </select>
-        {activeFilters > 0 && <button onClick={() => { table.resetColumnFilters(true); table.setGlobalFilter(''); }} className="text-[12px] text-zinc-500 hover:underline">Clear filters</button>}
-        {selected.length > 0 ? (
-          <span className="ml-auto flex items-center gap-1.5 rounded-md bg-ray-50 px-2 py-1 text-[12.5px]">
-            <b>{selected.length} selected</b> · Mark as
-            {TRIAGE.filter((s) => s !== status).map((s) => (
-              <button key={s} onClick={async () => { await setStatus(org, selected, s); table.resetRowSelection(true); f.reload(); }} className="rounded-md border border-zinc-300 bg-surface px-2 py-0.5 hover:bg-zinc-50">{s.replace('_', ' ')}</button>
+    <>
+      <div className="overflow-x-auto">
+        <table className="w-full min-w-[680px] table-fixed border-separate border-spacing-0">
+          <colgroup>{editable && <col className="w-10" />}<col className="w-28" /><col /><col className="w-52" /><col className="w-36" /><col className="w-24" /></colgroup>
+          <thead>
+            {table.getHeaderGroups().map((g) => (
+              <tr key={g.id}>
+                {editable && <th className="border-b border-zinc-200 pl-2 text-left"><input type="checkbox" aria-label="Select all on this page" checked={all} onChange={() => onPick(ids, !all)} /></th>}
+                {g.headers.map((h) => {
+                  const sorted = h.column.getIsSorted();
+                  return (
+                    <th key={h.id} aria-sort={sorted === 'asc' ? 'ascending' : sorted === 'desc' ? 'descending' : undefined} className="border-b border-zinc-200 px-2 py-2 text-left text-[12.5px] font-medium text-zinc-500">
+                      <button onClick={h.column.getToggleSortingHandler()} className="inline-flex items-center gap-1 rounded hover:text-zinc-900"><table.FlexRender header={h} />{sorted && <Icon n={sorted === 'asc' ? 'up' : 'down'} size={12} />}</button>
+                    </th>
+                  );
+                })}
+              </tr>
             ))}
-            <button onClick={() => table.resetRowSelection(true)} className="ml-1 text-zinc-500 hover:underline">Clear</button>
-          </span>
-        ) : <span className="ml-auto text-[12px] text-zinc-500">{total} shown</span>}
+          </thead>
+          <tbody>
+            {rows.map((r) => (
+              <tr key={r.id} onClick={() => onSel(r.id)} className={cx('cursor-pointer', sel === r.id ? 'bg-ray-50' : 'hover:bg-zinc-50')}>
+                {editable && <td className="border-b border-zinc-100 pl-2" onClick={(e) => e.stopPropagation()}><input type="checkbox" aria-label={`Select ${r.original.ref}`} checked={picked.has(r.id)} onChange={(e) => onPick([r.id], e.target.checked)} /></td>}
+                {r.getAllCells().map((c) => <td key={c.id} className="border-b border-zinc-100 px-2 py-2.5"><table.FlexRender cell={c} /></td>)}
+              </tr>
+            ))}
+          </tbody>
+        </table>
       </div>
-
-      <div className="min-h-0 flex-1 overflow-auto px-6">
-        {!f.data ? <Loading error={f.error} /> : (
-          <table className="w-full min-w-[960px] table-fixed border-separate border-spacing-0 text-[13px]">
-            <colgroup>
-              <col className="w-9" /><col className="w-20" /><col className="w-24" /><col /><col className="w-40" /><col className="w-44" /><col className="w-32" /><col className="w-24" />
-            </colgroup>
-            <thead className="sticky top-0 z-10 bg-surface">
-              {table.getHeaderGroups().map((g) => (
-                <tr key={g.id}>
-                  {g.headers.map((h) => {
-                    const sorted = h.column.getIsSorted();
-                    return (
-                      <th key={h.id} className="border-b border-zinc-200 px-2 py-2 text-left text-[11.5px] font-medium uppercase tracking-wide text-zinc-500">
-                        {h.column.getCanSort() ? (
-                          <button onClick={h.column.getToggleSortingHandler()} className="inline-flex items-center gap-1 hover:text-zinc-900">
-                            <table.FlexRender header={h} />
-                            <span aria-hidden className="text-zinc-400">{sorted === 'asc' ? '▲' : sorted === 'desc' ? '▼' : '↕'}</span>
-                          </button>
-                        ) : <table.FlexRender header={h} />}
-                      </th>
-                    );
-                  })}
-                </tr>
-              ))}
-            </thead>
-            <tbody>
-              {rows.map((r) => (
-                <tr key={r.id} onClick={() => go(org, 'finding', { ref: r.original.ref })} className={cx('cursor-pointer hover:bg-ray-50/60', r.getIsSelected() && 'bg-ray-50')}>
-                  {r.getAllCells().map((c) => (
-                    <td key={c.id} className="border-b border-zinc-100 px-2 py-2 align-middle" onClick={c.column.id === 'select' ? (e) => { e.stopPropagation(); r.toggleSelected(); } : undefined}>
-                      <table.FlexRender cell={c} />
-                    </td>
-                  ))}
-                </tr>
-              ))}
-              {!rows.length && <tr><td colSpan={8}><Empty>No findings match these filters</Empty></td></tr>}
-            </tbody>
-          </table>
-        )}
-      </div>
-
-      <div className="flex items-center gap-3 border-t border-zinc-200 px-6 py-2 text-[12.5px] text-zinc-600">
-        <span>{total ? `${pageIndex * pageSize + 1}–${Math.min(total, (pageIndex + 1) * pageSize)} of ${total}` : '0'}</span>
-        <select aria-label="Rows per page" value={pageSize} onChange={(e) => table.setPageSize(Number(e.target.value))} className="rounded-md border border-zinc-300 bg-surface px-1.5 py-0.5">
+      <div className="flex flex-wrap items-center gap-3 py-3 text-[13px] text-zinc-500">
+        <span>{data.length ? `${pageIndex * pageSize + 1} to ${Math.min(data.length, (pageIndex + 1) * pageSize)} of ${data.length}` : ''}</span>
+        <select aria-label="Rows per page" value={pageSize} onChange={(e) => table.setPageSize(Number(e.target.value))} className="h-8 rounded-lg border px-2">
           {[25, 50, 100, 250].map((n) => <option key={n} value={n}>{n} per page</option>)}
         </select>
-        <span className="ml-auto flex items-center gap-1">
-          <button disabled={!table.getCanPreviousPage()} onClick={() => table.previousPage()} className="rounded-md border px-2 py-0.5 disabled:opacity-40">← Prev</button>
-          <span className="px-2">Page {pageIndex + 1} of {Math.max(1, table.getPageCount())}</span>
-          <button disabled={!table.getCanNextPage()} onClick={() => table.nextPage()} className="rounded-md border px-2 py-0.5 disabled:opacity-40">Next →</button>
-        </span>
+        <span className="ml-auto flex gap-2"><Btn disabled={!table.getCanPreviousPage()} onClick={() => table.previousPage()}>Previous</Btn><Btn disabled={!table.getCanNextPage()} onClick={() => table.nextPage()}>Next</Btn></span>
       </div>
+    </>
+  );
+}
+
+// ---------------------------------------------------------------- Grouped list
+
+const CAP = 30;
+function GroupRow({ org, g, by, open, onOpen, sel, onSel, picked, onPick, editable }: {
+  org: string; g: Group; by: 'problem' | 'service'; open: boolean; onOpen: () => void; sel: string | null; onSel: (id: string) => void; picked: Set<string>; onPick: (ids: string[], on: boolean) => void; editable: boolean;
+}) {
+  const [all, setAll] = useState(false);
+  const ids = g.items.map((x) => x.id);
+  const n = ids.filter((i) => picked.has(i)).length;
+  const box = useRef<HTMLInputElement>(null);
+  useEffect(() => { if (box.current) box.current.indeterminate = n > 0 && n < ids.length; });
+  // A selected row past the cap (from a link, or stepping with the keyboard) must still be visible.
+  const showAll = all || (sel != null && ids.indexOf(sel) >= 0 && g.subs.flatMap((s) => s.items).findIndex((x) => x.id === sel) >= CAP);
+  let left = showAll ? Infinity : CAP;
+  return (
+    <section className={cx('border-b border-zinc-200 last:border-0', open && 'bg-paper/60')}>
+      <div className={cx('group flex items-center gap-1 pr-4', !open && 'hover:bg-zinc-50')}>
+        {editable && <span className={cx('pl-4', !n && 'opacity-0 focus-within:opacity-100 group-hover:opacity-100 [@media(hover:none)]:opacity-100')}><input ref={box} type="checkbox" aria-label={`Select all ${ids.length}: ${g.label}`} checked={n === ids.length} onChange={() => onPick(ids, n !== ids.length)} /></span>}
+        <button aria-expanded={open} onClick={onOpen} className={cx('flex min-w-0 flex-1 items-center gap-3 py-3.5 text-left', !editable && 'pl-4')}>
+          <Icon n="chevron" size={13} className={cx('text-zinc-400 transition-transform', open && 'rotate-90')} />
+          <Sev s={g.worst} icon />
+          <span className="min-w-0 flex-1">
+            <span className={cx('block truncate text-[14px] font-medium text-zinc-950', by === 'service' && 'mono text-[13px]')}>{g.label}</span>
+            <span className="block truncate text-[13px] text-zinc-500">{g.fix ?? g.subs.map((s) => s.label).join(', ')}</span>
+          </span>
+          <span className="hidden w-24 shrink-0 text-right text-[13px] text-zinc-500 md:block">{by === 'problem' ? plural(g.subs.length, 'service') : plural(g.subs.length, 'problem')}</span>
+          <span className="flex shrink-0 items-center justify-end gap-3 sm:w-36"><SevBar counts={countSev(g.items)} className="h-1.5 w-20 max-sm:hidden" /><b className="w-9 text-right text-[14px] font-semibold tabular-nums text-zinc-900">{g.items.length}</b></span>
+        </button>
+      </div>
+      {open && (
+        <div className="pb-4 pl-4 pr-4 sm:pl-12">
+          {g.subs.map((s) => {
+            if (left <= 0) return null;
+            const rows = s.items.slice(0, left);
+            left -= rows.length;
+            return (
+              <div key={s.ref} className="mt-2 first:mt-0">
+                <a href={findingPage(org, s.ref)} title={`Open issue ${s.ref}`} className="inline-flex items-baseline gap-2 py-1 text-[13px] text-zinc-600 hover:underline"><span className={by === 'problem' ? 'font-medium' : ''}>{s.label}</span><span className="tabular-nums text-zinc-400">{s.items.length}</span></a>
+                <Panel className="!rounded-lg">
+                  {rows.map((f) => {
+                    const t = targetLabel(f), sp = f.target_type === 'endpoint' ? t.indexOf(' ') : -1;
+                    return (
+                      <div key={f.id} id={`f-${f.id}`} className={cx('group/row flex items-center border-b border-zinc-100 last:border-0', sel === f.id ? 'bg-ray-50' : 'hover:bg-zinc-50')}>
+                        {editable && <span className={cx('pl-3', !picked.size && 'opacity-0 focus-within:opacity-100 group-hover/row:opacity-100 [@media(hover:none)]:opacity-100')}><input type="checkbox" aria-label={`Select ${f.ref}`} checked={picked.has(f.id)} onChange={(e) => onPick([f.id], e.target.checked)} /></span>}
+                        <button onClick={() => onSel(f.id)} aria-current={sel === f.id || undefined} className="flex min-w-0 flex-1 items-center gap-3 px-3 py-2 text-left">
+                          <Sev s={f.severity} icon />
+                          <span className="mono min-w-0 flex-1 truncate text-[12.5px] text-zinc-800" title={t}>{sp > 0 ? <><span className="inline-block w-14 text-[11.5px] text-zinc-500">{t.slice(0, sp)}</span>{t.slice(sp + 1)}</> : t}</span>
+                          {f.confidence !== 'scanner' && <span className="hidden sm:block"><Confidence c={f.confidence} /></span>}
+                          <span className="mono w-16 shrink-0 text-right text-[12px] text-zinc-400">{f.ref}</span>
+                        </button>
+                      </div>
+                    );
+                  })}
+                </Panel>
+              </div>
+            );
+          })}
+          {!showAll && ids.length > CAP && <Btn className="mt-3" onClick={() => setAll(true)}>Show all {ids.length}</Btn>}
+        </div>
+      )}
+    </section>
+  );
+}
+
+// ---------------------------------------------------------------- Findings page
+
+const FILTERS = ['severity', 'category', 'service', 'confidence', 'title'] as const;
+type View = 'problem' | 'service' | 'list';
+
+export function Findings({ org, params, editable }: { org: string; params: URLSearchParams; editable: boolean }) {
+  const [status, setSt] = useState(params.get('status') === 'any' ? '' : params.get('status') ?? 'Open');
+  const [view, setView] = useState<View>((params.get('view') as View) || 'problem');
+  const [filter, setFilter] = useState<Record<string, string>>(() => Object.fromEntries(FILTERS.flatMap((k) => (params.get(k) ? [[k, params.get(k)!]] : []))));
+  const [text, setText] = useState(params.get('q') ?? '');
+  const [sel, setSel] = useState<string | null>(params.get('sel'));
+  const [open, setOpen] = useState<Set<string>>(new Set(params.get('open')?.split('~') ?? []));
+  const [picked, setPicked] = useState<Set<string>>(new Set());
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const r = useApi<any[]>(`${O(org)}/findings?status=${status}`);
+  const data = r.data ?? EMPTY;
+
+  // The address always describes the current view, so Back from a finding, reload and shared links all land here again.
+  useEffect(() => {
+    keepParams(org, 'findings', { ...filter, status: status === 'Open' ? undefined : status || 'any', view: view === 'problem' ? undefined : view, q: text || undefined, sel: sel ?? undefined, open: [...open].join('~') || undefined });
+  }, [org, filter, status, view, text, sel, open]);
+
+  const match = (f: any, skip?: string) => FILTERS.every((k) => k === skip || !filter[k] || f[k] === filter[k]) && (!text || `${f.ref} ${f.title} ${f.service} ${f.category} ${targetLabel(f)}`.toLowerCase().includes(text.toLowerCase()));
+  const rows = useMemo(() => data.filter((f) => match(f)), [data, filter, text]);
+  const sevs = useMemo(() => countSev(data.filter((f) => match(f, 'severity'))), [data, filter, text]);
+  const groups = useMemo(() => (view === 'list' ? [] : groupFindings([...rows], view)), [rows, view]);
+  const uniq = (k: string) => [...new Set(data.map((x) => x[k]))].sort();
+  const set = (k: string, v: string) => setFilter((o) => { const n = { ...o }; if (v) n[k] = v; else delete n[k]; return n; });
+  const filtered = Object.keys(filter).length > 0 || !!text;
+  // One group left (after filtering or following a link): no reason to make people open it.
+  const isOpen = (k: string) => open.has(k) || (groups.length === 1 && !open.has(`-${k}`));
+  const toggle = (k: string) => setOpen((o) => { const n = new Set(o); if (isOpen(k)) { n.delete(k); if (groups.length === 1) n.add(`-${k}`); } else { n.add(k); n.delete(`-${k}`); } return n; });
+
+  const cur = sel ? data.find((x) => x.id === sel) ?? null : null;
+  const order = useMemo(() => (view === 'list' ? [...rows].sort(bySev) : groups.flatMap((g) => (isOpen(g.key) ? g.subs.flatMap((s) => s.items) : []))), [rows, groups, open, view]);
+  const at = order.findIndex((x) => x.id === sel);
+  const step = (d: number) => {
+    const next = order[at + d];
+    if (!next || at < 0) return;
+    setSel(next.id);
+    requestAnimationFrame(() => document.getElementById(`f-${next.id}`)?.scrollIntoView({ block: 'nearest' }));
+  };
+  useEffect(() => {
+    if (!cur) return;
+    const f = (e: KeyboardEvent) => {
+      if (/^(INPUT|TEXTAREA|SELECT)$/.test((e.target as HTMLElement).tagName) || e.metaKey || e.ctrlKey) return;
+      if (e.key === 'j' || e.key === 'ArrowDown') { e.preventDefault(); step(1); }
+      if (e.key === 'k' || e.key === 'ArrowUp') { e.preventDefault(); step(-1); }
+    };
+    addEventListener('keydown', f);
+    return () => removeEventListener('keydown', f);
+  });
+  const pick = (ids: string[], on: boolean) => setPicked((o) => { const n = new Set(o); for (const i of ids) if (on) n.add(i); else n.delete(i); return n; });
+  // Only what the current filters show can be changed in bulk, so a hidden row is never triaged by accident.
+  const chosen = rows.filter((x) => picked.has(x.id));
+  const mark = async (s: string) => {
+    setBusy(true); setError(null);
+    try { await setStatus(org, chosen, s); setPicked(new Set()); } catch (e: any) { setError(String(e.message ?? e)); }
+    setBusy(false); r.reload();
+  };
+  const problems = new Set(data.map((x) => x.title)).size, services = new Set(data.map((x) => x.service)).size;
+  const name = status ? human(status).toLowerCase() : '';
+
+  return (
+    <div className="relative flex h-full">
+      <div className="min-w-0 flex-1 overflow-auto">
+        <Header
+          title="Findings"
+          sub={r.data ? (data.length ? <>{plural(data.length, `${name} finding`.trim())}, but only <b className="font-medium text-zinc-900">{plural(problems, 'kind')} of problem</b>, across {plural(services, 'service')}.</> : `No ${name} findings.`) : ' '}
+          right={<Pick label="Any status" options={TRIAGE} value={status} onPick={(v) => { setSt(v); setSel(null); setPicked(new Set()); }} />}
+        />
+        <div className="space-y-5 px-5 pb-24 md:px-8">
+          {!r.data ? <Loading error={r.error} /> : (
+            <>
+              {data.length > 0 && <SevFilter counts={sevs} value={filter.severity} onPick={(s) => set('severity', s)} />}
+              <div className="flex flex-wrap items-center gap-2">
+                <Segmented label="Group findings" value={view} onChange={(v) => { setView(v); setOpen(new Set()); }} options={[['problem', 'By problem'], ['service', 'By service'], ['list', 'List']]} />
+                <Search value={text} onChange={(e) => setText(e.target.value)} placeholder="Search endpoint, service or ID" className="w-64" />
+                <Pick label="Category" options={uniq('category')} value={filter.category ?? ''} onPick={(v) => set('category', v)} />
+                <Pick label="Service" options={uniq('service')} value={filter.service ?? ''} onPick={(v) => set('service', v)} fmt={(v) => v} />
+                <Pick label="Confidence" options={CONF_ORDER.filter((c) => data.some((x) => x.confidence === c))} value={filter.confidence ?? ''} onPick={(v) => set('confidence', v)} fmt={confidenceLabel} />
+                {filter.title && <button onClick={() => set('title', '')} title="Remove this filter" className="inline-flex h-8 max-w-72 items-center gap-1.5 rounded-lg border border-ray-400 bg-ray-50 px-2.5 text-[13px] text-ray-800"><span className="truncate">{filter.title}</span><Icon n="close" size={12} /></button>}
+                {filtered && <Btn quiet onClick={() => { setFilter({}); setText(''); }}>Clear</Btn>}
+                {filtered && <span className="ml-auto text-[13px] tabular-nums text-zinc-500">{rows.length} of {data.length}</span>}
+              </div>
+              {!rows.length ? <Panel><Empty>{data.length ? 'No findings match these filters.' : 'Nothing here.'}</Empty></Panel>
+                : view === 'list' ? <FlatTable data={rows} sel={sel} onSel={(id) => setSel(sel === id ? null : id)} picked={picked} onPick={pick} editable={editable} />
+                : <Panel>{groups.map((g) => <GroupRow key={g.key} org={org} g={g} by={view} open={isOpen(g.key)} onOpen={() => toggle(g.key)} sel={sel} onSel={(id) => setSel(sel === id ? null : id)} picked={picked} onPick={pick} editable={editable} />)}</Panel>}
+              <p className="text-[13px] text-zinc-500">Places the scanner could not look at are listed under <a className="underline underline-offset-2 hover:text-zinc-900" href={href(org, 'coverage')}>Coverage</a>, not here.</p>
+            </>
+          )}
+        </div>
+        {(chosen.length > 0 || error) && (
+          <div className="sticky bottom-5 z-10 mx-5 flex justify-center md:mx-8">
+            <div className="sv-rise flex flex-wrap items-center gap-1 rounded-xl bg-zinc-900 py-1.5 pl-4 pr-1.5 text-[13px] text-white shadow-[0_12px_32px_-8px_oklch(0.2_0.02_260/0.5)]">
+              {error ? <span role="alert" className="text-red-200">{error}</span> : <><b className="mr-2 font-medium tabular-nums">{busy ? 'Saving…' : `${chosen.length} selected`}</b>
+                {TRIAGE.filter((s) => s !== status).map((s) => <button key={s} disabled={busy} onClick={() => mark(s)} className="h-8 rounded-lg px-2.5 hover:bg-white/15 disabled:opacity-50">{human(s)}</button>)}</>}
+              <button aria-label="Clear selection" onClick={() => { setPicked(new Set()); setError(null); }} className="flex size-8 items-center justify-center rounded-lg text-zinc-400 hover:bg-white/15 hover:text-white"><Icon n="close" size={14} /></button>
+            </div>
+          </div>
+        )}
+      </div>
+      {cur && (
+        <SidePanel label={`Finding ${cur.ref}`} onClose={() => setSel(null)} bar={
+          <>
+            <button aria-label="Previous finding" title="Previous (K)" disabled={at <= 0} onClick={() => step(-1)} className="flex size-8 items-center justify-center rounded-lg text-zinc-500 hover:bg-zinc-100 disabled:opacity-30"><Icon n="up" /></button>
+            <button aria-label="Next finding" title="Next (J)" disabled={at < 0 || at >= order.length - 1} onClick={() => step(1)} className="flex size-8 items-center justify-center rounded-lg text-zinc-500 hover:bg-zinc-100 disabled:opacity-30"><Icon n="down" /></button>
+            <LinkBtn quiet href={findingPage(org, cur.ref)}>Open full page</LinkBtn>
+          </>
+        }>
+          <FindingDetail key={cur.id} org={org} f={cur} editable={editable} onChange={() => { r.reload(); }} />
+        </SidePanel>
+      )}
     </div>
   );
 }
 
-// ---------------------------------------------------------------- Finding page
+// ---------------------------------------------------------------- One finding, explained
 
-/** The explanation body: risk, impact, reach, facts with evidence, fix. */
-function Narrative({ f }: { f: any }) {
+/** In reading order: what could happen, how it is reached, how to fix it, and the evidence that says so. */
+function Story({ f, compact }: { f: any; compact?: boolean }) {
   const ex = f.explanation ?? { facts: [], path: [], impact: [], scenario: f.description, fix: { summary: f.remediation } };
   const shown = new Set(ex.facts.filter((x: any) => x.citation).map((x: any) => `${x.citation.file_path}:${x.citation.line_start}`));
   const more = (f.citations ?? []).filter((c: any) => !shown.has(`${c.file_path}:${c.line_start}`));
-  const H = ({ children }: { children: React.ReactNode }) => <h3 className="mb-2 text-[13px] font-semibold text-zinc-900">{children}</h3>;
+  const H = ({ children }: { children: ReactNode }) => <h2 className={cx('mb-2 font-semibold text-zinc-950', compact ? 'text-[13.5px]' : 'text-[15px]')}>{children}</h2>;
   return (
-    <div className="grid gap-4">
-      <Card>
-        <H>What could go wrong</H>
-        <p className="text-[14px] leading-relaxed text-zinc-800"><Md t={ex.scenario || f.description} /></p>
-        {ex.impact?.length > 0 && (
-          <ul className="mt-3 space-y-1.5">
-            {ex.impact.map((t: string, i: number) => <li key={i} className="rounded-md border-l-2 border-red-500 bg-red-50 px-3 py-2 text-[13px] text-red-900"><Md t={t} /></li>)}
-          </ul>
-        )}
-      </Card>
-      {ex.path?.length > 0 && <Card><H>How it is reached</H><PathChain nodes={ex.path} /></Card>}
-      <Card>
-        <H>What we found</H>
-        <ol className="space-y-3">
-          {ex.facts.map((x: any, i: number) => (
-            <li key={i} className="text-zinc-700">
-              <div className="flex gap-2"><span className="mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full bg-zinc-100 text-[11px] font-medium text-zinc-600">{i + 1}</span><span className="pt-0.5"><Md t={x.text} /></span></div>
-              {x.citation && <div className="pl-7"><Cite c={x.citation} /></div>}
-            </li>
-          ))}
-        </ol>
-        {more.length > 0 && <div className="mt-3">{more.map((c: any, i: number) => <Cite key={i} c={c} />)}</div>}
-      </Card>
-      <Card>
-        <H>How to fix</H>
-        <p className="text-zinc-700"><Md t={ex.fix?.summary ?? f.remediation} /></p>
-        {ex.fix?.snippet && <pre className="mono mt-2 overflow-x-auto rounded-md border border-zinc-200 bg-zinc-50 px-3 py-2 text-[12px] leading-relaxed text-zinc-800">{ex.fix.snippet}</pre>}
-      </Card>
+    <div className={compact ? 'space-y-6' : 'max-w-[82ch] space-y-9'}>
+      <section>
+        {!compact && <H>What could go wrong</H>}
+        <p className={cx('leading-relaxed text-zinc-900', compact ? 'text-[14px]' : 'text-[15.5px]')}><Md t={ex.scenario || f.description} /></p>
+        {ex.impact?.map((t: string, i: number) => <p key={i} className="mt-3 rounded-lg bg-red-50 px-3.5 py-2.5 leading-relaxed text-red-900"><Md t={t} /></p>)}
+      </section>
+      {ex.path?.length > 0 && <section><H>How it is reached</H><PathChain nodes={ex.path} /></section>}
+      <section>
+        <H>How to fix it</H>
+        <p className="leading-relaxed text-zinc-700"><Md t={ex.fix?.summary ?? f.remediation} /></p>
+        {ex.fix?.snippet && <div className="mt-3"><Code>{ex.fix.snippet}</Code></div>}
+      </section>
+      {(ex.facts.length > 0 || more.length > 0) && (
+        <section>
+          <H>Evidence</H>
+          <ol className="space-y-4">
+            {ex.facts.map((x: any, i: number) => (
+              <li key={i} className="grid grid-cols-[18px_minmax(0,1fr)] text-zinc-700"><span className="tabular-nums text-zinc-400">{i + 1}</span><div><Md t={x.text} />{x.citation && <Cite c={x.citation} />}</div></li>
+            ))}
+          </ol>
+          {more.map((c: any, i: number) => <Cite key={i} c={c} />)}
+        </section>
+      )}
     </div>
   );
 }
 
-function Triage({ org, f, onChange }: { org: string; f: any; onChange: () => void }) {
+function Triage({ org, f, editable, onChange }: { org: string; f: any; editable: boolean; onChange: () => void }) {
   const [note, setNote] = useState(f.note ?? '');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const save = async (s: string) => {
+    setBusy(true); setError(null);
+    try { await setStatus(org, [f], s, note); onChange(); } catch (e: any) { setError(String(e.message ?? e)); }
+    setBusy(false);
+  };
+  if (!editable) return <div><div className="font-medium text-zinc-900">{human(f.status)}</div>{f.note && <p className="mt-1 text-zinc-600">{f.note}</p>}</div>;
   return (
     <div>
-      <div className="mb-1 text-[12px] text-zinc-500">Status: <b className="text-zinc-800">{f.status.replace('_', ' ')}</b></div>
-      <textarea value={note} onChange={(e) => setNote(e.target.value)} placeholder="Note (why accepted / false positive)…" className="h-16 w-full rounded-md border p-2" />
-      <div className="mt-2 flex flex-wrap gap-2">
-        {TRIAGE.filter((s) => s !== f.status).map((s) => (
-          <button key={s} onClick={async () => { await setStatus(org, [f], s, note); onChange(); }} className="rounded-md border px-2 py-1 hover:bg-zinc-50">{s.replace('_', ' ')}</button>
+      <div role="group" aria-label="Status" className="grid grid-cols-2 gap-1.5">
+        {TRIAGE.map((s) => (
+          <button key={s} aria-pressed={f.status === s} disabled={busy} onClick={() => f.status !== s && save(s)}
+            className={cx('flex h-8 items-center justify-center gap-1.5 rounded-lg border text-[13px]', f.status === s ? 'border-zinc-900 bg-zinc-900 font-medium text-white' : 'border-zinc-200 text-zinc-700 hover:border-zinc-300 hover:bg-zinc-50')}>
+            {f.status === s && <Icon n="check" size={13} />}{human(s)}
+          </button>
         ))}
       </div>
+      <textarea aria-label="Note" value={note} onChange={(e) => setNote(e.target.value)} placeholder="Add a note, for example why the risk is accepted" rows={2} className="mt-2 w-full rounded-lg border !border-zinc-200 px-2.5 py-2 text-[13px]" />
+      {note !== (f.note ?? '') && <Btn disabled={busy} onClick={() => save(f.status)}>Save note</Btn>}
+      {error && <p role="alert" className="mt-1 text-red-700">{error}</p>}
     </div>
   );
 }
 
-function Meta({ k, children }: { k: string; children: React.ReactNode }) {
-  return <><dt className="text-zinc-500">{k}</dt><dd className="min-w-0 text-zinc-800">{children}</dd></>;
+/** Compact version for side panels. */
+export function FindingDetail({ org, f, editable, onChange }: { org: string; f: any; editable: boolean; onChange: () => void }) {
+  return (
+    <div className="space-y-6">
+      <div>
+        <div className="flex flex-wrap items-center gap-2.5"><Sev s={f.severity} /><span className="mono text-[12px] text-zinc-500">{f.ref}</span>{f.confidence !== 'scanner' && <Confidence c={f.confidence} />}</div>
+        <h2 className="mt-1.5 text-[18px] font-semibold leading-snug tracking-[-0.015em] text-zinc-950">{f.title}</h2>
+        <div className="mt-1.5 text-[13px] text-zinc-500"><a className="mono break-all text-ray-700 hover:underline" href={findingHref(org, f)}>{targetLabel(f)}</a><br />in <a className="hover:underline" href={href(org, 'service', { name: f.service })}>{f.service}</a></div>
+      </div>
+      <Triage key={f.id + f.status} org={org} f={f} editable={editable} onChange={onChange} />
+      <Story f={f} compact />
+    </div>
+  );
 }
 
 /** Occurrences of one issue (SV-12), each linking to its own page. */
-function Occurrences({ org, items, current, onChange }: { org: string; items: any[]; current?: string; onChange: () => void }) {
+function Occurrences({ org, items, current, editable, onChange }: { org: string; items: any[]; current?: string; editable: boolean; onChange: () => void }) {
+  const [all, setAll] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const open = items.filter((x) => x.status === 'Open');
+  const list = [...items].sort(byRef);
+  const mark = async (s: string) => { setError(null); try { await setStatus(org, open, s); } catch (e: any) { setError(String(e.message ?? e)); } onChange(); };
   return (
-    <Card title={`Occurrences (${items.length})`} right={open.length > 1 ? (
-      <span className="flex items-center gap-1 text-[12px] text-zinc-500">Mark all open as
-        {TRIAGE.filter((s) => s !== 'Open').map((s) => <button key={s} onClick={async () => { await setStatus(org, open, s); onChange(); }} className="rounded-md border px-1.5 py-0.5 hover:bg-zinc-50">{s.replace('_', ' ')}</button>)}
-      </span>
+    <Section title={current ? `Same problem in this service (${items.length})` : `Where it happens (${items.length})`} right={editable && open.length > 1 ? (
+      <span className="flex flex-wrap items-center gap-1 text-[13px] text-zinc-500">Mark all {open.length} open as{TRIAGE.filter((s) => s !== 'Open').map((s) => <Btn key={s} quiet className="!px-2" onClick={() => mark(s)}>{human(s)}</Btn>)}</span>
     ) : undefined}>
-      <table className="w-full text-[13px]">
-        <tbody>
-          {[...items].sort((a, b) => refNum(a.ref)[1] - refNum(b.ref)[1]).map((x) => (
-            <tr key={x.id} onClick={() => go(org, 'finding', { ref: x.ref })} className={cx('cursor-pointer border-b border-zinc-100 last:border-0 hover:bg-ray-50/60', x.ref === current && 'bg-ray-50')}>
-              <td className="mono w-24 py-1.5 text-[12px] text-ray-700">{x.ref}</td>
-              <td className="w-24"><Sev s={x.severity} /></td>
-              <td className="mono truncate text-[12px]">{targetLabel(x)}</td>
-              <td className="w-36"><Confidence c={x.confidence} /></td>
-              <td className="w-28 text-[12px] text-zinc-500">{x.status.replace('_', ' ')}</td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
-    </Card>
+      {error && <p role="alert" className="mb-2 text-red-700">{error}</p>}
+      <Panel>
+        {(all ? list : list.slice(0, 10)).map((x) => (
+          <a key={x.id} href={findingPage(org, x.ref)} aria-current={x.ref === current ? 'true' : undefined} className={cx('flex items-center gap-3 border-b border-zinc-100 px-4 py-2.5 last:border-0', x.ref === current ? 'bg-ray-50' : 'hover:bg-zinc-50')}>
+            <Sev s={x.severity} icon /><span className="mono min-w-0 flex-1 truncate text-[12.5px] text-zinc-800">{targetLabel(x)}</span>
+            {x.status !== 'Open' && <span className="text-[12px] text-zinc-500">{human(x.status)}</span>}<span className="mono text-[12px] text-zinc-400">{x.ref}</span>
+          </a>
+        ))}
+      </Panel>
+      {!all && list.length > 10 && <Btn className="mt-3" onClick={() => setAll(true)}>Show all {list.length}</Btn>}
+    </Section>
   );
 }
 
-export function FindingPage({ org, refId }: { org: string; refId: string }) {
+export function FindingPage({ org, refId, editable }: { org: string; refId: string; editable: boolean }) {
   const r = useApi<any>(`${O(org)}/finding?ref=${encodeURIComponent(refId)}`);
   if (!r.data) return <Loading error={r.error} />;
   const { finding: f, items, group_ref } = r.data;
   const head = f ?? items[0];
-  const crumbs = (
-    <div className="flex items-center gap-1.5 text-[12px] text-zinc-500">
-      <a href={href(org, 'findings')} className="hover:underline">Findings</a> /
-      {f ? <><a href={findingPage(org, group_ref)} className="mono hover:underline">{group_ref}</a> / <span className="mono text-zinc-800">{f.ref}</span></> : <span className="mono text-zinc-800">{group_ref}</span>}
-    </div>
-  );
+  const service = <a className="text-zinc-700 hover:underline" href={href(org, 'service', { name: head.service })}>{head.service}</a>;
   return (
     <div>
-      <div className="border-b border-zinc-200 px-6 pb-4 pt-5">
-        {crumbs}
-        <div className="mt-2 flex flex-wrap items-center gap-2">
-          <span className="mono rounded-md bg-ray-50 px-2 py-0.5 text-[13px] font-semibold text-ray-800">{f ? f.ref : group_ref}</span>
-          <Sev s={f ? f.severity : [...items].sort((a, b) => SEV_RANK[a.severity] - SEV_RANK[b.severity])[0].severity} />
-          <span className="rounded-md bg-zinc-100 px-1.5 py-0.5 text-[11.5px] font-medium text-zinc-700">{head.category}</span>
-          {f && <span className="text-[12px] text-zinc-500">{f.status.replace('_', ' ')}</span>}
-        </div>
-        <h1 className="mt-2 text-[22px] font-semibold leading-tight tracking-[-0.015em] text-zinc-950">{head.title}</h1>
-        <div className="mt-1 text-zinc-600">
-          {f ? <><span className="mono">{targetLabel(f)}</span> in <a className="hover:underline" href={href(org, 'service', { name: f.service })}>{f.service}</a></>
-            : <>{items.length} occurrence(s) in <a className="hover:underline" href={href(org, 'service', { name: head.service })}>{head.service}</a></>}
-        </div>
-      </div>
-
-      <div className="grid grid-cols-[minmax(0,1fr)_320px] gap-4 p-6">
-        <div className="grid content-start gap-4">
-          {f ? <Narrative f={f} /> : (
-            <Card title="About this issue">
-              <p className="text-zinc-700">{items.length} place(s) in <b>{head.service}</b> where this rule fires. Open one to see its evidence and fix; the fix is usually the same for all of them.</p>
-              <p className="mt-2 text-zinc-700"><Md t={head.explanation?.fix?.summary ?? head.remediation} /></p>
-            </Card>
+      <Header
+        crumbs={[['Findings', href(org, 'findings')], ...(f ? [[<span className="mono">{group_ref}</span>, findingPage(org, group_ref)], [<span className="mono">{f.ref}</span>]] : [[<span className="mono">{group_ref}</span>]]) as any]}
+        title={head.title}
+        sub={<span className="flex flex-wrap items-center gap-x-3 gap-y-1"><Sev s={f ? f.severity : [...items].sort(bySev)[0].severity} />{f ? <span><a className="mono break-all text-[13px] text-ray-700 hover:underline" href={findingHref(org, f)}>{targetLabel(f)}</a> in {service}</span> : <span>{plural(items.length, 'place')} in {service}</span>}</span>}
+        right={f?.target_type === 'endpoint' && <LinkBtn href={href(org, 'flow', { key: f.target_key })}>Trace the request</LinkBtn>}
+      />
+      <Body className="border-t border-zinc-100">
+        <Split rail={
+          <>
+            {f && <Section title="Status"><Triage key={f.id + f.status} org={org} f={f} editable={editable} onChange={r.reload} /></Section>}
+            {f && <Section title="How sure we are"><Confidence c={f.confidence} /><p className="mt-2 text-[13px] text-zinc-600">{f.explanation?.confidence_reason}</p></Section>}
+            <Section title="Classification">
+              <Facts rows={[
+                ['Category', head.category],
+                ['OWASP API', head.owasp],
+                ['CWE', head.cwe?.length > 0 && head.cwe.map((c: string) => <a key={c} className="mr-2 text-ray-700 hover:underline" target="_blank" rel="noreferrer" href={`https://cwe.mitre.org/data/definitions/${c.slice(4)}.html`}>{c}</a>)],
+                ['Rule', <span className="mono text-[12.5px]">{head.rule}</span>],
+              ]} />
+            </Section>
+          </>
+        }>
+          {f ? <Story f={f} /> : (
+            <Section title="How to fix it"><p className="max-w-[82ch] text-[15px] leading-relaxed text-zinc-800"><Md t={head.explanation?.fix?.summary ?? head.remediation} /></p><p className="mt-2 text-zinc-500">The fix is usually the same everywhere it happens. Open one below for its evidence and code.</p></Section>
           )}
-          <Occurrences org={org} items={items} current={f?.ref} onChange={r.reload} />
-        </div>
-        <div className="grid content-start gap-4">
-          <Card title="Details">
-            <dl className="grid grid-cols-[92px_minmax(0,1fr)] gap-x-2 gap-y-2 text-[12.5px]">
-              <Meta k="ID"><span className="mono">{f ? f.ref : group_ref}</span></Meta>
-              {f && <Meta k="Issue"><a className="mono text-ray-700 hover:underline" href={findingPage(org, group_ref)}>{group_ref}</a> · {items.length} occurrence(s)</Meta>}
-              <Meta k="Category">{head.category}</Meta>
-              <Meta k="Rule"><span className="mono">{head.rule}</span></Meta>
-              {head.owasp && <Meta k="OWASP API">{head.owasp}</Meta>}
-              {head.cwe?.length > 0 && <Meta k="CWE">{head.cwe.map((c: string) => <a key={c} className="mr-2 hover:underline" target="_blank" rel="noreferrer" href={`https://cwe.mitre.org/data/definitions/${c.slice(4)}.html`}>{c}</a>)}</Meta>}
-              <Meta k="Service"><a className="hover:underline" href={href(org, 'service', { name: head.service })}>{head.service}</a></Meta>
-              {f && <Meta k="Target"><a className="mono break-all text-ray-700 hover:underline" href={findingHref(org, f)}>{targetLabel(f)}</a></Meta>}
-              {f?.target_type === 'endpoint' && <Meta k="Flow"><a className="text-ray-700 hover:underline" href={href(org, 'flow', { key: f.target_key })}>View request flow →</a></Meta>}
-            </dl>
-          </Card>
-          {f && (
-            <>
-              <Card title="How sure we are">
-                <Confidence c={f.confidence} />
-                <p className="mt-2 text-[12.5px] text-zinc-600">{f.explanation?.confidence_reason}</p>
-              </Card>
-              <Card title="Triage"><Triage key={f.id + f.status} org={org} f={f} onChange={r.reload} /></Card>
-            </>
-          )}
-        </div>
-      </div>
-    </div>
-  );
-}
-
-/** Compact version for side panels (Coverage page). */
-export function FindingDetail({ org, f, onChange }: { org: string; f: any; onChange: () => void }) {
-  return (
-    <div>
-      <div className="flex flex-wrap items-center gap-1.5">
-        <a href={findingPage(org, f.ref)} className="mono rounded-md bg-ray-50 px-1.5 py-0.5 text-[12px] font-semibold text-ray-800 hover:underline">{f.ref}</a>
-        <Sev s={f.severity} />
-        <span className="text-[11.5px] text-zinc-500">{f.category}</span>
-      </div>
-      <h2 className="mt-2 text-[15px] font-semibold text-zinc-950">{f.title}</h2>
-      <p className="mt-2 text-zinc-700"><Md t={f.explanation?.scenario || f.description} /></p>
-      <ul className="mt-3 space-y-2">
-        {(f.explanation?.facts ?? []).map((x: any, i: number) => <li key={i} className="text-zinc-700"><Md t={x.text} />{x.citation && <Cite c={x.citation} />}</li>)}
-      </ul>
-      <p className="mt-3 text-zinc-700"><Md t={f.explanation?.fix?.summary ?? f.remediation} /></p>
-      <div className="mt-4"><Triage key={f.id + f.status} org={org} f={f} onChange={onChange} /></div>
+          {(!f || items.length > 1) && <Occurrences org={org} items={items} current={f?.ref} editable={editable} onChange={r.reload} />}
+        </Split>
+      </Body>
     </div>
   );
 }

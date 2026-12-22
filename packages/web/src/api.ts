@@ -33,15 +33,16 @@ export function useApi<T = any>(path: string | null) {
 
 /** Hash router: #/<org>/<page>?a=b */
 export function useRoute() {
-  const parse = () => {
+  const parse = (n: number) => {
     const h = location.hash.replace(/^#\/?/, '');
     const [p, qs] = h.split('?');
     const [org, page = 'overview', ...rest] = p.split('/').map(decodeURIComponent);
-    return { org: org || '', page, rest, params: new URLSearchParams(qs ?? '') };
+    return { org: org || '', page, rest, params: new URLSearchParams(qs ?? ''), n };
   };
-  const [r, setR] = useState(parse);
+  // n counts navigations, so a page that keeps its own view state in the address (see keepParams) still resets on a real one.
+  const [r, setR] = useState(() => parse(0));
   useEffect(() => {
-    const f = () => setR(parse());
+    const f = () => setR((old) => parse(old.n + 1));
     addEventListener('hashchange', f);
     return () => removeEventListener('hashchange', f);
   }, []);
@@ -50,3 +51,14 @@ export function useRoute() {
 export const href = (org: string, page: string, params?: Record<string, string | undefined>) =>
   `#/${encodeURIComponent(org)}/${page}${params && q(params) ? `?${q(params)}` : ''}`;
 export const go = (org: string, page: string, params?: Record<string, string | undefined>) => { location.hash = href(org, page, params); };
+
+/** Writes a page's view state (tab, filters, selection) into the address without navigating, so Back and shared links restore it. */
+export const keepParams = (org: string, page: string, params: Record<string, string | undefined>) => {
+  const to = href(org, page, params);
+  if (location.hash !== to) history.replaceState(history.state, '', to);
+};
+/** A tab kept in the address as ?tab=. `base` is what identifies the page (its key or name). */
+export function useTab(org: string, page: string, base: Record<string, string | undefined>, first: string): [string, (t: string) => void] {
+  const [tab, set] = useState(() => new URLSearchParams(location.hash.split('?')[1] ?? '').get('tab') ?? first);
+  return [tab, (t) => { set(t); keepParams(org, page, { ...base, tab: t === first ? undefined : t }); }];
+}

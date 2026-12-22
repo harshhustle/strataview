@@ -1,12 +1,13 @@
 @import "tailwindcss";
 
 /* ============================================================================
-   StrataView visual language: "survey instrument".
-   Bedrock: cool, slightly blue-tinted neutrals (every gray carries hue 250-260).
-   Ray: one cobalt accent with a single job: focus, links, selection.
-   Severity keeps its own warm scale, so the accent never competes with risk.
-   The zinc and sky scales are re-pointed here so every screen (and any new one
-   written with plain Tailwind zinc/sky classes) picks the palette up.
+   StrataView visual language: "clear air".
+   White working surface, hairline rules, cool neutrals (hue 250-260), generous space.
+   Colour is spent only where something needs attention: healthy values stay gray,
+   severity has its own warm scale, and one cobalt accent (ray) means focus, links
+   and selection. Pages answer first and keep the evidence one click away.
+   The zinc and sky scales are re-pointed here so plain Tailwind classes pick the
+   palette up.
    ========================================================================== */
 @theme {
   --font-sans: "IBM Plex Sans", "Segoe UI Variable Text", "Segoe UI", ui-sans-serif, system-ui, -apple-system, sans-serif;
@@ -14,11 +15,11 @@
 
   /* Bedrock neutrals (replace Tailwind's zinc). */
   --color-zinc-50:  oklch(0.982 0.003 250);
-  --color-zinc-100: oklch(0.962 0.005 250);
-  --color-zinc-200: oklch(0.918 0.008 250);
+  --color-zinc-100: oklch(0.966 0.004 250);
+  --color-zinc-200: oklch(0.925 0.006 250);
   --color-zinc-300: oklch(0.866 0.011 252);
-  --color-zinc-400: oklch(0.70 0.016 254);
-  --color-zinc-500: oklch(0.55 0.018 255);
+  --color-zinc-400: oklch(0.66 0.016 254);
+  --color-zinc-500: oklch(0.53 0.018 255);
   --color-zinc-600: oklch(0.445 0.02 256);
   --color-zinc-700: oklch(0.37 0.021 257);
   --color-zinc-800: oklch(0.28 0.021 258);
@@ -48,20 +49,19 @@
   --color-sky-900: var(--color-ray-900);
 
   /* Surfaces. */
-  --color-paper: oklch(0.974 0.004 250);   /* page */
-  --color-surface: oklch(0.995 0.002 250); /* panels, tables */
-  --color-bedrock: oklch(0.2 0.022 260);   /* sidebar */
-  --color-bedrock-2: oklch(0.255 0.024 260);
-  --color-bedrock-3: oklch(0.32 0.026 260);
+  --color-paper: oklch(0.98 0.003 250);    /* sidebar, wells */
+  --color-surface: oklch(1 0 0);           /* page, panels, tables */
+  --color-bedrock: oklch(0.2 0.022 260);   /* code blocks */
 
   --ease-out-quart: cubic-bezier(0.25, 1, 0.5, 1);
-  --radius-panel: 10px;
+  --radius-panel: 12px;
 }
 
 :root { color-scheme: light; }
 html, body, #root { height: 100%; }
 body {
-  @apply bg-paper text-zinc-900 antialiased text-[13px];
+  @apply bg-surface text-zinc-800 antialiased text-[13.5px];
+  line-height: 1.5;
   text-rendering: optimizeLegibility;
 }
 .mono { font-family: var(--font-mono); font-feature-settings: "zero"; }
@@ -73,7 +73,7 @@ p { text-wrap: pretty; }
 :where(input:not([type="checkbox"]):not([type="radio"]), select, textarea) {
   background-color: var(--color-surface);
   border-color: var(--color-zinc-300);
-  border-radius: 6px;
+  border-radius: 8px;
   transition: border-color 140ms var(--ease-out-quart), box-shadow 140ms var(--ease-out-quart);
 }
 :where(input, select, textarea):hover { border-color: var(--color-zinc-400); }
@@ -90,7 +90,18 @@ button:disabled { cursor: not-allowed; }
 * { scrollbar-width: thin; scrollbar-color: var(--color-zinc-300) transparent; }
 
 /* Small section label (replaces all-caps eyebrows). */
-.label { font-size: 11.5px; font-weight: 600; color: var(--color-zinc-500); letter-spacing: 0.01em; }
+.label { font-size: 12px; font-weight: 500; color: var(--color-zinc-500); }
+
+/* Folding sections use native <details>: the chevron turns, the marker goes. */
+summary { cursor: pointer; list-style: none; }
+summary::-webkit-details-marker { display: none; }
+summary:focus-visible { outline: 2px solid var(--color-ray-500); outline-offset: -2px; border-radius: 8px; }
+details > summary .sv-chev { transition: transform 160ms var(--ease-out-quart); }
+details[open] > summary .sv-chev { transform: rotate(90deg); }
+
+/* The detail panel slides in from the side it lives on. */
+@keyframes sv-slide { from { opacity: 0; transform: translateX(12px); } to { opacity: 1; transform: none; } }
+.sv-slide { animation: sv-slide 180ms var(--ease-out-quart) both; }
 
 /* Command palette: a short rise, no bounce. */
 @keyframes sv-rise { from { opacity: 0; transform: translateY(6px) scale(0.985); } to { opacity: 1; transform: none; } }
@@ -98,7 +109,8 @@ button:disabled { cursor: not-allowed; }
 .sv-rise { animation: sv-rise 160ms var(--ease-out-quart) both; }
 .sv-fade { animation: sv-fade 140ms ease-out both; }
 @media (prefers-reduced-motion: reduce) {
-  .sv-rise, .sv-fade { animation: sv-fade 1ms both; }
+  .sv-rise, .sv-fade, .sv-slide { animation: sv-fade 1ms both; }
+  details > summary .sv-chev { transition: none; }
   :where(button, a, input, select, textarea) { transition: none; }
 }
 

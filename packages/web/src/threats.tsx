@@ -7,8 +7,8 @@ import { useEffect, useMemo, useState } from 'react';
 import { Background, Controls, Handle, MarkerType, Position, ReactFlow, type Edge, type Node } from '@xyflow/react';
 import ELK from 'elkjs/lib/elk.bundled.js';
 import { api, href, q, useApi } from './api.ts';
-import { Btn, Card, Chip, Cite, Empty, Loading, Sev, SensTag, Stat, Stats, Table, cx } from './ui.tsx';
-import { Header, findingHref } from './pages.tsx';
+import { Body, Btn, Card, Chip, Cite, Empty, Header, LinkBtn, Loading, Panel, Pick, Search, Sev, Stat, Stats, Table, Tabs, cx } from './ui.tsx';
+import { findingHref } from './pages.tsx';
 
 const elk = new ELK();
 const O = (org: string) => `/orgs/${encodeURIComponent(org)}`;
@@ -16,12 +16,12 @@ const DECISIONS: Record<string, string> = { Accepted: 'Risk accepted', Mitigated
 const STRIDE = ['Spoofing', 'Tampering', 'Repudiation', 'Information disclosure', 'Denial of service', 'Elevation of privilege'];
 const TONE = { open: 'bad', unknown: 'warn', mitigated: 'good' } as const;
 const LABEL: Record<string, string> = { open: 'Open', unknown: 'Unknown', mitigated: 'Mitigated' };
-const INPUT = 'w-full rounded-md border border-zinc-300 px-2 py-1.5';
+const INPUT = 'w-full rounded-lg border border-zinc-300 px-2.5 py-1.5';
 const waiting = (t: any) => t.confirmed && t.status !== 'mitigated' && (!t.decision || t.decision.revisit);
 const message = (e: any) => { const s = String(e.message ?? e).replace(/^\d+ /, ''); try { return JSON.parse(s).message ?? JSON.parse(s).error ?? s; } catch { return s; } };
 
-export function ThreatLink({ org, scope, k, className = 'px-2.5 py-1' }: { org: string; scope: 'flow' | 'service'; k: string; className?: string }) {
-  return <a href={href(org, 'threats', { scope, key: k })} title="Data-flow diagram, STRIDE threats, decisions and sign-off" className={cx('rounded-md border border-zinc-300 bg-surface hover:border-zinc-400 hover:bg-zinc-50', className)}>Threat model</a>;
+export function ThreatLink({ org, scope, k }: { org: string; scope: 'flow' | 'service'; k: string; className?: string }) {
+  return <LinkBtn href={href(org, 'threats', { scope, key: k })} title="Data-flow diagram, STRIDE threats, decisions and sign-off">Threat model</LinkBtn>;
 }
 
 // ---------------------------------------------------------------- Diagram
@@ -99,12 +99,12 @@ function Diagram({ t, sel, onSel }: { t: any; sel: string | null; onSel: (id: st
           <Controls showInteractive={false} />
         </ReactFlow>
       </div>
-      <div className="flex flex-wrap gap-x-5 gap-y-1 border-t border-zinc-200 px-4 py-2 text-[11.5px] text-zinc-500">
+      <div className="flex flex-wrap gap-x-5 gap-y-1 border-t border-zinc-100 px-4 py-2.5 text-[12.5px] text-zinc-500">
         <span><span className="mr-1.5 inline-block w-6 border-t-2 border-red-600 align-middle" />not encrypted</span>
         <span><span className="mr-1.5 inline-block w-6 border-t-2 border-dashed border-zinc-500 align-middle" />encryption not known</span>
         <span><span className="mr-1.5 inline-block h-3 w-5 rounded-sm border border-dashed border-amber-600 align-middle" />trust boundary</span>
         <span><span className="mr-1.5 inline-block h-3 w-5 rounded-sm border border-dashed border-zinc-400 align-middle" />context only, not assessed</span>
-        <span className="ml-auto">Click a box or an arrow to filter the threats.</span>
+        <span className="ml-auto">Click a box or an arrow to see only its threats.</span>
       </div>
     </div>
   );
@@ -122,7 +122,7 @@ function Detail({ org, x, editable, done }: { org: string; x: any; editable: boo
   };
   const customNo = /^TM-C-(\d+)\|/.exec(x.id)?.[1];
   return (
-    <div className="grid gap-6 bg-zinc-50/70 px-4 py-4 lg:grid-cols-2">
+    <div className="grid gap-8 bg-paper px-4 py-5 lg:grid-cols-2">
       <div className="min-w-0 space-y-3">
         <p>{x.threat}</p>
         <p><span className="font-medium text-zinc-900">Control. </span>{x.mitigation}</p>
@@ -136,7 +136,7 @@ function Detail({ org, x, editable, done }: { org: string; x: any; editable: boo
       </div>
       <div className="min-w-0 space-y-3">
         {x.decision && (
-          <div className="rounded-md border border-zinc-200 bg-surface px-3 py-2">
+          <div className="rounded-lg border border-zinc-200 bg-surface px-3 py-2">
             <div className="font-medium text-zinc-900">{DECISIONS[x.decision.status]}</div>
             <div className="mt-0.5">{x.decision.rationale}</div>
             <div className="mt-1 text-[12px] text-zinc-500">{[x.decision.by, x.decision.at.slice(0, 10), x.decision.owner && `owner ${x.decision.owner}`, x.decision.due && `due ${x.decision.due}`].filter(Boolean).join(' · ')}</div>
@@ -152,13 +152,13 @@ function Detail({ org, x, editable, done }: { org: string; x: any; editable: boo
         )}
         {editable && x.confirmed && x.status !== 'mitigated' && (
           <form className="space-y-2" onSubmit={(e) => { e.preventDefault(); run('decision', { method: 'PUT', body: JSON.stringify({ threat_id: x.id, ...f }) }); }}>
-            <label className="block"><span className="mb-1 block text-[12px] text-zinc-500">Decision</span>
+            <label className="block"><span className="mb-1 block text-[12.5px] text-zinc-600">Decision</span>
               <select className={INPUT} value={f.status} onChange={(e) => setF({ ...f, status: e.target.value })}>{Object.entries(DECISIONS).map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select></label>
-            <label className="block"><span className="mb-1 block text-[12px] text-zinc-500">Why (required)</span>
+            <label className="block"><span className="mb-1 block text-[12.5px] text-zinc-600">Why (required)</span>
               <textarea required rows={3} maxLength={2000} className={INPUT} value={f.rationale} onChange={(e) => setF({ ...f, rationale: e.target.value })} /></label>
             <div className="grid grid-cols-2 gap-2">
-              <label className="block"><span className="mb-1 block text-[12px] text-zinc-500">Owner</span><input className={INPUT} maxLength={200} value={f.owner} onChange={(e) => setF({ ...f, owner: e.target.value })} /></label>
-              <label className="block"><span className="mb-1 block text-[12px] text-zinc-500">Review by</span><input type="date" className={INPUT} value={f.due} onChange={(e) => setF({ ...f, due: e.target.value })} /></label>
+              <label className="block"><span className="mb-1 block text-[12.5px] text-zinc-600">Owner</span><input className={INPUT} maxLength={200} value={f.owner} onChange={(e) => setF({ ...f, owner: e.target.value })} /></label>
+              <label className="block"><span className="mb-1 block text-[12.5px] text-zinc-600">Review by</span><input type="date" className={INPUT} value={f.due} onChange={(e) => setF({ ...f, due: e.target.value })} /></label>
             </div>
             <div className="flex flex-wrap gap-2">
               <Btn primary disabled={busy || !f.rationale.trim()}>Save decision</Btn>
@@ -192,12 +192,12 @@ function AddThreat({ org, t, close, done }: { org: string; t: any; close: () => 
   return (
     <Card title="Add a threat">
       <form onSubmit={save} className="grid gap-3 lg:grid-cols-4">
-        <label className="lg:col-span-2"><span className="mb-1 block text-[12px] text-zinc-500">About</span><select className={INPUT} value={f.target} onChange={set('target')}>{targets.map(([k, v]) => <option key={k} value={k}>{v.kind.replace('_', ' ')}: {v.label}</option>)}</select></label>
-        <label><span className="mb-1 block text-[12px] text-zinc-500">STRIDE</span><select className={INPUT} value={f.stride} onChange={set('stride')}>{STRIDE.map((s) => <option key={s}>{s}</option>)}</select></label>
-        <label><span className="mb-1 block text-[12px] text-zinc-500">Severity</span><select className={INPUT} value={f.severity} onChange={set('severity')}>{['Critical', 'High', 'Medium', 'Low'].map((s) => <option key={s}>{s}</option>)}</select></label>
-        <label className="lg:col-span-4"><span className="mb-1 block text-[12px] text-zinc-500">Title</span><input required maxLength={200} className={INPUT} value={f.title} onChange={set('title')} /></label>
-        <label className="lg:col-span-2"><span className="mb-1 block text-[12px] text-zinc-500">What can happen</span><textarea required rows={2} maxLength={2000} className={INPUT} value={f.threat} onChange={set('threat')} /></label>
-        <label className="lg:col-span-2"><span className="mb-1 block text-[12px] text-zinc-500">Control that would stop it</span><textarea required rows={2} maxLength={2000} className={INPUT} value={f.mitigation} onChange={set('mitigation')} /></label>
+        <label className="lg:col-span-2"><span className="mb-1 block text-[12.5px] text-zinc-600">About</span><select className={INPUT} value={f.target} onChange={set('target')}>{targets.map(([k, v]) => <option key={k} value={k}>{v.kind.replace('_', ' ')}: {v.label}</option>)}</select></label>
+        <label><span className="mb-1 block text-[12.5px] text-zinc-600">STRIDE</span><select className={INPUT} value={f.stride} onChange={set('stride')}>{STRIDE.map((s) => <option key={s}>{s}</option>)}</select></label>
+        <label><span className="mb-1 block text-[12.5px] text-zinc-600">Severity</span><select className={INPUT} value={f.severity} onChange={set('severity')}>{['Critical', 'High', 'Medium', 'Low'].map((s) => <option key={s}>{s}</option>)}</select></label>
+        <label className="lg:col-span-4"><span className="mb-1 block text-[12.5px] text-zinc-600">Title</span><input required maxLength={200} className={INPUT} value={f.title} onChange={set('title')} /></label>
+        <label className="lg:col-span-2"><span className="mb-1 block text-[12.5px] text-zinc-600">What can happen</span><textarea required rows={2} maxLength={2000} className={INPUT} value={f.threat} onChange={set('threat')} /></label>
+        <label className="lg:col-span-2"><span className="mb-1 block text-[12.5px] text-zinc-600">Control that would stop it</span><textarea required rows={2} maxLength={2000} className={INPUT} value={f.mitigation} onChange={set('mitigation')} /></label>
         <div className="flex items-center gap-2 lg:col-span-4"><Btn primary>Add threat</Btn><Btn type="button" onClick={close}>Cancel</Btn>{error && <span className="text-red-800">{error}</span>}</div>
       </form>
     </Card>
@@ -222,7 +222,7 @@ function SignOff({ org, t, editable, since, setSince, done }: { org: string; t: 
         <div className="grid gap-5 lg:grid-cols-[280px_1fr]">
           <ul className="space-y-1">
             {t.signoffs.map((s: any) => (
-              <li key={s.id}><button onClick={() => setSince(s.id)} aria-pressed={t.diff?.signoff === s.id} className={cx('w-full rounded-md border px-3 py-2 text-left', t.diff?.signoff === s.id ? 'border-zinc-400 bg-zinc-50' : 'border-transparent hover:bg-zinc-50')}>
+              <li key={s.id}><button onClick={() => setSince(s.id)} aria-pressed={t.diff?.signoff === s.id} className={cx('w-full rounded-lg border px-3 py-2 text-left', t.diff?.signoff === s.id ? 'border-ray-300 bg-ray-50' : 'border-transparent hover:bg-zinc-50')}>
                 <div className="font-medium text-zinc-900">{s.at.slice(0, 10)} · {s.reviewer}</div>
                 <div className="text-[12px] text-zinc-500">{s.summary.open} open, {s.summary.unknown} unknown, {s.summary.needs_decision} undecided</div>
                 {s.note && <div className="mt-0.5 text-[12px] text-zinc-600">{s.note}</div>}
@@ -240,7 +240,7 @@ function SignOff({ org, t, editable, since, setSince, done }: { org: string; t: 
       )}
       {editable && (
         <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-zinc-200 pt-4">
-          <input className="min-w-64 flex-1 rounded-md border border-zinc-300 px-2 py-1.5" maxLength={2000} placeholder="Note (optional)" aria-label="Sign-off note" value={note} onChange={(e) => setNote(e.target.value)} />
+          <input className="h-8 min-w-64 flex-1 rounded-lg border border-zinc-300 px-2.5" maxLength={2000} placeholder="Note (optional)" aria-label="Sign-off note" value={note} onChange={(e) => setNote(e.target.value)} />
           <Btn primary onClick={sign}>Sign off this model</Btn>
           {t.summary.needs_decision > 0 && <span className="text-amber-800">{t.summary.needs_decision} threats still have no decision.</span>}
           {error && <span className="text-red-800">{error}</span>}
@@ -263,6 +263,7 @@ export function ThreatsPage({ org, scope, k, editable }: { org: string; scope: '
   const r = useApi(`${O(org)}/threats?${q({ scope, key: k, since })}`);
   const [picked, setView] = useState('todo');
   const [stride, setStride] = useState('');
+  const [kind, setKind] = useState('');
   const [text, setText] = useState('');
   const [sel, setSel] = useState<string | null>(null);
   const [open, setOpen] = useState<string | null>(null);
@@ -272,57 +273,56 @@ export function ThreatsPage({ org, scope, k, editable }: { org: string; scope: '
   if (!t) return <Loading error={r.error} />;
   // The suggestions tab goes away with the last suggestion.
   const view = picked === 'suggested' && !t.summary.unconfirmed ? 'todo' : picked;
-  const base = t.threats.filter((x: any) => (!sel || x.element === sel) && (!stride || x.stride === stride) && (!text || `${x.id} ${x.title} ${x.target.label} ${x.reason}`.toLowerCase().includes(text.toLowerCase())));
+  const base = t.threats.filter((x: any) => (!sel || x.element === sel) && (!stride || x.stride === stride) && (!kind || x.title === kind) && (!text || `${x.id} ${x.title} ${x.target.label} ${x.reason}`.toLowerCase().includes(text.toLowerCase())));
   const rows = base.filter(VIEWS.find(([v]) => v === view)![2]);
   const el = sel && (t.elements.find((e: any) => e.id === sel)?.name ?? (() => { const f = t.flows.find((x: any) => x.id === sel); const n = (id: string) => t.elements.find((e: any) => e.id === id)?.name; return f && `${n(f.from)} → ${n(f.to)}`; })());
   const file = (name: string) => `/api/v1${O(org)}/threats/${name}?${q({ scope, key: k })}`;
   const back = scope === 'flow' ? { to: href(org, 'flow', { key: k }), label: 'Flow' } : scope === 'service' ? { to: href(org, 'service', { name: k }), label: 'Service' } : null;
   return (
     <div>
-      <Header title={scope === 'estate' ? 'Threat model' : <>Threat model: <span className="mono text-[19px]">{t.title}</span></>}
-        sub={<>{back && <><a className="text-ray-700 hover:underline" href={back.to}>{back.label}</a> · <a className="text-ray-700 hover:underline" href={href(org, 'threats')}>Whole estate</a> · </>}Computed from the scanned code. It covers the catalogue and threats you add, not business logic.</>}
-        right={<span className="flex shrink-0 items-center gap-2 text-[12.5px]">Download
-          {[['report.md', 'Report', 'Markdown, with diagram, decisions and sign-off'], ['threat-dragon.json', 'Threat Dragon', 'OWASP Threat Dragon v2 JSON'], ['threagile.yaml', 'Threagile', 'Threagile YAML']].map(([f, l, h]) => <a key={f} href={file(f)} title={h} className="rounded-md border border-zinc-300 bg-surface px-2.5 py-1 hover:border-zinc-400 hover:bg-zinc-50">{l}</a>)}</span>} />
-      <div className="space-y-5 p-6">
+      <Header
+        crumbs={back ? [['Threat model', href(org, 'threats')], [back.label, back.to]] : undefined}
+        title={scope === 'estate' ? 'Threat model' : <span className="mono text-[20px]">{t.title}</span>}
+        sub="STRIDE threats worked out from the scanned code. Each one is open, mitigated or waiting on a fact, and you record what you decide about it."
+        right={<>{[['report.md', 'Report', 'Markdown, with diagram, decisions and sign-off'], ['threat-dragon.json', 'Threat Dragon', 'OWASP Threat Dragon v2 JSON'], ['threagile.yaml', 'Threagile', 'Threagile YAML']].map(([f, l, h]) => <LinkBtn key={f} href={file(f)} title={`Download: ${h}`}>{l}</LinkBtn>)}</>} />
+      <Body className="space-y-6 !pt-0">
         <Stats cols={5}>
           <Stat label="Open" value={t.summary.open} t={t.summary.open ? 'bad' : undefined} sub="the control is missing" />
-          <Stat label="Unknown" value={t.summary.unknown} t={t.summary.unknown ? 'warn' : undefined} sub="a fact is missing" />
+          <Stat label="Unknown" value={t.summary.unknown} sub="a fact is missing" />
           <Stat label="Mitigated" value={t.summary.mitigated} sub="shown in the code" />
           <Stat label="Needs a decision" value={t.summary.needs_decision} sub={`${t.summary.decided} decided`} />
-          <Stat label="Last sign-off" value={<span className="text-[17px]">{t.signoffs[0]?.at.slice(0, 10) ?? 'None'}</span>} sub={t.signoffs[0]?.reviewer ?? 'not signed off'} />
+          <Stat label="Last sign-off" value={t.signoffs[0]?.at.slice(0, 10) ?? 'None'} sub={t.signoffs[0]?.reviewer ?? 'not signed off yet'} />
         </Stats>
-        <section className="overflow-hidden rounded-[var(--radius-panel)] border border-zinc-200 bg-surface"><Diagram t={t} sel={sel} onSel={(s) => { setSel(s); setLimit(PAGE); }} /></section>
+        <Panel><Diagram t={t} sel={sel} onSel={(s) => { setSel(s); setLimit(PAGE); }} /></Panel>
         {adding && <AddThreat org={org} t={t} close={() => setAdding(false)} done={r.reload} />}
-        <section className="overflow-hidden rounded-[var(--radius-panel)] border border-zinc-200 bg-surface">
-          <div className="flex flex-wrap items-center gap-2 border-b border-zinc-200 px-4 py-3">
-            {VIEWS.filter(([v]) => v !== 'suggested' || t.summary.unconfirmed > 0).map(([v, l, f]) => <button key={v} onClick={() => { setView(v); setLimit(PAGE); }} aria-pressed={view === v} className={cx('rounded-md px-2.5 py-1', view === v ? 'bg-zinc-900 text-white' : 'text-zinc-600 hover:bg-zinc-100')}>{l} <span className="tabular-nums opacity-70">{base.filter(f).length}</span></button>)}
-            <span className="ml-auto flex items-center gap-2">
-              {sel && <button onClick={() => setSel(null)} className="max-w-56 truncate rounded-full border border-zinc-300 px-2.5 py-0.5 text-[12px]" title="Clear this filter">{el} ✕</button>}
-              <select aria-label="STRIDE category" className="rounded-md border border-zinc-300 px-2 py-1" value={stride} onChange={(e) => setStride(e.target.value)}><option value="">All STRIDE</option>{STRIDE.map((s) => <option key={s}>{s}</option>)}</select>
-              <input aria-label="Filter threats" placeholder="Filter…" className="w-40 rounded-md border border-zinc-300 px-2 py-1" value={text} onChange={(e) => { setText(e.target.value); setLimit(PAGE); }} />
-              {editable && <Btn onClick={() => setAdding(true)}>Add threat</Btn>}
-            </span>
+        <Panel>
+          <Tabs className="!px-4 pt-2" value={view} onChange={(v) => { setView(v); setLimit(PAGE); }} tabs={VIEWS.filter(([v]) => v !== 'suggested' || t.summary.unconfirmed > 0).map(([v, l, f]) => ({ k: v, label: l, n: base.filter(f).length }))} />
+          <div className="flex flex-wrap items-center gap-2 border-b border-zinc-100 px-4 py-3">
+            <Search aria-label="Filter threats" placeholder="Search threats" className="w-56" value={text} onChange={(e) => { setText(e.target.value); setLimit(PAGE); }} />
+            <Pick label="Kind of threat" options={[...new Set<string>(t.threats.map((x: any) => x.title))].sort()} value={kind} onPick={(v) => { setKind(v); setLimit(PAGE); }} fmt={(v) => v} className="!max-w-64" />
+            <Pick label="STRIDE" options={STRIDE} value={stride} onPick={setStride} fmt={(v) => v} />
+            {sel && <button onClick={() => setSel(null)} className="inline-flex h-8 max-w-64 items-center gap-1.5 rounded-lg border border-ray-400 bg-ray-50 px-2.5 text-[13px] text-ray-800" title="Remove this filter"><span className="truncate">{el}</span> ✕</button>}
+            {editable && <span className="ml-auto"><Btn onClick={() => setAdding(true)}>Add a threat</Btn></span>}
           </div>
           {rows.length === 0 ? <Empty>No threats in this view</Empty> : (
-            <Table head={['Status', 'Severity', 'Threat', 'Where', 'Why', 'Decision']}>
+            <Table head={['Status', 'Threat', 'Where', 'Why', 'Decision']}>
               {rows.slice(0, limit).flatMap((x: any) => [
                 <tr key={x.id} onClick={() => setOpen(open === x.id ? null : x.id)} className="cursor-pointer align-top">
                   <td><Chip t={x.confirmed ? TONE[x.status as keyof typeof TONE] : 'na'}>{x.confirmed ? LABEL[x.status] : 'Suggested'}</Chip></td>
-                  <td><Sev s={x.severity} /></td>
-                  <td className="min-w-48"><button aria-expanded={open === x.id} className="text-left font-medium text-zinc-900">{x.title}</button><div className="text-[11.5px] text-zinc-500">{x.stride}</div></td>
-                  <td className="mono max-w-72 break-words text-[12px]">{x.target.label}</td>
-                  <td className="max-w-96">{x.reason}</td>
-                  <td>{x.decision ? <span className={cx('text-[12px]', x.decision.revisit ? 'text-amber-800' : 'text-zinc-700')}>{DECISIONS[x.decision.status]}{x.decision.revisit && ' · look again'}</span> : <span className="text-zinc-400">—</span>}</td>
+                  <td className="min-w-56"><span className="flex items-start gap-2.5"><span className="pt-0.5"><Sev s={x.severity} icon /></span><span><button aria-expanded={open === x.id} className="text-left font-medium text-zinc-950">{x.title}</button><span className="block text-[12.5px] text-zinc-500">{x.stride}</span></span></span></td>
+                  <td className="mono max-w-72 break-words text-[12.5px] text-zinc-700">{x.target.label}</td>
+                  <td className="max-w-96 text-zinc-600">{x.reason}</td>
+                  <td>{x.decision ? <span className={cx('text-[13px]', x.decision.revisit ? 'text-amber-800' : 'text-zinc-700')}>{DECISIONS[x.decision.status]}{x.decision.revisit && ' · look again'}</span> : <span className="text-zinc-400">—</span>}</td>
                 </tr>,
-                ...(open === x.id ? [<tr key={`${x.id}|d`} className="hover:!bg-transparent"><td colSpan={6} className="!p-0"><Detail key={`${x.id}|${x.decision?.at ?? ''}`} org={org} x={x} editable={editable} done={() => { setOpen(null); r.reload(); }} /></td></tr>] : []),
+                ...(open === x.id ? [<tr key={`${x.id}|d`} className="hover:!bg-transparent"><td colSpan={5} className="!p-0"><Detail key={`${x.id}|${x.decision?.at ?? ''}`} org={org} x={x} editable={editable} done={() => { setOpen(null); r.reload(); }} /></td></tr>] : []),
               ])}
             </Table>
           )}
-          {rows.length > limit && <div className="border-t border-zinc-200 px-4 py-3"><Btn onClick={() => setLimit(limit + PAGE)}>Show {Math.min(PAGE, rows.length - limit)} more of {rows.length}</Btn></div>}
-        </section>
+          {rows.length > limit && <div className="border-t border-zinc-100 px-4 py-3"><Btn onClick={() => setLimit(limit + PAGE)}>Show {Math.min(PAGE, rows.length - limit)} more of {rows.length}</Btn></div>}
+        </Panel>
         <SignOff org={org} t={t} editable={editable} since={since} setSince={setSince} done={r.reload} />
         {t.gaps.length > 0 && <Card title={`Not covered (${t.gaps.length})`}><ul className="max-h-64 list-disc space-y-1 overflow-auto pl-5 text-zinc-600">{t.gaps.map((g: string) => <li key={g}>{g}</li>)}</ul></Card>}
-      </div>
+      </Body>
     </div>
   );
 }
