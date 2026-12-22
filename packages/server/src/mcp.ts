@@ -190,7 +190,7 @@ const WRITES = new Set(['strataview_upsert', 'strataview_set_grouping', 'stratav
 function buildServer(org: string, store: Store, cache: ModelCache, role: Role, who: string) {
   const review = new ThreatReview(store.database);
   const place = (c: any) => `${c.file_path}:${c.line_start}`;
-  const server = new Server({ name: 'strataview', version: '0.3.2' }, { capabilities: { tools: {}, resources: {} } });
+  const server = new Server({ name: 'strataview', version: '0.4.0' }, { capabilities: { tools: {}, resources: {} } });
   const text = (o: any) => ({ content: [{ type: 'text', text: typeof o === 'string' ? o : JSON.stringify(o) }] });
 
   server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: TOOLS as any }));
