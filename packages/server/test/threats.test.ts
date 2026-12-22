@@ -3,7 +3,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { DEFAULT_TAXONOMY } from '@strataview/schema';
 import { buildModel } from '../src/model.ts';
-import { CATALOGUE, dfdMermaid, flowThreats, serviceThreats, threatReport, type ThreatModel } from '../src/threats.ts';
+import { CATALOGUE, flowThreats, serviceThreats, type ThreatModel } from '../src/threats.ts';
+import { dfdMermaid, threatReport } from '../src/threat-report.ts';
 
 const row = (kind: string, key: string, data: any) => ({ kind, key, service: data.service ?? data.name ?? null, data: { key, ...data }, locked_fields: [], status: 'active' }) as any;
 const at = (f: string) => [{ file_path: f, line_start: 3 }];

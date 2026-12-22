@@ -1,7 +1,7 @@
 /**
  * REST API (org-scoped). Entity keys contain "|" and "/", so they travel as ?key= query params.
  */
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { AuthKit } from './auth.ts';
 import { TIERS } from '@strataview/schema';
 import { groupingContext, setGrouping, setDomainDepth, setDomainColor, depthMap, colorMap, type Assignment } from './grouping.ts';
@@ -10,7 +10,9 @@ import { KINDS, trackedBranch } from './store.ts';
 import type { ModelCache, Model } from './model.ts';
 import { highestSensitivity } from './model.ts';
 import { buildFlow, flowDossier } from './flows.ts';
-import { flowThreats, serviceThreats, threatReport } from './threats.ts';
+import { ThreatReview } from './threat-review.ts';
+import { threatReport } from './threat-report.ts';
+import { toThreatDragon, toThreagile } from './threat-export.ts';
 import { RULES, BUCKETS, isSecurity } from './rules.ts';
 import { toCycloneDx, cryptoRows } from './cbom.ts';
 import { cryptoInventory, cryptoAssetDetail, endpointCrypto, datastoreCrypto, serviceCrypto, pqcMigration } from './crypto-view.ts';
@@ -228,19 +230,73 @@ export function registerApi(app: FastifyInstance, store: Store, cache: ModelCach
     reply.header('content-type', 'text/markdown; charset=utf-8').header('content-disposition', 'attachment; filename="flow-dossier.md"');
     return md;
   });
-  // Threat model of a flow (key = endpoint key) or a service (key = its name): JSON, or a Markdown report.
+  // Threat model of a flow (key = endpoint key), a service (key = its name) or the estate (no key).
+  const review = new ThreatReview(store.database);
   const threatsOf = async (org: string, q: Record<string, string>) => {
-    if (q.scope !== 'flow' && q.scope !== 'service') throw Object.assign(new Error('scope must be flow or service'), { statusCode: 400 });
+    if (!['flow', 'service', 'estate'].includes(q.scope)) throw Object.assign(new Error('scope must be flow, service or estate'), { statusCode: 400 });
     const m = await model(org);
-    const t = q.scope === 'flow' ? flowThreats(m, q.key) : serviceThreats(m, q.key);
-    if (!t) throw Object.assign(new Error(`no ${q.scope === 'flow' ? 'endpoint' : 'service'} ${q.key}`), { statusCode: 404 });
-    return t;
+    const key = q.scope === 'estate' ? '' : q.key ?? '';
+    const t = await review.get(m, q.scope, key);
+    if (!t) throw Object.assign(new Error(`no ${q.scope === 'flow' ? 'endpoint' : 'service'} ${key}`), { statusCode: 404 });
+    return { m, t };
   };
-  app.get<Q>(`${P}/threats`, (req) => threatsOf(req.params.org, req.query as Record<string, string>));
+  /** Decisions and sign-offs are a person's word, so an access token (which an agent or a CI job may hold) is not enough. */
+  const person = (req: FastifyRequest) => {
+    const p = req.principal!;
+    if (p.via !== 'session' && p.via !== 'open') throw Object.assign(new Error('Threat decisions, confirmations and sign-offs need a person signed in to the app, not a token'), { statusCode: 403 });
+    return p.email;
+  };
+  const file = (reply: FastifyReply, type: string, name: string) => reply.header('content-type', `${type}; charset=utf-8`).header('content-disposition', `attachment; filename="${name}"`);
+  app.get<Q>(`${P}/threats`, async (req) => {
+    const q = req.query as Record<string, string>;
+    const { t } = await threatsOf(req.params.org, q);
+    return { ...t, ...(await review.history(req.params.org, t, Number(q.since) || undefined)) };
+  });
   app.get<Q>(`${P}/threats/report.md`, async (req, reply) => {
-    const md = threatReport(await threatsOf(req.params.org, req.query as Record<string, string>));
-    reply.header('content-type', 'text/markdown; charset=utf-8').header('content-disposition', 'attachment; filename="threat-model.md"');
-    return md;
+    const { t } = await threatsOf(req.params.org, req.query as Record<string, string>);
+    const h = await review.history(req.params.org, t);
+    file(reply, 'text/markdown', 'threat-model.md');
+    return threatReport(t, { signoff: h.signoffs[0], diff: h.diff });
+  });
+  app.get<Q>(`${P}/threats/threat-dragon.json`, async (req, reply) => {
+    const { t } = await threatsOf(req.params.org, req.query as Record<string, string>);
+    file(reply, 'application/json', 'threat-model.threat-dragon.json');
+    return JSON.stringify(toThreatDragon(t), null, 2);
+  });
+  app.get<Q>(`${P}/threats/threagile.yaml`, async (req, reply) => {
+    const { m, t } = await threatsOf(req.params.org, req.query as Record<string, string>);
+    file(reply, 'application/yaml', 'threagile.yaml');
+    return toThreagile(m, t);
+  });
+  app.put<Q & { Body: any }>(`${P}/threats/decision`, async (req) => {
+    const by = person(req);
+    await review.decide(await model(req.params.org), by, req.body);
+    return { ok: true };
+  });
+  app.delete<Q & { Querystring: { threat_id: string } }>(`${P}/threats/decision`, async (req) => {
+    person(req);
+    await review.undecide(req.params.org, req.query.threat_id);
+    return { ok: true };
+  });
+  app.post<Q & { Body: any }>(`${P}/threats/custom`, async (req) => {
+    const p = req.principal!;
+    const source = p.via === 'session' || p.via === 'open' ? 'human' : 'llm';
+    return { id: await review.add(await model(req.params.org), p.email, source, req.body) };
+  });
+  app.post<Q & { Params: { org: string; id: string } }>(`${P}/threats/custom/:id/confirm`, async (req) => {
+    person(req);
+    await review.confirm(req.params.org, Number(req.params.id) || 0);
+    return { ok: true };
+  });
+  app.delete<Q & { Params: { org: string; id: string } }>(`${P}/threats/custom/:id`, async (req) => {
+    person(req);
+    await review.remove(req.params.org, Number(req.params.id) || 0);
+    return { ok: true };
+  });
+  app.post<Q & { Body: { scope: string; key?: string; note?: string } }>(`${P}/threats/signoff`, async (req) => {
+    const by = person(req);
+    const { m, t } = await threatsOf(req.params.org, { scope: req.body?.scope, key: req.body?.key ?? '' });
+    return { id: await review.signOff(m, by, t.scope, t.key, req.body.note) };
   });
   app.get<Q>(`${P}/search`, async (req) => {
     const m = await model(req.params.org);

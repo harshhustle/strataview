@@ -6,6 +6,7 @@ import { Findings, FindingPage } from './findings.tsx';
 import { Overview, Services, ServicePage, Endpoints, EndpointPage, DatastorePage, Coverage, Settings } from './pages.tsx';
 import { FlowPage } from './flow.tsx';
 import { MapPage } from './map.tsx';
+import { ThreatsPage } from './threats.tsx';
 import { GroupingPage } from './grouping.tsx';
 import { CryptoPage, CryptoAssetPage } from './crypto.tsx';
 import { MembersPage, SignIn, TokensPage, isAdmin, signOut, type Me } from './auth.tsx';
@@ -16,6 +17,7 @@ const NAV = [
   ['services', 'Services'],
   ['endpoints', 'Endpoints'],
   ['crypto', 'Cryptography'],
+  ['threats', 'Threat model'],
   ['map', 'Map'],
   ['grouping', 'Grouping'],
   ['coverage', 'Coverage'],
@@ -112,7 +114,7 @@ function Shell({ me }: { me: Me }) {
               : 'Loading…'}
           </div>
         ) : (
-          <Page key={`${org}/${r.page}`} org={org} page={r.page} params={r.params} />
+          <Page key={`${org}/${r.page}`} org={org} page={r.page} params={r.params} editable={orgs.data?.find((o) => o.id === org)?.role !== 'viewer'} />
         )}
       </main>
       {palette && org && <Palette org={org} onClose={() => setPalette(false)} />}
@@ -120,7 +122,7 @@ function Shell({ me }: { me: Me }) {
   );
 }
 
-function Page({ org, page, params }: { org: string; page: string; params: URLSearchParams }) {
+function Page({ org, page, params, editable }: { org: string; page: string; params: URLSearchParams; editable: boolean }) {
   switch (page) {
     case 'overview': return <Overview org={org} />;
     case 'findings': return <Findings key={params.toString()} org={org} params={params} />;
@@ -133,6 +135,10 @@ function Page({ org, page, params }: { org: string; page: string; params: URLSea
     case 'crypto': return <CryptoPage key={params.toString()} org={org} params={params} />;
     case 'crypto-asset': return <CryptoAssetPage org={org} k={params.get('key')!} />;
     case 'flow': return <FlowPage org={org} k={params.get('key')!} />;
+    case 'threats': {
+      const scope = params.get('scope');
+      return <ThreatsPage key={params.toString()} org={org} scope={scope === 'flow' || scope === 'service' ? scope : 'estate'} k={params.get('key') ?? ''} editable={editable} />;
+    }
     case 'map': return <MapPage org={org} focus={params.get('focus')} />;
     case 'grouping': return <GroupingPage org={org} />;
     case 'coverage': return <Coverage org={org} />;

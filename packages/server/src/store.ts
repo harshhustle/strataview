@@ -149,6 +149,7 @@ function changedFields(a: any, b: any): string[] {
 
 export class Store {
   constructor(private db: Db) {}
+  get database() { return this.db; }
   private version = new Map<string, number>();
 
   /** Increments on every write; the model cache keys on it. */

@@ -9,6 +9,7 @@ import { scanPython } from './python.ts';
 import { scanGo } from './golang.ts';
 import { scanCSharp } from './csharp.ts';
 import { scanCrypto } from './crypto.ts';
+import { scanControls } from './controls.ts';
 import { scanCompose, scanDotEnv, scanNginx, findNginxServices } from './infra.ts';
 
 const git = (cwd: string, args: string): string | null => {
@@ -94,6 +95,7 @@ export async function scan(root: string, repoName?: string, branchName?: string,
     // Folders whose code belongs to a service without sitting under it (C# class libraries a web project references).
     extraDirs: cs?.library_dirs ?? [],
   }));
+  scanControls(ctx, bundle.services);
   bundle.routing_facts.push(...scanCompose(ctx, known));
   bundle.routing_facts.push(...scanDotEnv(ctx, root, null));
   // de-duplicate facts by key

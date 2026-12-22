@@ -5,6 +5,7 @@ import '@xyflow/react/dist/style.css';
 import ELK from 'elkjs/lib/elk.bundled.js';
 import { go, href, useApi } from './api.ts';
 import { CryptoCard } from './crypto.tsx';
+import { ThreatLink } from './threats.tsx';
 import { Card, Chip, Ctl, Fields, Loading, Method, Sev, cx, tone } from './ui.tsx';
 
 const elk = new ELK();
@@ -270,7 +271,7 @@ export function FlowPage({ org, k }: { org: string; k: string }) {
         </div>
         <div className="flex items-center gap-2">
           <label className="text-zinc-500">Depth <select value={depth} onChange={(e) => deepen(Number(e.target.value))} className="rounded border border-zinc-200 px-1 py-0.5">{DEPTHS.map((d) => <option key={d}>{d}</option>)}</select></label>
-          <a href={`/api/v1/orgs/${encodeURIComponent(org)}/threats/report.md?scope=flow&key=${encodeURIComponent(k)}`} title="Data-flow diagram and STRIDE threats for this flow" className="rounded-md border border-zinc-300 bg-white px-3 py-1.5 font-medium text-zinc-900 hover:bg-zinc-50">Download threat model (.md)</a>
+          <ThreatLink org={org} scope="flow" k={k} className="px-3 py-1.5 font-medium text-zinc-900" />
           <a href={`/api/v1/orgs/${encodeURIComponent(org)}/flow/dossier.md?key=${encodeURIComponent(k)}`} className="rounded-md bg-zinc-900 px-3 py-1.5 font-medium text-white hover:bg-zinc-700">Download dossier (.md)</a>
         </div>
       </div>
