@@ -12,7 +12,7 @@ import { highestSensitivity } from './model.ts';
 import { buildFlow, flowDossier } from './flows.ts';
 import { RULES, BUCKETS, isSecurity } from './rules.ts';
 import { toCycloneDx, cryptoRows } from './cbom.ts';
-import { cryptoInventory, cryptoAssetDetail } from './crypto-view.ts';
+import { cryptoInventory, cryptoAssetDetail, endpointCrypto, datastoreCrypto, serviceCrypto, pqcMigration } from './crypto-view.ts';
 import { cbomToBundle } from './cbom-import.ts';
 import { tableRows, tableKey } from './tables.ts';
 import { categoryDefs } from './categories.ts';
@@ -161,6 +161,7 @@ export function registerApi(app: FastifyInstance, store: Store, cache: ModelCach
       inbound: m.inboundByEndpoint.get(e.key) ?? [], outbound: m.edgesByEndpoint.get(e.key) ?? [], access,
       calls: (m.edgesByEndpoint.get(e.key) ?? []).map((x) => m.calls.get(x.call_key)),
       findings: m.findings.filter((f) => f.target_key === e.key || f.related.includes(e.key)),
+      crypto: endpointCrypto(m, e.key),
     };
   });
   app.get<Q>(`${P}/datastore`, async (req, reply) => {
@@ -171,6 +172,7 @@ export function registerApi(app: FastifyInstance, store: Store, cache: ModelCach
       data: d,
       findings: m.findings.filter((f) => f.target_key.startsWith(d.key)),
       tables: (d.containers ?? []).map((c: any) => m.tables.get(tableKey(d.engine, c.name))).filter(Boolean),
+      crypto: datastoreCrypto(m, d.key),
     };
   });
   app.get<Q>(`${P}/tables`, async (req) => {
@@ -216,7 +218,8 @@ export function registerApi(app: FastifyInstance, store: Store, cache: ModelCach
     if (!m.endpoints.has(req.query.key)) return reply.code(404).send({ error: 'not found' });
     const flow = buildFlow(m, req.query.key, Number(req.query.depth ?? 10), { upstream: true });
     const endpoints = Object.fromEntries(flow.hops.filter((h) => h.endpoint_key).map((h) => [h.endpoint_key, endpointRow(m, h.endpoint_key!)]));
-    return { ...flow, endpoints, findings: m.findings.filter((f) => isSecurity(f) && flow.hops.some((h) => h.endpoint_key === f.target_key || h.edge_key === f.target_key)) };
+    const crypto = Object.fromEntries(Object.keys(endpoints).map((ek) => [ek, endpointCrypto(m, ek)]).filter(([, xs]) => xs.length));
+    return { ...flow, endpoints, crypto, findings: m.findings.filter((f) => isSecurity(f) && flow.hops.some((h) => h.endpoint_key === f.target_key || h.edge_key === f.target_key)) };
   });
   app.get<Q>(`${P}/flow/dossier.md`, async (req, reply) => {
     const m = await model(req.params.org);
@@ -273,6 +276,7 @@ export function registerApi(app: FastifyInstance, store: Store, cache: ModelCach
       return {
         ...serviceSummary(m, n),
         tier: s.tier,
+        crypto: serviceCrypto(m, n),
         endpoint_rows: s.endpoint_keys.map((k) => {
           const d = m.endpoints.get(k)!.data;
           return { ...endpointRow(m, k), ownership: d.authz?.ownership_check ?? 'Unknown', request: fieldNames(d.request_schema), response: fieldNames(d.response_schema) };
@@ -366,6 +370,7 @@ export function registerApi(app: FastifyInstance, store: Store, cache: ModelCach
   app.get<Q>(`${P}/crypto`, async (req) => cryptoRows(await model(req.params.org), req.query.service || undefined));
   // Cryptography page: every asset with its key source, binding and open findings; and one asset in detail.
   app.get<Q>(`${P}/crypto/inventory`, async (req) => cryptoInventory(await model(req.params.org)));
+  app.get<Q>(`${P}/crypto/migration`, async (req) => pqcMigration(await model(req.params.org)));
   app.get<Q>(`${P}/crypto/asset`, async (req, reply) => {
     const d = cryptoAssetDetail(await model(req.params.org), req.query.key ?? '');
     return d ?? reply.code(404).send({ error: 'not found' });

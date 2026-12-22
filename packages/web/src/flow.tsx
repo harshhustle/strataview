@@ -4,6 +4,7 @@ import { ReactFlow, Background, Controls, Handle, Position, getNodesBounds, getV
 import '@xyflow/react/dist/style.css';
 import ELK from 'elkjs/lib/elk.bundled.js';
 import { go, href, useApi } from './api.ts';
+import { CryptoCard } from './crypto.tsx';
 import { Card, Chip, Ctl, Fields, Loading, Method, Sev, cx, tone } from './ui.tsx';
 
 const elk = new ELK();
@@ -340,6 +341,7 @@ export function FlowPage({ org, k }: { org: string; k: string }) {
                 <span className="text-zinc-500">At rest</span><Chip t={hop.passport.at_rest === '—' ? 'na' : /Unknown|None/.test(hop.passport.at_rest) ? 'warn' : 'good'}>{hop.passport.at_rest}</Chip>
               </div>
             </Card>
+            {hop.endpoint_key && <CryptoCard org={org} rows={f.data.crypto?.[hop.endpoint_key] ?? []} />}
             <Card title={hop.kind === 'datastore' ? 'Columns touched' : 'Data sent'}><Fields fields={hop.kind === 'datastore' ? hop.response_fields : hop.request_fields} /></Card>
             {hop.kind !== 'datastore' && <Card title="Data returned"><Fields fields={hop.response_fields} empty="Not extracted" /></Card>}
           </div>

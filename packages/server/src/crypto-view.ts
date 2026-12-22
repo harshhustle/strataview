@@ -5,6 +5,9 @@
  */
 import type { Model } from './model.ts';
 import { assetName } from './cbom.ts';
+import { PQC_TIMELINE, assess, effectiveQuantumSafe, endpointOf, lifetimesOf, type Wave } from './pqc.ts';
+import { protectsData } from './categories.ts';
+import { isRead } from './tables.ts';
 
 const SEV_RANK: Record<string, number> = { Critical: 0, High: 1, Medium: 2, Low: 3, Info: 4 };
 const known = (v: unknown) => v != null && v !== '' && v !== 'Unknown';
@@ -79,9 +82,8 @@ function findingsOf(m: Model, key: string) {
   return m.findings.filter((f) => f.target_type === 'crypto_asset' && f.target_key === key);
 }
 
-/** One row per asset for the Cryptography page. */
-export function cryptoInventory(m: Model) {
-  return [...m.crypto.values()].map((a) => {
+/** One asset as a table row. */
+function row(m: Model, a: any) {
     const fs = findingsOf(m, a.key);
     const open = fs.filter((f) => f.status === 'Open');
     const ks = keySource(m, a);
@@ -89,13 +91,76 @@ export function cryptoInventory(m: Model) {
     return {
       key: a.key, service: a.service, name: assetName(a), asset_type: a.asset_type, primitive: a.primitive ?? null, algorithm: a.algorithm ?? null,
       key_size: a.key_size ?? null, mode: a.mode ?? null, curve: a.curve ?? null, library: a.library ?? null,
-      purpose: a.purpose ?? 'Unknown', quantum_safe: a.quantum_safe ?? 'Unknown', source: a.source ?? 'parser',
+      purpose: a.purpose ?? 'Unknown', quantum_safe: effectiveQuantumSafe(a), source: a.source ?? 'parser',
       key_source: ks ? ks.label : needsKey(a) ? 'Unknown' : 'No key', key_managed: ks?.managed ?? null,
       bound_kind: a.bound_to?.kind ?? null, bound_label: bindingLabel(m, a.bound_to),
       location: c0 ? `${c0.file_path}:${c0.line_start}` : null,
       findings: open.length, worst: open.map((f) => f.severity).sort((x, y) => SEV_RANK[x] - SEV_RANK[y])[0] ?? null,
     };
-  }).sort((x, y) => (SEV_RANK[x.worst ?? 'Info'] ?? 9) - (SEV_RANK[y.worst ?? 'Info'] ?? 9) || x.service.localeCompare(y.service) || x.name.localeCompare(y.name));
+}
+type Row = ReturnType<typeof row>;
+const worstFirst = (x: Row, y: Row) => (SEV_RANK[x.worst ?? ''] ?? 9) - (SEV_RANK[y.worst ?? ''] ?? 9) || x.service.localeCompare(y.service) || x.name.localeCompare(y.name);
+
+/** One row per asset for the Cryptography page. */
+export function cryptoInventory(m: Model) {
+  return [...m.crypto.values()].map((a) => row(m, a)).sort(worstFirst);
+}
+
+/** Crypto used while handling an endpoint: bound to it, or to a call it makes. */
+export function endpointCrypto(m: Model, key: string) {
+  return [...m.crypto.values()].filter((a) => endpointOf(m, a)?.key === key)
+    .map((a) => ({ ...row(m, a), via: a.bound_to.kind === 'outbound_call' ? bindingLabel(m, a.bound_to) : null })).sort(worstFirst);
+}
+
+/**
+ * Crypto around a data store: bound to it, or encrypting or hashing data in an endpoint that writes to it (`via`).
+ * The second kind is inferred: the scanner does not prove the encrypted value is what gets stored.
+ */
+export function datastoreCrypto(m: Model, key: string) {
+  const d = m.datastores.get(key);
+  const writers = new Set<string>((d?.access ?? []).filter((x: any) => !isRead(x.operation)).map((x: any) => x.endpoint));
+  const out: (Row & { via: string | null })[] = [];
+  for (const a of m.crypto.values()) {
+    if (a.bound_to?.kind === 'datastore' && a.bound_to.key === key) { out.push({ ...row(m, a), via: null }); continue; }
+    const ep = protectsData(a) ? endpointOf(m, a) : null;
+    if (ep && writers.has(ep.key)) out.push({ ...row(m, a), via: `${ep.data.method} ${ep.data.path}` });
+  }
+  return out.sort(worstFirst);
+}
+
+/** Per service, for the map: how many assets, the worst open crypto finding, and how many to migrate first. */
+export function serviceCrypto(m: Model, name: string) {
+  const assets = (m.services.get(name)?.crypto_keys ?? []).map((k) => m.crypto.get(k)).filter(Boolean);
+  const open = m.findings.filter((f) => f.service === name && f.bucket === 'cryptography' && f.status === 'Open');
+  return {
+    assets: assets.length, findings: open.length,
+    worst: open.map((f) => f.severity).sort((x, y) => SEV_RANK[x] - SEV_RANK[y])[0] ?? null,
+    critical: open.filter((f) => f.severity === 'Critical').length, high: open.filter((f) => f.severity === 'High').length,
+    migrate_first: assets.filter((a) => assess(m, a)?.wave === 'first').length,
+  };
+}
+
+const WAVES: Wave[] = ['first', 'next', 'unknown', 'later'];
+const TAG_RANK: Record<string, number> = { Secret: 0, PCI: 1, PII: 2 };
+/** Every quantum-vulnerable asset, in the order to migrate, with the reason for its place. */
+export function pqcMigration(m: Model, now = new Date()) {
+  const rows = [...m.crypto.values()].flatMap((a) => {
+    const q = assess(m, a, now);
+    if (!q) return [];
+    const ep = endpointOf(m, a);
+    return [{
+      ...row(m, a), usage: q.usage, wave: q.wave, reason: q.reason, replacement: q.replacement, sensitive_until: q.sensitive_until,
+      data: q.data?.slice(0, 12) ?? null, data_total: q.data?.length ?? 0,
+      public: ['Public_Internet', 'Partner_External'].includes(ep?.visibility ?? ''),
+    }];
+  });
+  const tag = (r: (typeof rows)[number]) => Math.min(9, ...(r.data ?? []).map((d) => TAG_RANK[d.tag] ?? 3));
+  rows.sort((x, y) => WAVES.indexOf(x.wave) - WAVES.indexOf(y.wave) || (y.sensitive_until ?? 0) - (x.sensitive_until ?? 0) || Number(y.public) - Number(x.public) || tag(x) - tag(y) || x.service.localeCompare(y.service) || x.name.localeCompare(y.name));
+  const all = [...m.crypto.values()].map(effectiveQuantumSafe);
+  return {
+    timeline: PQC_TIMELINE, lifetimes: lifetimesOf(m), rows,
+    counts: { ...Object.fromEntries(WAVES.map((w) => [w, rows.filter((r) => r.wave === w).length])) as Record<Wave, number>, safe: all.filter((x) => x === true).length, not_assessed: all.filter((x) => x === 'Unknown').length },
+  };
 }
 
 /** Fields of a schema tree, flattened, with their sensitivity. */
@@ -175,12 +240,13 @@ export function cryptoAssetDetail(m: Model, key: string) {
   const ks = keySource(m, a);
   const svc = m.services.get(a.service);
   return {
-    asset: { ...a, name: assetName(a) },
+    asset: { ...a, name: assetName(a), quantum_safe: effectiveQuantumSafe(a) },
     purpose: { value: a.purpose ?? 'Unknown', ...(PURPOSE[a.purpose] ?? { label: 'Unknown', text: 'Nobody has said yet what this is used for.' }) },
     key_source: ks ?? { stored_in: 'none', label: 'No key', managed: true, from: null, note: a.purpose === 'password_hash' ? 'Password hashing uses a per-password salt, not a secret key.' : 'A hash uses no secret key.' },
     protects: protects(m, a),
     encrypted_fields: encryptedFields(m, a),
     related,
+    migration: assess(m, a),
     service: svc ? { name: svc.name, exposure: svc.endpoint_keys.some((k) => ['Public_Internet', 'Partner_External'].includes(m.endpoints.get(k)?.visibility ?? '')) ? 'has public endpoints' : 'internal only' } : null,
     findings: findingsOf(m, key).map((f) => ({ id: f.id, ref: f.ref, rule: f.rule, title: f.title, severity: f.severity, status: f.status, description: f.description })),
   };

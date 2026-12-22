@@ -1,5 +1,5 @@
 /**
- * Cryptography: the crypto inventory (CBOM) as a table, and a page per asset with the algorithm, where its key
+ * Cryptography: the crypto inventory (CBOM) as a table, the post-quantum migration order, and a page per asset with the algorithm, where its key
  * comes from, what it protects and the findings against it.
  */
 import { Fragment, useMemo, useState, type ReactNode } from 'react';
@@ -44,7 +44,117 @@ type Row = {
   location: string | null; findings: number; worst: string | null;
 };
 
+const cbomLink = (org: string) => <a href={`/api/v1${O(org)}/cbom?format=cyclonedx-1.6`} download={`${org}-cbom.json`} className="rounded-md border border-zinc-300 bg-surface px-2.5 py-1 text-[12.5px] hover:border-zinc-400 hover:bg-zinc-50">Download CBOM (CycloneDX 1.6)</a>;
+function Tabs({ org, on }: { org: string; on: 'inventory' | 'pq' }) {
+  const T = ({ k, label, to }: { k: string; label: string; to: string }) => (
+    <a href={to} aria-current={on === k ? 'page' : undefined} className={cx('-mb-px border-b-2 px-1 py-2 text-[13px]', on === k ? 'border-ray-500 font-medium text-zinc-950' : 'border-transparent text-zinc-500 hover:text-zinc-900')}>{label}</a>
+  );
+  return <nav className="flex gap-5 border-b border-zinc-200 px-6"><T k="inventory" label="Inventory" to={href(org, 'crypto')} /><T k="pq" label="Post-quantum migration" to={href(org, 'crypto', { view: 'pq' })} /></nav>;
+}
+
 export function CryptoPage({ org, params }: { org: string; params: URLSearchParams }) {
+  return params.get('view') === 'pq' ? <Migration org={org} /> : <Inventory org={org} params={params} />;
+}
+
+// ---------------------------------------------------------------- Post-quantum migration
+
+type MRow = Row & { usage: string; wave: string; reason: string; replacement: string; sensitive_until: number | null; data: { name: string; tag: string; where: string }[] | null; data_total: number; public: boolean };
+const WAVE: Record<string, { title: string; text: string; t?: 'bad' | 'warn' }> = {
+  first: { title: 'Migrate first', text: 'Encrypts data that will still be sensitive when these algorithms are retired. Someone can record it now and decrypt it later.', t: 'bad' },
+  next: { title: 'Migrate next', text: 'Encrypts data that is short-lived, or has no sensitive fields recorded.', t: 'warn' },
+  unknown: { title: 'Needs an answer', text: 'We cannot rank these until someone says what they encrypt. Your coding agent can: strataview_list_crypto_gaps lists them.', t: 'warn' },
+  later: { title: 'Migrate later', text: 'Signatures and certificates. Recording them today gains an attacker nothing, so they only need replacing before the deadline.' },
+};
+
+function Migration({ org }: { org: string }) {
+  const r = useApi<any>(`${O(org)}/crypto/migration`);
+  const d = r.data;
+  const life = d ? Object.entries(d.lifetimes as Record<string, number>).map(([k, v]) => `${k} ${v} ${v === 1 ? 'year' : 'years'}`).join(', ') : '';
+  return (
+    <div className="flex h-full flex-col">
+      <Header title="Cryptography" sub={d ? `${d.rows.length} assets use algorithms a quantum computer could break` : ''} right={cbomLink(org)} />
+      <Tabs org={org} on="pq" />
+      {!d ? <Loading error={r.error} /> : (
+        <div className="min-h-0 flex-1 overflow-auto px-6 pb-6 pt-4">
+          <Stats cols={5}>
+            {['first', 'next', 'unknown', 'later'].map((w) => <a key={w} href={`#wave-${w}`} onClick={(e) => { e.preventDefault(); document.getElementById(`wave-${w}`)?.scrollIntoView({ behavior: 'smooth' }); }} className="hover:bg-zinc-50"><Stat label={WAVE[w].title} value={d.counts[w]} t={d.counts[w] ? WAVE[w].t : undefined} /></a>)}
+            <Stat label="Already quantum-safe" value={d.counts.safe} sub={d.counts.not_assessed ? `${d.counts.not_assessed} more not assessed` : undefined} />
+          </Stats>
+          <p className="mt-3 max-w-[90ch] text-[13px] text-zinc-600">
+            NIST deprecates RSA, elliptic-curve and Diffie-Hellman algorithms after <b>{d.timeline.deprecated_after}</b> and disallows them after <b>{d.timeline.disallowed_after}</b>, at any key size (<a className="text-ray-700 hover:underline" href={d.timeline.url} target="_blank" rel="noreferrer">{d.timeline.source}</a>).
+            {' '}The order assumes data stays sensitive for: {life}. Change this with <code className="mono rounded bg-zinc-100 px-1 text-[12px]">data_lifetime_years</code> in <a className="text-ray-700 hover:underline" href={href(org, 'settings')}>Settings</a>.
+          </p>
+          {!d.rows.length && <Empty>No quantum-vulnerable crypto found{d.counts.not_assessed ? `; ${d.counts.not_assessed} assets are not assessed` : ''}.</Empty>}
+          {['first', 'next', 'unknown', 'later'].map((w) => {
+            const rows: MRow[] = d.rows.filter((x: MRow) => x.wave === w);
+            if (!rows.length) return null;
+            return (
+              <section key={w} id={`wave-${w}`} className="mt-6">
+                <h2 className="text-[15px] font-semibold text-zinc-950">{WAVE[w].title} <span className="font-normal text-zinc-500">{rows.length}</span></h2>
+                <p className="mb-2 max-w-[90ch] text-[12.5px] text-zinc-600">{WAVE[w].text}</p>
+                <table className="w-full min-w-[980px] table-fixed border-separate border-spacing-0 text-[13px]">
+                  <colgroup><col className="w-[24%]" /><col className="w-[22%]" /><col className="w-[30%]" /><col className="w-[24%]" /></colgroup>
+                  <thead><tr>{['Asset', 'Used in', w === 'later' ? 'Why later' : 'Data and why', 'Replace with'].map((h) => <th key={h} className="border-b border-zinc-200 px-2 py-2 text-left text-[12px] font-medium text-zinc-500">{h}</th>)}</tr></thead>
+                  <tbody>
+                    {rows.map((x) => (
+                      <tr key={x.key} className="align-top hover:bg-ray-50/60">
+                        <td className="border-b border-zinc-100 px-2 py-2">
+                          <a className="mono block truncate font-medium text-ray-700 hover:underline" title={x.name} href={cryptoPage(org, x.key)}>{x.name}</a>
+                          <div className="truncate text-[11.5px] text-zinc-500">{TYPE[x.asset_type] ?? x.asset_type}{x.purpose !== 'Unknown' ? ` · ${PURPOSE[x.purpose] ?? x.purpose}` : ''}</div>
+                        </td>
+                        <td className="border-b border-zinc-100 px-2 py-2">
+                          <div className="truncate" title={x.service}>{x.service}{x.public && <span className="ml-1.5"><Chip t="warn">public</Chip></span>}</div>
+                          <div className="mono truncate text-[11.5px] text-zinc-500" title={x.bound_label ?? x.location ?? ''}>{x.bound_label ?? x.location ?? ''}</div>
+                        </td>
+                        <td className="border-b border-zinc-100 px-2 py-2">
+                          {w !== 'later' && x.data && x.data.length > 0 && (
+                            <div className="mb-1 flex flex-wrap gap-1">
+                              {x.data.slice(0, 4).map((f, i) => <span key={i} className="inline-flex items-center gap-1 text-[12px]" title={f.where}><span className="mono">{f.name}</span><SensTag s={f.tag} /></span>)}
+                              {x.data_total > 4 && <span className="text-[12px] text-zinc-500">and {x.data_total - 4} more</span>}
+                            </div>
+                          )}
+                          <div className="text-[12px] text-zinc-600">{x.reason}</div>
+                        </td>
+                        <td className="border-b border-zinc-100 px-2 py-2 text-[12.5px] text-zinc-800">{x.replacement}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </section>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** Crypto used by an endpoint or around a data store, for their pages and the flow panel. */
+export function CryptoCard({ org, rows, empty }: { org: string; rows: (Row & { via: string | null })[]; empty?: string }) {
+  if (!rows?.length && !empty) return null;
+  return (
+    <Card title={`Cryptography (${rows.length})`}>
+      {rows.length ? (
+        <ul className="space-y-2">
+          {rows.map((x) => (
+            <li key={x.key} className="min-w-0">
+              <div className="flex items-center gap-2">
+                <a className="mono min-w-0 truncate text-[12.5px] font-medium text-ray-700 hover:underline" title={x.name} href={cryptoPage(org, x.key)}>{x.name}</a>
+                {x.worst && <Sev s={x.worst} />}
+              </div>
+              <div className="text-[11.5px] text-zinc-500">
+                {x.purpose === 'Unknown' ? 'Purpose unknown' : PURPOSE[x.purpose] ?? x.purpose}{x.key_source !== 'No key' && x.key_source !== 'Unknown' ? ` · key: ${x.key_source.toLowerCase()}` : ''}{x.quantum_safe === false ? ' · not quantum-safe' : ''}
+              </div>
+              {x.via && <div className="mono truncate text-[11px] text-zinc-500" title={x.via}>in {x.via}</div>}
+            </li>
+          ))}
+        </ul>
+      ) : <div className="text-[12.5px] text-zinc-500">{empty}</div>}
+    </Card>
+  );
+}
+
+function Inventory({ org, params }: { org: string; params: URLSearchParams }) {
   const r = useApi<Row[]>(`${O(org)}/crypto/inventory`);
   const [text, setText] = useState('');
   const [f, setF] = useState<Record<string, string>>(() => Object.fromEntries(['service', 'purpose', 'type', 'key', 'state'].flatMap((k) => (params.get(k) ? [[k, params.get(k)!]] : []))));
@@ -81,8 +191,9 @@ export function CryptoPage({ org, params }: { org: string; params: URLSearchPara
       <Header
         title="Cryptography"
         sub={r.data ? `${data.length} crypto assets in ${new Set(data.map((x) => x.service)).size} services: algorithms, protocols, certificates and key material` : ''}
-        right={<a href={`/api/v1${O(org)}/cbom?format=cyclonedx-1.6`} download={`${org}-cbom.json`} className="rounded-md border border-zinc-300 bg-surface px-2.5 py-1 text-[12.5px] hover:border-zinc-400 hover:bg-zinc-50">Download CBOM (CycloneDX 1.6)</a>}
+        right={cbomLink(org)}
       />
+      <Tabs org={org} on="inventory" />
       <div className="px-6 pt-4">
         <Stats cols={5}>
           <button onClick={() => set('state', '')} className={cx('text-left hover:bg-zinc-50', !f.state && 'bg-ray-50')}><Stat label="All assets" value={data.length} /></button>
@@ -231,7 +342,7 @@ function Protects({ org, p }: { org: string; p: any }) {
 export function CryptoAssetPage({ org, k }: { org: string; k: string }) {
   const r = useApi<any>(`${O(org)}/crypto/asset?key=${encodeURIComponent(k)}`);
   if (!r.data) return <Loading error={r.error?.startsWith('404') ? 'This crypto asset is not in the model any more (a re-scan may have moved or removed it).' : r.error} />;
-  const { asset: a, purpose, key_source: ks, protects, encrypted_fields, related, findings } = r.data;
+  const { asset: a, purpose, key_source: ks, protects, encrypted_fields, related, findings, migration } = r.data;
   const open = findings.filter((f: any) => f.status === 'Open');
   const worst = [...open].sort((x: any, y: any) => SEV_RANK[x.severity] - SEV_RANK[y.severity])[0]?.severity;
 
@@ -239,6 +350,7 @@ export function CryptoAssetPage({ org, k }: { org: string; k: string }) {
     ['Protocol', unk(a.protocol) && String(a.protocol).toUpperCase()], ['Version', unk(a.version)], ['Cipher suites', a.cipher_suites?.length ? <span className="mono text-[12px]">{a.cipher_suites.join(', ')}</span> : null],
     ['Certificate checks', yesNo(a.certificate_validation, 'false')], ['Hostname checks', yesNo(a.hostname_verification, 'false')],
   ] : a.asset_type === 'certificate' ? [
+    ['Public key', unk(a.algorithm) && <span className="mono">{[a.algorithm, a.key_size, unk(a.curve)].filter(Boolean).join(' · ')}</span>],
     ['Subject', unk(a.certificate?.subject)], ['Issuer', unk(a.certificate?.issuer)], ['Valid from', unk(a.certificate?.not_before)], ['Valid until', unk(a.certificate?.not_after)],
     ['Signature algorithm', unk(a.certificate?.signature_algorithm)], ['Format', unk(a.certificate?.format)],
   ] : [
@@ -318,6 +430,13 @@ export function CryptoAssetPage({ org, k }: { org: string; k: string }) {
               </ul>
             ) : <div className="text-zinc-500">No rule fires on this asset.</div>}
           </Card>
+          {migration && (
+            <Card title="Post-quantum migration" right={<a className="text-[12px] text-ray-700 hover:underline" href={href(org, 'crypto', { view: 'pq' })}>See the order</a>}>
+              <div className="font-medium text-zinc-900">{WAVE[migration.wave].title}</div>
+              <p className="mt-1 text-[12.5px] text-zinc-600">{migration.reason}.</p>
+              <p className="mt-2 text-[12.5px] text-zinc-600">Replace with: <span className="text-zinc-800">{migration.replacement}</span></p>
+            </Card>
+          )}
           {related.length > 0 && (
             <Card title="Related crypto in the same file">
               <ul className="space-y-1.5">

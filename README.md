@@ -211,7 +211,7 @@ exported), `library` components that `provide` the assets, and StrataView contex
 - **C#**: `System.Security.Cryptography` (with .NET defaults, such as CBC and `Rfc2898DeriveBytes`' 1000 SHA-1
   iterations), BCrypt.Net, ASP.NET Identity hashing, `SymmetricSecurityKey` / `TokenValidationParameters`,
   certificate callbacks that return `true`, old `SslProtocols`, and `System.Random` feeding secrets.
-- **Files**: PEM private keys and certificates, keystores, `server.ssl.enabled-protocols`, `NODE_TLS_REJECT_UNAUTHORIZED=0`.
+- **Files**: private keys, X.509 certificates (PEM and DER: names, validity dates, public key), keystores, `server.ssl.enabled-protocols`, `NODE_TLS_REJECT_UNAUTHORIZED=0`.
 
 Algorithm names are resolved through constants, fields and `.properties` values. Each asset is tied to the endpoint
 or outbound call whose code it sits in. Snippets have string literals other than algorithm names replaced with
@@ -228,6 +228,23 @@ or `POST /api/v1/orgs/:org/cbom/import?repo=keycloak`. Each occurrence is assign
 contains the file, test paths are skipped, and the asset gets a purpose guess and a binding like a scanned one.
 Re-importing replaces that tool's earlier import for the repo. Occurrences in folders that belong to no service are
 reported in the result, not imported.
+
+**Post-quantum migration.** The Cryptography page has a second tab that puts every quantum-vulnerable asset in the
+order to replace it (also `GET /api/v1/orgs/:org/crypto/migration`):
+
+1. **Migrate first**: encrypts data that will still be sensitive after 2030. It can be recorded now and decrypted later.
+2. **Migrate next**: encrypts short-lived data, or data with no sensitive fields recorded.
+3. **Needs an answer**: what it encrypts, or whether it encrypts at all, is not known yet.
+4. **Migrate later**: signatures and certificates, which cannot be harvested now and broken later.
+
+The dates come from [NIST IR 8547](https://csrc.nist.gov/pubs/ir/8547/final) (final, October 2026): RSA, elliptic-curve
+and Diffie-Hellman algorithms are deprecated after 2030 and disallowed after 2035, at any key size. How long data stays
+sensitive is an assumption you can change per sensitivity tag with `data_lifetime_years` in the taxonomy (Settings);
+the default is `{ "PII": 10, "PCI": 5, "Secret": 1 }`.
+
+Crypto also shows on the endpoint, data store and flow pages and in the flow dossier, and the map can be coloured by
+each service's worst crypto finding. On a data store page, crypto comes from the endpoints that write to it, which does
+not prove that the stored value is the encrypted one.
 
 **Agent enrichment.** `strataview_list_crypto_gaps` lists assets whose algorithm, key size, purpose or binding is
 still `Unknown`. The extraction skill tells the agent to read the code, decide (for example, MD5 for an ETag is
@@ -258,6 +275,8 @@ Findings are grouped into categories, and each rule is tagged with the matching
 | | R19 | TLS with certificate or hostname checks off, or SSL / TLS 1.0-1.1 | CWE-295, CWE-757 |
 | | R20 | Non-cryptographic random used for secrets | CWE-338 |
 | | R21 | Key in source or the repository (literal keys, private key files, keystores) | CWE-321, CWE-798 |
+| | R23 | Long-lived sensitive data behind quantum-vulnerable encryption (Low until 2030, then Medium, High after 2035) | CWE-327 |
+| | R24 | Certificate expired, or expiring within 30 days | CWE-298 |
 | Architecture & lifecycle | R12 | Call to a deprecated or decommissioned service | API9 · CWE-1104 |
 
 Crown-jewel reachability is not a separate rule: when a public endpoint with R01 or R03 reaches PII, PCI or secret
@@ -265,7 +284,7 @@ data downstream, that path is added to the finding's impact and raises its sever
 least High).
 
 Crypto thresholds live in one table (`CRYPTO_THRESHOLDS` in `packages/server/src/rules.ts`) with their sources:
-NIST SP 800-131A Rev. 2, SP 800-57, SP 800-52 Rev. 2, RFC 7518 and the OWASP Password Storage Cheat Sheet.
+NIST SP 800-131A Rev. 2, SP 800-57, SP 800-52 Rev. 2, IR 8547, RFC 7518 and the OWASP Password Storage Cheat Sheet.
 A hash with an `Unknown` purpose is reported at Low severity as *Not yet assessed*. A crypto finding on an asset
 tied to a public endpoint is raised one severity level.
 
