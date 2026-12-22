@@ -184,7 +184,7 @@ function EdgeList({ org, edges, dir }: { org: string; edges: any[]; dir: 'in' | 
       {edges.map((e) => (
         <tr key={e.key}>
           <td className="text-[12px]">
-            {dir === 'in' ? <a className="hover:underline" href={href(org, 'endpoint', { key: e.from_endpoint ?? '' })}>{e.from_service}</a> : e.to_service ? <a className="hover:underline" href={e.to_endpoint ? href(org, 'endpoint', { key: e.to_endpoint }) : href(org, 'service', { name: e.to_service })}>{e.to_service}</a> : <span className="text-zinc-500">{e.external_name ?? '?'}</span>}
+            {dir === 'in' ? <a className="hover:underline" href={href(org, 'endpoint', { key: e.from_endpoint ?? '' })}>{e.from_service}</a> : e.to_service ? <a className="hover:underline" href={e.to_endpoint ? href(org, 'endpoint', { key: e.to_endpoint }) : href(org, 'service', { name: e.to_service })}>{e.to_service}</a> : <span className="text-zinc-500">{e.target_host ?? e.external_name ?? '?'}{e.status === 'unmapped' && ' (not in map)'}</span>}
           </td>
           <td className="mono max-w-80 truncate text-[11px]" title={e.path}><Method m={e.method ?? e.protocol} /> {e.path ?? e.topic}</td>
           <td><Chip t={e.status === 'linked' ? 'good' : e.status === 'external' ? 'na' : 'warn'}>{e.status}</Chip></td>
@@ -281,7 +281,7 @@ export function EndpointPage({ org, k }: { org: string; k: string }) {
         }
       />
       <div className="grid grid-cols-3 gap-4 p-6">
-        <div className="col-span-2 grid gap-4">
+        <div className="col-span-2 grid grid-cols-1 gap-4">
           {editing && (
             <Card title="Human override (locks the field against future scans)">
               <div className="grid grid-cols-2 gap-3">
@@ -452,6 +452,20 @@ function OtherServices({ org, t, self }: { org: string; t: any; self: string }) 
 export function Coverage({ org }: { org: string }) {
   const s = useApi<any[]>(`${O(org)}/services`);
   const e = useApi<any[]>(`${O(org)}/edges?status=unresolved`);
+  const um = useApi<any[]>(`${O(org)}/edges?status=unmapped`);
+  // One row per service the map calls but nobody uploaded, most-called first.
+  const missing = useMemo(() => {
+    const by = new Map<string, { name: string; calls: number; callers: Set<string>; sample: any; sensitive: string | null }>();
+    const rank: Record<string, number> = { Public: 0, Internal: 1, PII: 2, PCI: 3, Secret: 3 };
+    for (const x of um.data ?? []) {
+      const r = by.get(x.target_host) ?? { name: x.target_host, calls: 0, callers: new Set<string>(), sample: x, sensitive: null };
+      r.calls++;
+      r.callers.add(x.from_service);
+      if (x.highest_sensitivity && (rank[x.highest_sensitivity] ?? 1) > (r.sensitive ? rank[r.sensitive] ?? 1 : -1)) r.sensitive = x.highest_sensitivity;
+      by.set(x.target_host, r);
+    }
+    return [...by.values()].sort((a, b) => b.calls - a.calls || a.name.localeCompare(b.name));
+  }, [um.data]);
   const runs = useApi<any[]>(`${O(org)}/runs`);
   const gaps = useApi<any[]>(`${O(org)}/findings?bucket=coverage&status=Open`);
   const [gapSel, setGapSel] = useState<string | null>(null);
@@ -460,6 +474,21 @@ export function Coverage({ org }: { org: string }) {
     <div>
       <Header title="Coverage & gaps" sub="What the model does not know yet. Give these to your agent (strataview_list_unresolved_calls)." />
       <div className="grid gap-4 p-6">
+        <Card title={`Referenced but not uploaded (${um.data ? missing.length : '…'})`} right={<span className="text-[12px] text-zinc-500">Internal services the map calls but does not contain. Flows stop at them: upload these next.</span>}>
+          {missing.length ? (
+            <Table head={['Service', 'Calls', 'Called by', 'Data sent', 'Example call']} dense>
+              {missing.map((x) => (
+                <tr key={x.name}>
+                  <td className="mono whitespace-nowrap text-[12px] font-medium">{x.name}</td>
+                  <td className="tabular-nums">{x.calls}</td>
+                  <td className="text-[12px]">{[...x.callers].map((c, i) => <span key={c}>{i > 0 && ', '}<a className="hover:underline" href={href(org, 'service', { name: c })}>{c}</a></span>)}</td>
+                  <td>{x.sensitive ? <Chip t={['PII', 'PCI', 'Secret'].includes(x.sensitive) ? 'warn' : 'na'}>{x.sensitive}</Chip> : <span className="text-zinc-400">—</span>}</td>
+                  <td className="mono max-w-72 truncate text-[11px]"><a className="hover:underline" href={href(org, 'endpoint', { key: x.sample.from_endpoint ?? '' })}><Method m={x.sample.method ?? x.sample.protocol} /> {x.sample.path ?? ''}</a></td>
+                </tr>
+              ))}
+            </Table>
+          ) : <Empty>{um.data ? 'Every called service is in the map' : '…'}</Empty>}
+        </Card>
         <div className="grid grid-cols-2 gap-4">
           <Card title={`Unresolved calls (${e.data?.length ?? '…'})`}>
             {e.data?.length ? (

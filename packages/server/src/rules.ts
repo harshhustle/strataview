@@ -65,7 +65,7 @@ export const RULES: Record<string, RuleDef> = {
   R11: { title: 'Sensitive data published to a less-trusted consumer', bucket: 'data_exposure', cwe: ['CWE-359'], remediation: 'Remove or tokenize sensitive fields before publishing, or restrict consumers.' },
   R12: { title: 'Call to a deprecated or decommissioned service', bucket: 'lifecycle', owasp: 'API9:2023 Improper Inventory Management', cwe: ['CWE-1104'], remediation: 'Migrate the caller before the target is retired.' },
   R13: { title: 'Incomplete extraction coverage', bucket: 'coverage', cwe: [], remediation: 'Re-run extraction; review endpoints the parser found but the extraction did not describe.' },
-  R14: { title: 'Unresolved outbound calls', bucket: 'coverage', cwe: [], remediation: 'Add routing facts (env vars, hostnames) or map the host manually.' },
+  R14: { title: 'Unresolved outbound calls', bucket: 'coverage', cwe: [], remediation: 'Upload the services these calls go to, add routing facts (env vars, hostnames), or map the host manually.' },
   R15: { title: 'Broken or risky cryptographic algorithm', bucket: 'cryptography', owasp: 'A02:2021 Cryptographic Failures', cwe: ['CWE-327', 'CWE-328', 'CWE-329'], remediation: 'Use AES-GCM (or ChaCha20-Poly1305) with a random nonce, SHA-256 or better for hashing, and RSA-OAEP for encryption.' },
   R16: { title: 'Insufficient key size', bucket: 'cryptography', owasp: 'A02:2021 Cryptographic Failures', cwe: ['CWE-326'], remediation: 'Use RSA/DH/DSA keys of at least 2048 bits (3072 for use past 2030), EC curves of at least 224 bits (P-256), and 128-bit or larger symmetric keys.' },
   R17: { title: 'Weak password storage', bucket: 'cryptography', owasp: 'A02:2021 Cryptographic Failures', cwe: ['CWE-916', 'CWE-759'], remediation: 'Hash passwords with Argon2id, scrypt, bcrypt (cost 10 or more) or PBKDF2 at OWASP iteration counts; never a plain or single-round digest.' },
@@ -257,7 +257,7 @@ export function runRules(m: Model, triage: Map<string, any>): Finding[] {
   // Edge rules
   const unresolvedBySvc = new Map<string, any[]>();
   for (const e of m.edges) {
-    if (e.status === 'unresolved') {
+    if (e.status === 'unresolved' || e.status === 'unmapped') {
       unresolvedBySvc.set(e.from_service, [...(unresolvedBySvc.get(e.from_service) ?? []), e]);
       continue;
     }
@@ -265,7 +265,7 @@ export function runRules(m: Model, triage: Map<string, any>): Finding[] {
       add('R06', {
         severity: e.status === 'external' || e.highest_sensitivity === 'PCI' || e.highest_sensitivity === 'Secret' ? 'High' : 'Medium',
         target_type: 'edge', target_key: e.key, service: e.from_service,
-        description: `${e.from_service} calls ${e.to_service ?? e.external_name} over plain ${e.protocol === 'REST' ? 'HTTP' : e.protocol}${e.highest_sensitivity ? ` carrying ${e.highest_sensitivity} data` : ''}${e.crosses_trust_boundary ? ', crossing a trust boundary' : ''}.`,
+        description: `${e.from_service} calls ${e.to_service ?? e.target_host ?? e.external_name} over plain ${e.protocol === 'REST' ? 'HTTP' : e.protocol}${e.highest_sensitivity ? ` carrying ${e.highest_sensitivity} data` : ''}${e.crosses_trust_boundary ? ', crossing a trust boundary' : ''}.`,
         citations: e.citations.slice(0, 2), related: [e.to_endpoint ?? ''].filter(Boolean),
       }, { edge: e });
     }
@@ -289,9 +289,16 @@ export function runRules(m: Model, triage: Map<string, any>): Finding[] {
     }
   }
   for (const [svc, list] of unresolvedBySvc) {
+    const unmapped = list.filter((e) => e.status === 'unmapped');
+    const lost = list.filter((e) => e.status === 'unresolved');
+    const targets = [...new Set(unmapped.map((e) => e.target_host))];
+    const parts = [
+      unmapped.length ? `${unmapped.length} go to services not in the map (${targets.slice(0, 5).join(', ')}${targets.length > 5 ? '…' : ''})` : '',
+      lost.length ? `${lost.length} could not be linked: ${lost.slice(0, 5).map((e) => e.resolution.at(-1)).join('; ')}${lost.length > 5 ? '…' : ''}` : '',
+    ].filter(Boolean);
     add('R14', {
       severity: 'Low', target_type: 'service', target_key: svc, service: svc,
-      description: `${list.length} outbound call(s) from ${svc} could not be linked: ${list.slice(0, 5).map((e) => e.resolution.at(-1)).join('; ')}${list.length > 5 ? '…' : ''}`,
+      description: `${list.length} outbound call(s) from ${svc} are not traced: ${parts.join('; ')}`,
       citations: list.flatMap((e) => e.citations).slice(0, 3), related: [],
     }, { unresolved: list, svc: m.services.get(svc) });
   }

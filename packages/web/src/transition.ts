@@ -46,7 +46,7 @@ function sourceId(seen: Map<string, Rect>, h: any): string | null {
 
 function ghost(h: any, r: Rect): HTMLDivElement {
   const g = document.createElement('div');
-  const tone = h.kind === 'datastore' ? '#f0abfc' : h.kind === 'external' ? '#7dd3fc' : h.warnings?.length ? '#fca5a5' : '#d4d4d8';
+  const tone = h.kind === 'datastore' ? '#f0abfc' : h.kind === 'external' ? '#7dd3fc' : h.kind === 'unmapped' ? '#a1a1aa' : h.warnings?.length ? '#fca5a5' : '#d4d4d8';
   g.style.cssText = `position:fixed;left:${r.x}px;top:${r.y}px;width:${r.w}px;height:${r.h}px;box-sizing:border-box;overflow:hidden;border:1px solid ${tone};border-radius:8px;background:#fff;box-shadow:0 1px 2px rgb(0 0 0/.08);padding:6px 10px;font-size:11px;line-height:1.25;color:#18181b;will-change:left,top,width,height,opacity`;
   const s = document.createElement('div');
   s.style.cssText = 'font-size:10px;color:#71717a;white-space:nowrap;overflow:hidden;text-overflow:ellipsis';

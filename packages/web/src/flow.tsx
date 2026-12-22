@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { cameFromMap, flowEntry, forgetTrip, landFlow, leaveFlow, takeFlowData } from './transition.ts';
-import { ReactFlow, Background, Controls, Handle, Position, type Node, type Edge } from '@xyflow/react';
+import { ReactFlow, Background, Controls, Handle, Position, getNodesBounds, getViewportForBounds, type Node, type Edge, type ReactFlowInstance } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
 import ELK from 'elkjs/lib/elk.bundled.js';
 import { go, href, useApi } from './api.ts';
@@ -14,6 +14,7 @@ const KIND_STYLE: Record<string, string> = {
   endpoint: 'border-zinc-300 bg-white',
   datastore: 'border-fuchsia-300 bg-fuchsia-50',
   external: 'border-sky-300 bg-sky-50',
+  unmapped: 'border-dashed border-zinc-400 bg-zinc-50',
   unresolved: 'border-dashed border-amber-400 bg-amber-50',
   service: 'border-zinc-300 bg-zinc-50',
   origin: 'border-emerald-400 bg-emerald-50',
@@ -21,18 +22,32 @@ const KIND_STYLE: Record<string, string> = {
   event: 'border-amber-300 bg-amber-50',
 };
 
+/** Bottom line of a card where the trace stops: why it stops. Null for hops that are in the map. */
+function stopReason(h: any): string | null {
+  switch (h.kind) {
+    case 'unmapped': return 'Receiving side unknown · upload to trace';
+    case 'unresolved': return (h.note ?? 'Target could not be worked out').replace(/^Unresolved call: /, '');
+    case 'service': return 'No endpoint matches this call';
+    case 'external': return 'Third party';
+    default: return null;
+  }
+}
+
 function HopNode({ data }: { data: any }) {
   const h = data.hop;
   const p = h.passport;
+  const stop = stopReason(h);
   const dots = [tone('authn', p.authn), tone('authz', p.authz?.split(':')[0]), tone('validation', p.validation), tone('transport', p.transport)];
   return (
-    <div className={cx('rounded-lg border px-2.5 py-1.5 shadow-sm', KIND_STYLE[h.kind], data.selected && 'ring-2 ring-zinc-900', data.entry && !data.selected && 'ring-2 ring-sky-400', h.warnings.length && h.kind !== 'origin' && 'border-red-300')} style={{ width: W, height: H }}>
+    <div className={cx('relative rounded-lg border px-2.5 py-1.5 shadow-sm', KIND_STYLE[h.kind], data.selected && 'ring-2 ring-zinc-900', data.entry && !data.selected && 'ring-2 ring-sky-400', h.warnings.length && h.kind !== 'origin' && 'border-red-300')} style={{ width: W, height: H }}>
       <Handle type="target" position={Position.Left} className="!bg-zinc-400" />
       <div className="flex items-center gap-1.5 text-[10px] text-zinc-500">
         {h.kind === 'origin' && <span className="rounded bg-emerald-600 px-1 font-medium text-white">START</span>}
+        {h.kind === 'unmapped' && <span className="rounded bg-zinc-500 px-1 font-medium text-white" title="This service was not uploaded">NOT IN MAP</span>}
+        {h.kind === 'unresolved' && <span className="rounded bg-amber-600 px-1 font-medium text-white" title={h.note}>UNRESOLVED</span>}
         {data.entry && <span className="rounded bg-sky-600 px-1 font-medium text-white">ENTRY</span>}
         {h.step_order != null && <span className="mono rounded bg-zinc-100 px-1">#{h.step_order}</span>}
-        <span className="truncate">{h.service}</span>
+        <span className="truncate">{h.service === '?' ? 'Unknown target' : h.service}</span>
         {h.repeat && <span className="text-zinc-400">(repeat)</span>}
         {h.categories?.length > 0 && <span className="ml-auto shrink-0 rounded bg-violet-100 px-1 text-violet-800" title="Kind of service">{h.categories.join(' · ')}</span>}
       </div>
@@ -43,16 +58,58 @@ function HopNode({ data }: { data: any }) {
           {h.warnings.length > 0 && <span className="ml-auto text-[10px] font-medium text-red-600">⚠ {h.warnings.length}</span>}
         </div>
       )}
-      {h.condition?.length > 0 ? (
+      {stop ? (
+        <div className="mt-1 flex items-center gap-1 text-[10px]">
+          {h.condition?.length > 0
+            ? <span className="truncate font-medium text-amber-700" title={h.condition.map((c: any) => c.text).join(' and ')}>⎇ {condLabel(h.condition)}</span>
+            : <span className={cx('truncate', h.kind === 'unresolved' ? 'text-amber-800' : 'text-zinc-500')} title={h.note}>{stop}</span>}
+          {h.warnings.length > 0 && <span className="ml-auto shrink-0 font-medium text-red-600">⚠ {h.warnings.length}</span>}
+        </div>
+      ) : h.condition?.length > 0 ? (
         <div className="mt-1 truncate text-[10px] font-medium text-amber-700" title={h.condition.map((c: any) => c.text).join(' and ')}>⎇ {condLabel(h.condition)}</div>
       ) : h.kind === 'datastore' && <div className="mt-1 text-[10px] text-fuchsia-700">{h.operation} · at rest: {p.at_rest}</div>}
       {h.kind === 'origin' && h.warnings.length > 0 && <div className="mt-1 line-clamp-1 text-[10px] text-amber-700">{h.warnings[0]}</div>}
+      {h.truncated > 0 && (
+        data.more
+          ? <button onClick={(e) => { e.stopPropagation(); data.more(); }} title="Show deeper steps" className="absolute -bottom-2.5 right-2 rounded-full border border-zinc-300 bg-white px-1.5 text-[10px] text-zinc-600 shadow-sm hover:bg-zinc-100">+{h.truncated} more · go deeper</button>
+          : <span className="absolute -bottom-2.5 right-2 rounded-full border border-zinc-300 bg-white px-1.5 text-[10px] text-zinc-500">+{h.truncated} past max depth</span>
+      )}
       <Handle type="source" position={Position.Right} className="!bg-zinc-400" />
     </div>
   );
 }
 const nodeTypes = { hop: HopNode };
 const condLabel = (c: any[]) => c.map((x) => x.label).join(' and ');
+
+const DEPTHS = [1, 2, 3, 4, 6, 10];
+const nextDepth = (d: number) => DEPTHS.find((x) => x > d) ?? null;
+
+/**
+ * A hop's identity across depths. Hop ids are handed out in walk order, so the same step gets another id once deeper
+ * steps are listed before it; the chain of calls that leads to it does not change.
+ */
+function hopPath(h: any, byId: Map<string, any>): string {
+  const own = [h.upstream ? h.depth : '', h.step_order ?? '', h.edge_key ?? '', h.datastore_key ?? '', h.container ?? '', h.service, h.title].join('|');
+  const up = h.parent ? byId.get(h.parent) : null;
+  return up ? `${hopPath(up, byId)} > ${own}` : own;
+}
+
+/** The hop in `next` that is `id` in `prev`, or its nearest ancestor still shown. */
+function sameHop(id: string, prev: any[], next: any[]): string | null {
+  const was = new Map(prev.map((h) => [h.id, h]));
+  const now = new Map(next.map((h) => [h.id, h]));
+  const byPath = new Map(next.map((h) => [hopPath(h, now), h.id]));
+  for (let h = was.get(id); h; h = h.parent ? was.get(h.parent) : null) {
+    const hit = byPath.get(hopPath(h, was));
+    if (hit) return hit;
+  }
+  return null;
+}
+
+/** How many hops the first view fits: enough to show where the flow starts at a readable size. */
+const FIRST_VIEW = 14;
+/** Smallest zoom at which card text can still be read. */
+const MIN_READABLE = 0.35;
 
 export function FlowPage({ org, k }: { org: string; k: string }) {
   const [depth, setDepth] = useState(2);
@@ -86,11 +143,31 @@ export function FlowPage({ org, k }: { org: string; k: string }) {
   const f = { data: hand && depth === 2 ? hand : api.data, error: api.error };
   const [sel, setSel] = useState<string>('h0');
   const [layout, setLayout] = useState<{ nodes: Node[]; edges: Edge[] } | null>(null);
+  const rf = useRef<ReactFlowInstance | null>(null);
+  const shown = useRef<{ view: string; entry: string; hops: any[] } | null>(null); // what is laid out now
+  const refit = useRef<{ at: string; card: boolean } | null>(null); // hop to bring into view once the next layout is on screen
+  const opened = useRef(false); // "go deeper" was clicked on a card: show that card and what it calls
+  const selNow = useRef(sel);
+  selNow.current = sel;
+  const deepen = (to: number, card?: string) => {
+    opened.current = !!card;
+    if (card) setSel(card);
+    setDepth(to);
+  };
 
   useEffect(() => {
     if (!f.data) return;
     const hops: any[] = f.data.hops;
     const byId = new Map(hops.map((h) => [h.id, h]));
+    const before = shown.current;
+    const view = `${k}|${depth}`;
+    shown.current = { view, entry: f.data.entry, hops };
+    if (before && before.view !== view) {
+      const kept = before.entry === f.data.entry ? sameHop(selNow.current, before.hops, hops) : null;
+      setSel(kept ?? f.data.entry_id);
+      refit.current = { at: kept ?? f.data.entry_id, card: opened.current && !!kept };
+      opened.current = false;
+    }
     const conns: { id: string; from: string; to: string; target: any }[] = [
       ...(f.data.links ?? []).map((l: any) => ({ id: `${l.from}-${l.to}`, from: l.from, to: l.to, target: byId.get(l.to) })),
       ...hops.filter((h) => h.parent).map((h) => ({ id: `${h.parent}-${h.id}`, from: h.parent, to: h.id, target: h })),
@@ -110,11 +187,36 @@ export function FlowPage({ org, k }: { org: string; k: string }) {
           edges: conns.map(({ id, from, to, target: h }) => ({
             id, source: from, target: to, type: 'smoothstep',
             animated: h.passport.identity === 'none',
-            style: { stroke: h.kind === 'datastore' ? '#c026d3' : byId.get(from)?.upstream ? '#71717a' : h.warnings.length && !h.upstream ? '#dc2626' : '#a1a1aa', strokeWidth: 1.4 },
+            style: {
+              stroke: h.kind === 'datastore' ? '#c026d3' : byId.get(from)?.upstream ? '#71717a' : h.warnings.length && !h.upstream ? '#dc2626' : '#a1a1aa', strokeWidth: 1.4,
+              // A call that leaves the map: dashed, like the card it ends at.
+              ...(h.kind === 'unmapped' ? { strokeDasharray: '5 4' } : {}),
+            },
           })),
         });
       });
   }, [f.data]);
+
+  // A new depth moves every card, so bring the selected one back into view. Opened from a card: fit it and what it
+  // calls. Otherwise: fit all columns while cards stay readable, level with the selected card.
+  useEffect(() => {
+    const to = refit.current;
+    const box = canvas.current?.getBoundingClientRect();
+    if (!layout || !to || !rf.current || !box?.width) return;
+    refit.current = null;
+    const sized = layout.nodes.map((n) => ({ ...n, width: W, height: H }));
+    const at = sized.find((n) => n.id === to.at)!;
+    if (to.card) {
+      const near = sized.filter((n) => n === at || (n.data.hop as any).parent === at.id);
+      rf.current.setViewport(getViewportForBounds(getNodesBounds(near), box.width, box.height, MIN_READABLE, 1, 0.1), { duration: 250 });
+      return;
+    }
+    const all = getNodesBounds(sized);
+    const fit = (box.width * 0.92) / all.width;
+    const zoom = Math.min(1, Math.max(MIN_READABLE, fit));
+    const midX = fit >= MIN_READABLE ? all.x + all.width / 2 : at.position.x + W / 2;
+    rf.current.setViewport({ x: box.width / 2 - midX * zoom, y: box.height / 2 - (at.position.y + H / 2) * zoom, zoom }, { duration: 250 });
+  }, [layout]);
 
   // Once laid out and fitted (the viewport stops changing), glide the map cards into place. Timers, not animation
   // frames, so a background tab still finishes; and the cards always show within 1.5 s whatever happens.
@@ -137,7 +239,8 @@ export function FlowPage({ org, k }: { org: string; k: string }) {
     return () => { clearTimeout(timer); clearTimeout(safety); };
   }, [layout, landed, k]);
 
-  const nodes = useMemo(() => layout?.nodes.map((n) => ({ ...n, data: { ...n.data, selected: n.id === sel } })) ?? [], [layout, sel]);
+  const deeper = nextDepth(depth);
+  const nodes = useMemo<Node[]>(() => layout?.nodes.map((n) => ({ ...n, data: { ...n.data, selected: n.id === sel, more: deeper ? () => deepen(deeper, n.id) : null } })) ?? [], [layout, sel, deeper]);
   if (!f.data) return <Loading error={f.error} />;
   const hops: any[] = f.data.hops;
   const hop = hops.find((h) => h.id === sel) ?? hops[0];
@@ -158,17 +261,21 @@ export function FlowPage({ org, k }: { org: string; k: string }) {
             Flow · <a className="hover:underline" href={href(org, 'service', { name: entry.service })}>{entry.service}</a></div>
           <h1 className="mono truncate text-[15px] font-semibold"><a className="hover:underline" href={href(org, 'endpoint', { key: k })}>{entry.title}</a></h1>
           {origins.length > 0 && <div className="mt-0.5 text-[12px] text-zinc-600">Starts from: {origins.map((o, i) => <button key={o.id} onClick={() => setSel(o.id)} className="mr-2 rounded bg-emerald-50 px-1.5 text-emerald-800 hover:underline">{o.title}{o.title === 'No known caller' ? ` (${o.service})` : ''}</button>)}</div>}
-          <div className="text-zinc-500">{s.upstream ? `${s.upstream} upstream · ` : ''}{s.hops} hops · {s.services} services · {s.datastores} data stores · depth {s.max_depth} · <span className={s.warnings ? 'text-red-600' : ''}>{s.warnings} warnings</span> · {f.data.findings.length} findings on path</div>
+          <div className="text-zinc-500">{s.upstream ? `${s.upstream} upstream · ` : ''}{s.hops} hops · {s.services} services · {s.datastores} data stores · depth {s.max_depth} · <span className={s.warnings ? 'text-red-600' : ''}>{s.warnings} warnings</span> · {f.data.findings.length} findings on path
+            {s.leaves_map > 0 && <> · <button onClick={() => setSel(hops.find((h) => h.kind === 'unmapped')!.id)} title={`Services not uploaded: ${[...new Set(hops.filter((h) => h.kind === 'unmapped').map((h) => h.service))].join(', ')}`} className="text-zinc-700 underline decoration-dashed underline-offset-2">{s.leaves_map} {s.leaves_map === 1 ? 'call leaves' : 'calls leave'} the map</button></>}
+            {s.unresolved > 0 && <> · <span className="text-amber-700">{s.unresolved} unresolved</span></>}
+            {s.truncated > 0 && <> · {deeper ? <button onClick={() => deepen(deeper)} className="text-zinc-700 underline decoration-dashed underline-offset-2">{s.truncated} more steps past depth {depth}</button> : <span>{s.truncated} more steps past depth {depth}</span>}</>}
+          </div>
         </div>
         <div className="flex items-center gap-2">
-          <label className="text-zinc-500">Depth <select value={depth} onChange={(e) => setDepth(Number(e.target.value))} className="rounded border border-zinc-200 px-1 py-0.5">{[1, 2, 3, 4, 6, 10].map((d) => <option key={d}>{d}</option>)}</select></label>
+          <label className="text-zinc-500">Depth <select value={depth} onChange={(e) => deepen(Number(e.target.value))} className="rounded border border-zinc-200 px-1 py-0.5">{DEPTHS.map((d) => <option key={d}>{d}</option>)}</select></label>
           <a href={`/api/v1/orgs/${encodeURIComponent(org)}/flow/dossier.md?key=${encodeURIComponent(k)}`} className="rounded-md bg-zinc-900 px-3 py-1.5 font-medium text-white hover:bg-zinc-700">Download dossier (.md)</a>
         </div>
       </div>
       <div className="flex min-h-0 flex-1">
         <div ref={canvas} className={cx('flow-canvas min-w-0 flex-1', !landed && 'flow-landing')}>
           {layout && (
-            <ReactFlow nodes={nodes} edges={layout.edges} nodeTypes={nodeTypes} onNodeClick={(_, n) => setSel(n.id)} fitView fitViewOptions={hand ? { padding: 0.1, maxZoom: 1 } : { nodes: (layout.nodes.length > 14 ? layout.nodes.slice(0, 14) : layout.nodes).map((n) => ({ id: n.id })), maxZoom: 1 }} minZoom={0.15} proOptions={{ hideAttribution: true }} nodesConnectable={false} nodesDraggable={false}>
+            <ReactFlow nodes={nodes} edges={layout.edges} nodeTypes={nodeTypes} onInit={(i) => { rf.current = i; }} onNodeClick={(_, n) => setSel(n.id)} fitView fitViewOptions={hand ? { padding: 0.1, maxZoom: 1 } : { nodes: layout.nodes.slice(0, FIRST_VIEW).map((n) => ({ id: n.id })), maxZoom: 1 }} minZoom={0.15} proOptions={{ hideAttribution: true }} nodesConnectable={false} nodesDraggable={false}>
               <Background gap={16} color="#e4e4e7" />
               <Controls showInteractive={false} />
             </ReactFlow>
@@ -187,6 +294,13 @@ export function FlowPage({ org, k }: { org: string; k: string }) {
               {hop.endpoint_key && <a href={href(org, 'endpoint', { key: hop.endpoint_key })} className="text-[12px] text-sky-700 hover:underline">Open endpoint →</a>}
               {hop.datastore_key && <a href={href(org, 'datastore', { key: hop.datastore_key })} className="text-[12px] text-sky-700 hover:underline">Open data store →</a>}
             </div>
+            {(hop.note || hop.truncated > 0) && (
+              <div className="rounded border border-zinc-200 bg-zinc-50 p-2 text-[12px] text-zinc-700">
+                {hop.note && <div>{hop.note}</div>}
+                {hop.kind === 'unmapped' && <a href={href(org, 'coverage')} className="text-sky-700 hover:underline">See every service the map is missing →</a>}
+                {hop.truncated > 0 && <div>{hop.truncated} further step{hop.truncated === 1 ? '' : 's'} past depth {depth}. {deeper && <button onClick={() => deepen(deeper, hop.id)} className="text-sky-700 hover:underline">Show depth {deeper}</button>}</div>}
+              </div>
+            )}
             {hop.warnings.length > 0 && (
               <div className="rounded border border-red-200 bg-red-50 p-2 text-[12px] text-red-800">
                 {hop.warnings.map((w: string, i: number) => <div key={i}>⚠ {w}</div>)}

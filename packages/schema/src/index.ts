@@ -342,6 +342,8 @@ export const Taxonomy = Open({
   crown_jewel_tags: Type.Optional(Type.Array(Str)),
   /** What kind of work a service does (crypto, auth, notification…), matched on names, paths, URLs and hosts. */
   service_categories: Type.Optional(Type.Array(Open({ id: Str, label: Str, pattern: Str, hosts: Type.Optional(Str) }))),
+  /** DNS suffixes of the org's own services (e.g. corp.acme.com): calls to unknown hosts under them are `unmapped`, not external. */
+  internal_domains: Type.Optional(Type.Array(Str)),
 });
 export interface Taxonomy {
   trust_boundaries: { id: string; label: string; rank: number; color: string; [k: string]: unknown }[];
@@ -355,6 +357,8 @@ export interface Taxonomy {
    * outbound URLs and topics; `hosts` on external host names. An endpoint whose crypto encrypts, decrypts or hashes is 'crypto' too.
    */
   service_categories?: { id: string; label: string; pattern: string; hosts?: string }[];
+  /** DNS suffixes of the org's own services (e.g. corp.acme.com): calls to unknown hosts under them are `unmapped`, not external. */
+  internal_domains?: string[];
   /** Per-domain map settings. depth 1-4: how far you zoom in before the group opens into its services (1 = default).
    * color: one of DOMAIN_COLORS, chosen by a person on the map (absent = automatic). */
   domain_settings?: Record<string, { depth?: number; by?: 'human' | 'llm'; color?: string }>;

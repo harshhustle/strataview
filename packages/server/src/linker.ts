@@ -9,6 +9,10 @@
  *                    (constant facts, e.g. a Topics class in a library repo) and queue URLs / ARNs cut to their name
  *  5. manual:        manual facts map a hostname (or url prefix) to a service
  * Paths are compared segment by segment; {placeholders} match any segment.
+ *
+ * A host that matches no service is `unmapped` when it looks internal (bare name, cluster DNS, private IP, a
+ * compose/app fact, a private-looking suffix or one of the taxonomy's `internal_domains`): the service exists but
+ * was not uploaded. Only hosts on a public domain are `external`.
  */
 import type { Model } from './model.ts';
 import { highestSensitivity } from './model.ts';
@@ -22,11 +26,15 @@ export interface Edge {
   to_service: string | null;
   to_endpoint: string | null;
   external_name: string | null;
+  /** For `unmapped` (and `external`) edges: the name of the service the call goes to, from its host. */
+  target_host: string | null;
   protocol: string;
   method: string | null;
   path: string | null;
   is_async: boolean;
-  status: 'linked' | 'service_only' | 'external' | 'unresolved';
+  /** linked: endpoint found. service_only: service found, endpoint not. unmapped: an internal service that is not in
+   * the model (not uploaded). external: a third party. unresolved: the target could not be worked out. */
+  status: 'linked' | 'service_only' | 'unmapped' | 'external' | 'unresolved';
   confidence: 'High' | 'Medium' | 'Low';
   resolution: string[];
   crosses_trust_boundary: boolean;
@@ -50,6 +58,36 @@ export function normalizeHost(h: string): string {
     .replace(/\.svc(\.cluster\.local)?$/, '')
     .replace(/\.(default|[a-z0-9-]+)\.svc$/, '')
     .trim();
+}
+
+/** Common generic TLDs; any two-letter label is taken as a country TLD. Anything else (prod, corp, lan, ...) is private. */
+const PUBLIC_TLD = new Set('com net org io ai dev app cloud co biz info gov edu mil int xyz tech online site me tv us uk eu de fr in jp cn au ca'.split(' '));
+const PRIVATE_SUFFIX = /\.(local|localdomain|internal|intranet|corp|lan|home|svc|cluster|consul|private)$/;
+const PRIVATE_IP = /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/;
+
+/**
+ * Where an unknown host points. Returns the target's name for an internal service that is not in the model,
+ * 'external' for a public host, or 'unknown' for a placeholder or the caller itself (localhost).
+ */
+export function classifyHost(raw: string, internalDomains: string[], knownInternal: Set<string>): { kind: 'unmapped' | 'external' | 'unknown'; name: string; why: string } {
+  const host = raw.toLowerCase().replace(/:\d+$/, '');
+  const h = normalizeHost(raw);
+  if (!h || host.includes('{')) return { kind: 'unknown', name: h, why: `host is a placeholder in "${raw}"` };
+  if (h === 'localhost' || /^127\./.test(h) || h === '0.0.0.0') return { kind: 'unknown', name: h, why: `host "${h}" is the caller itself` };
+  const cluster = /\.svc(\.cluster\.local)?$/.test(host);
+  const first = h.split('.')[0];
+  if (cluster) return { kind: 'unmapped', name: first, why: `cluster service "${first}" is not in the map` };
+  if (knownInternal.has(h)) return { kind: 'unmapped', name: h, why: `service "${h}" (named in deployment facts) is not in the map` };
+  const dom = internalDomains.map((d) => d.toLowerCase().replace(/^\.+/, '')).find((d) => h === d || h.endsWith(`.${d}`));
+  if (dom) {
+    const name = h === dom ? h : h.slice(0, -dom.length - 1);
+    return { kind: 'unmapped', name, why: `"${h}" is in internal domain ${dom}; service not in the map` };
+  }
+  if (/^\d+(\.\d+){3}$/.test(h)) return PRIVATE_IP.test(h) ? { kind: 'unmapped', name: h, why: `private address ${h} is not in the map` } : { kind: 'external', name: h, why: `external address ${h}` };
+  if (!h.includes('.')) return { kind: 'unmapped', name: h, why: `service "${h}" is not in the map` };
+  const tld = h.split('.').pop()!;
+  if (PRIVATE_SUFFIX.test(h) || !(tld.length === 2 || PUBLIC_TLD.has(tld))) return { kind: 'unmapped', name: h, why: `internal host "${h}" is not in the map` };
+  return { kind: 'external', name: h, why: `external host ${h}` };
 }
 
 export function splitUrl(u: string): { scheme: string | null; host: string | null; path: string } {
@@ -101,6 +139,10 @@ export function link(m: Model): Edge[] {
     if (f.kind === 'constant' && f.value != null)
       for (const n of new Set([f.name, String(f.name).split('.').pop()])) (consts.get(n) ?? consts.set(n, new Set()).get(n)!).add(String(f.value));
   const topicOf = (raw: string, scope: string, trace: string[]) => resolveTopic(raw, scope, env, cfg, consts, trace);
+  // Hosts named by deployment facts whose service was not uploaded: still internal.
+  const knownInternal = new Set<string>();
+  for (const f of m.facts) if ((f.kind === 'compose_service' || f.kind === 'app_name') && f.name) knownInternal.add(normalizeHost(String(f.name)));
+  const internalDomains = ((m.taxonomy as any)?.internal_domains ?? []) as string[];
   const consumers = new Map<string, string[]>();
   const patterns: { re: RegExp; glob: string; key: string }[] = []; // pattern subscriptions (Redis PSUBSCRIBE, PatternTopic)
   for (const ep of m.endpoints.values())
@@ -117,7 +159,7 @@ export function link(m: Model): Edge[] {
       const to = extra.to_service ? m.services.get(extra.to_service) : null;
       const target = extra.to_endpoint ? m.endpoints.get(extra.to_endpoint) : null;
       return {
-        key: `${c.key}->${extra.to_endpoint ?? extra.to_service ?? extra.external_name ?? '?'}`,
+        key: `${c.key}->${extra.to_endpoint ?? extra.to_service ?? extra.external_name ?? extra.target_host ?? '?'}`,
         call_key: c.key,
         from_service: c.service,
         from_endpoint: c.source_endpoint ?? null,
@@ -125,6 +167,7 @@ export function link(m: Model): Edge[] {
         to_service: null,
         to_endpoint: null,
         external_name: null,
+        target_host: null,
         protocol: c.protocol,
         method: c.method ?? null,
         path: c.path ?? null,
@@ -172,9 +215,10 @@ export function link(m: Model): Edge[] {
     const h = normalizeHost(host);
     const hit = hostIdx.get(h) ?? hostIdx.get(h.split('.')[0]);
     if (!hit) {
-      if (h.includes('.') && !/\.(local|internal|svc|cluster)$/.test(h))
-        edges.push(base('external', { tls, external_name: h, confidence: 'Medium', resolution: [...trace, `external host ${h}`] }));
-      else edges.push(base('unresolved', { tls, resolution: [...trace, `unknown host "${h}"`] }));
+      const t = classifyHost(host, internalDomains, knownInternal);
+      if (t.kind === 'external') edges.push(base('external', { tls, path, external_name: t.name, target_host: t.name, confidence: 'Medium', resolution: [...trace, t.why] }));
+      else if (t.kind === 'unmapped') edges.push(base('unmapped', { tls, path, target_host: t.name, confidence: 'Medium', resolution: [...trace, t.why] }));
+      else edges.push(base('unresolved', { tls, resolution: [...trace, t.why] }));
       continue;
     }
     trace.push(`host "${h}" -> ${hit.svc} (${hit.how})`);

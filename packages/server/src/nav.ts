@@ -132,7 +132,7 @@ export function endpointContext(m: Model, key: string) {
     e.step_order,
     e.protocol,
     `${e.method ?? ''} ${e.path ?? ''}`.trim(),
-    e.to_endpoint ?? e.to_service ?? e.external_name ?? null,
+    e.to_endpoint ?? e.to_service ?? e.target_host ?? e.external_name ?? null,
     e.status,
     loc(e.citations?.[0]) ?? loc(m.calls.get(e.call_key)?.citations?.[0]),
     e.to_endpoint ? epLoc(m, e.to_endpoint) : null,
@@ -201,18 +201,20 @@ export function flowOutline(m: Model, key: string, maxDepth = 10) {
         : h.datastore_key
           ? loc(m.datastores.get(h.datastore_key)?.containers?.find((c: any) => c.name === h.container)?.citations?.[0]) ?? loc(m.datastores.get(h.datastore_key)?.citations?.[0])
           : null,
-      notes(h),
+      notes(h, maxDepth),
     ]),
     data_protection: f.data_protection.map((t) => ({ field: t.field, sensitivity: t.sensitivity, verdict: t.verdict, steps: t.steps.map((s) => `#${idx.get(s.hop)} ${s.carried} ${s.state}${s.via ? ` via ${s.via}` : ''}`) })),
   };
 }
 
 /** Categories, conditions and table handoffs of a hop in one short string (null when it has none). */
-function notes(h: any): string | null {
+function notes(h: any, maxDepth: number): string | null {
   const n: string[] = [];
   if (h.categories?.length) n.push(`[${h.categories.join(', ')}]`);
   if (h.condition?.length) n.push(h.condition.map((c: any) => c.label).join(' and '));
   if (h.handoff?.length) n.push(`${h.handoff[0].direction === 'read_by' ? 'read by' : 'written by'} ${h.handoff.slice(0, 4).map((x: any) => x.endpoint).join(', ')}${h.handoff.length > 4 ? '…' : ''}`);
+  if (h.note) n.push(h.note);
+  if (h.truncated) n.push(`${h.truncated} more step(s) past depth ${maxDepth}`);
   return n.length ? n.join('; ') : null;
 }
 

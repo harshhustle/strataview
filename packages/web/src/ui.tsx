@@ -35,7 +35,8 @@ export function Method({ m }: { m: string }) {
 /** Green / amber / red signal for a control value. */
 export function tone(kind: 'authn' | 'authz' | 'validation' | 'transport' | 'identity', v: string | null | undefined): 'good' | 'warn' | 'bad' | 'na' {
   const s = (v ?? 'Unknown').toString();
-  if (/^(N\/A|—)$/.test(s)) return 'na';
+  // Not in map / Third party: past the edge of what was uploaded, so neither good nor bad.
+  if (/^(N\/A|—|Not in map|Third party)$/.test(s)) return 'na';
   if (/Unknown/.test(s)) return 'warn';
   switch (kind) {
     case 'authn': return s === 'None' ? 'bad' : /HTTP_Basic|Custom|Session/.test(s) ? 'warn' : 'good';

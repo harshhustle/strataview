@@ -52,7 +52,7 @@ export function categorize(m: Model) {
   for (const x of m.edges) {
     const call = m.calls.get(x.call_key);
     const to = x.to_endpoint ? m.endpoints.get(x.to_endpoint)?.categories : x.to_service ? m.services.get(x.to_service)?.categories : null;
-    const host = x.external_name ?? '';
+    const host = x.external_name ?? x.target_host ?? '';
     x.categories = uniq([
       ...(to ?? []),
       ...(to?.length ? [] : match(defs, x.to_service, x.path, call?.url_template, call?.topic)),
