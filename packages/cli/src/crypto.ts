@@ -2,15 +2,17 @@
  * Native cryptography detectors (CBOM C3) for Java and Node; Python, Go and C# live in crypto-python.ts,
  * crypto-go.ts and crypto-csharp.ts. Finds where code picks an algorithm, key size, password
  * hash, JWT handling, TLS settings, insecure randomness for secrets and literal key material, and emits crypto_assets
- * (source "parser") for the rules R15-R21. Deterministic and local: string constants are resolved within a file and
+ * (source "parser") for the rules R15-R21, R23 and R24. Deterministic and local: string constants are resolved within a file and
  * through .properties files; nothing is executed.
  *
  * Asset keys are "<service>|<asset type>|<name>|<file>": several uses of the same thing in one file are one asset
  * with several citations, so keys survive edits that move lines.
  * Snippets never carry secrets: string literals that are not algorithm names are replaced with "<redacted>".
  */
+import fs from 'node:fs';
 import path from 'node:path';
-import { parseAlgorithm, quantumSafe, guessPurpose, bindingIndex, isTestPath, secretish, algorithmName, type Reach } from '@strataview/schema';
+import { X509Certificate } from 'node:crypto';
+import { parseAlgorithm, quantumSafe, guessPurpose, bindingIndex, isTestPath, secretish, algorithmName, curveBits, type Reach } from '@strataview/schema';
 import { Ctx, parserFor, walkFiles, read, parseProperties, type Node } from './common.ts';
 import { Collector, walk, ancestor, lastSeg, unquote, fromAlg, tlsVersion, redact, type Asset } from './crypto-core.ts';
 import { pythonFile } from './crypto-python.ts';
@@ -21,7 +23,7 @@ export { redact };
 interface Svc { name: string; repo_path?: string }
 
 const CODE_RE = /\.(java|[cm]?js|jsx|ts|tsx|py|go|cs)$/;
-const KEY_FILE_RE = /\.(pem|key|jks|p12|pfx|keystore|bks)$/i;
+const KEY_FILE_RE = /\.(pem|key|crt|cer|der|jks|p12|pfx|keystore|bks)$/i;
 
 // ---------------------------------------------------------------- entry point
 export async function scanCrypto(ctx: Ctx, services: Svc[], endpoints: any[], calls: any[], opts: { includeTests?: boolean; reach?: Reach | null; extraDirs?: { name: string; dir: string }[] } = {}) {
@@ -629,9 +631,45 @@ function nodeFile(col: Collector, svc: string, file: string, root: Node, text: s
 }
 
 // ---------------------------------------------------------------- key files and config
+/** More certificates than this in one file is a trust bundle, not a service's own chain. */
+const MAX_CERTS = 10;
+const CERT_KEY: Record<string, string> = { rsa: 'RSA', 'rsa-pss': 'RSA', ec: 'EC', ed25519: 'EdDSA', ed448: 'EdDSA', dsa: 'DSA' };
+const dn = (s: string | undefined) => s?.split('\n').map((x) => x.trim()).filter(Boolean).join(', ') || null;
+const isoDate = (s: string) => { const d = new Date(s); return Number.isNaN(d.getTime()) ? null : d.toISOString().replace(/\.000Z$/, 'Z'); };
+
+/** One X.509 certificate (PEM text or DER bytes): names, validity and public key. Unreadable PEM is still listed, without dates. */
+function certificate(col: Collector, svc: string, file: string, data: string | Buffer, line: number, der = false) {
+  const a: Asset = { asset_type: 'certificate', name: path.basename(file), certificate: { subject: null, issuer: null, not_before: null, not_after: null, format: 'X.509' }, purpose: 'Unknown' };
+  try {
+    const c = new X509Certificate(data);
+    a.certificate = { subject: dn(c.subject), issuer: dn(c.issuer), not_before: isoDate(c.validFrom), not_after: isoDate(c.validTo), format: 'X.509' };
+    a.name = /(?:^|\n)CN=(.+)/.exec(c.subject ?? '')?.[1]?.trim() || a.name;
+    const sig = (c as any).signatureAlgorithm;
+    if (sig) a.certificate.signature_algorithm = sig;
+    try {
+      const k = c.publicKey;
+      const d = k.asymmetricKeyDetails;
+      const kt = String(k.asymmetricKeyType ?? '');
+      const alg = CERT_KEY[kt] ?? (/^ml-dsa/.test(kt) ? 'ML-DSA' : /^slh-dsa/.test(kt) ? 'SLH-DSA' : null);
+      if (alg) a.algorithm = alg;
+      if (d?.namedCurve) a.curve = d.namedCurve;
+      const bits = d?.modulusLength ?? curveBits(d?.namedCurve);
+      if (bits) a.key_size = bits;
+      if (alg) a.quantum_safe = quantumSafe(alg, bits) ?? 'Unknown';
+    } catch { /* a key type this Node cannot read: keep the names and dates */ }
+  } catch {
+    if (der) return; // not a certificate after all
+  }
+  // A renewed certificate next to the old one has the same name: keep both.
+  const base = a.name;
+  for (let i = 2; col.assets.has(`${svc}|certificate|${a.name}|${col.ctx.rel(file)}`); i++) a.name = `${base} (${i})`;
+  col.add(svc, file, { line, text: '' }, a, { snippet: false });
+}
+
 function keyFile(col: Collector, svc: string, file: string) {
   const ext = path.extname(file).slice(1).toLowerCase();
-  if (ext === 'pem' || ext === 'key') {
+  const isCert = ext === 'crt' || ext === 'cer' || ext === 'der';
+  if (ext === 'pem' || ext === 'key' || isCert) {
     let text = '';
     try {
       text = read(file);
@@ -643,9 +681,13 @@ function keyFile(col: Collector, svc: string, file: string) {
       const line = text.slice(0, priv.index).split('\n').length;
       const algorithm = priv[1]?.trim() === 'EC' ? 'EC' : priv[1]?.trim() === 'DSA' ? 'DSA' : priv[1]?.trim() === 'RSA' ? 'RSA' : undefined;
       col.add(svc, file, { line, text: '' }, { asset_type: 'related-crypto-material', name: 'private-key file', algorithm, material: { type: 'private-key', size: null, format: 'PEM', stored_in: 'repository_file' }, purpose: 'Unknown', notes: priv[1]?.trim() === 'ENCRYPTED' ? 'passphrase-encrypted private key committed to the repository' : 'private key committed to the repository' }, { snippet: false });
-    } else if (/-----BEGIN CERTIFICATE-----/.test(text)) {
-      col.add(svc, file, { line: 1, text: '' }, { asset_type: 'certificate', name: path.basename(file), certificate: { subject: null, issuer: null, not_before: null, not_after: null, format: 'X.509' }, purpose: 'Unknown' }, { snippet: false });
     }
+    const certs = [...text.matchAll(/-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/g)];
+    if (certs.length > MAX_CERTS) {
+      // A trust bundle: other people's roots, some always expired. One asset, no dates.
+      col.add(svc, file, { line: 1, text: '' }, { asset_type: 'certificate', name: path.basename(file), certificate: { subject: null, issuer: null, not_before: null, not_after: null, format: 'X.509' }, purpose: 'Unknown', notes: `trust bundle with ${certs.length} certificates` }, { snippet: false });
+    } else certs.forEach((c) => certificate(col, svc, file, c[0], text.slice(0, c.index).split('\n').length));
+    if (!certs.length && !priv && isCert) certificate(col, svc, file, fs.readFileSync(file), 1, true);
     return;
   }
   const format = ext === 'jks' || ext === 'keystore' ? 'JKS' : ext === 'bks' ? 'BKS' : 'PKCS12';

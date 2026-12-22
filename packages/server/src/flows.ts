@@ -11,6 +11,7 @@
 import type { Model } from './model.ts';
 import { sensitiveFields } from './model.ts';
 import { tableOf, isRead } from './tables.ts';
+import { endpointCrypto, PURPOSE } from './crypto-view.ts';
 
 export interface Hop {
   id: string;
@@ -466,6 +467,11 @@ function upstream(m: Model, entryKey: string, root: Hop, epHop: (key: string, pa
 const fieldList = (fs: any[]): string =>
   fs.length ? fs.map((f) => `\`${f.name}\`${f.type ? `: ${f.type}` : ''}${f.sensitivity ? ` **[${f.sensitivity}]**` : ''}`).join(', ') : '—';
 
+function cryptoLine(m: Model, key: string | null | undefined): string[] {
+  const xs = key ? endpointCrypto(m, key) : [];
+  return xs.length ? [`- Cryptography: ${xs.map((x) => `${x.name}${x.purpose !== 'Unknown' ? ` (${PURPOSE[x.purpose]?.label.toLowerCase() ?? x.purpose})` : ''}${x.worst ? ` **${x.worst} finding**` : ''}${x.quantum_safe === false ? ', not quantum-safe' : ''}`).join('; ')}`] : [];
+}
+
 export function flowDossier(m: Model, flow: Flow): string {
   const ep = m.endpoints.get(flow.entry);
   if (!ep) return '# Flow not found\n';
@@ -489,7 +495,7 @@ export function flowDossier(m: Model, flow: Flow): string {
     '',
     '## Data carried',
     '',
-    ...flow.hops.flatMap((h, i) => [`### ${i + 1}. ${h.service} — ${h.title}`, '', `- Request: ${fieldList(h.request_fields)}`, `- Response / stored: ${fieldList(h.response_fields)}`, ...h.warnings.map((w) => `- ⚠️ ${w}`), ...(h.note ? [`- ℹ️ ${h.note}`] : []), ...(h.truncated ? [`- ℹ️ ${h.truncated} further step(s) past the depth limit`] : []), '']),
+    ...flow.hops.flatMap((h, i) => [`### ${i + 1}. ${h.service} — ${h.title}`, '', `- Request: ${fieldList(h.request_fields)}`, `- Response / stored: ${fieldList(h.response_fields)}`, ...h.warnings.map((w) => `- ⚠️ ${w}`), ...cryptoLine(m, h.endpoint_key), ...(h.note ? [`- ℹ️ ${h.note}`] : []), ...(h.truncated ? [`- ℹ️ ${h.truncated} further step(s) past the depth limit`] : []), '']),
     ...protectionSection(flow),
     ...conditionSection(flow),
     ...handoffSection(flow),

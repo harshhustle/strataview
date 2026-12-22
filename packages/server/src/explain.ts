@@ -5,6 +5,7 @@
  */
 import type { Model, Ep, Svc } from './model.ts';
 import type { Edge } from './linker.ts';
+import { PQC_TIMELINE } from './pqc.ts';
 
 export type Confidence = 'confirmed' | 'agent' | 'scanner' | 'unassessed';
 export interface Fact { text: string; citation?: any }
@@ -218,7 +219,7 @@ const PURPOSE: Record<string, string> = {
   password_hash: 'password storage', token_signing: 'signing tokens', token_verification: 'verifying tokens', transport: 'transport security',
   field_encryption: 'encrypting stored data', integrity: 'integrity checks', secret_generation: 'generating a secret', id_generation: 'generating ids', non_security: 'a non-security use',
 };
-/** Explanation for the cryptography rules R15-R21: the asset, where it is used, why it is weak, and a fix for the stack. */
+/** Explanation for the cryptography rules R15-R21, R23 and R24: the asset, where it is used, why it is weak, and a fix for the stack. */
 function explainCrypto(m: Model, rule: string, ctx: Ctx, ex: Explanation, st: string): { confidence: Confidence; reason: string } {
   const a = ctx.asset;
   const reasons = ctx.reasons ?? [];
@@ -300,8 +301,29 @@ function explainCrypto(m: Model, rule: string, ctx: Ctx, ex: Explanation, st: st
       ex.scenario = `Anyone who can read the repository, a build artifact or its history has the key${a.purpose === 'token_signing' || a.purpose === 'token_verification' ? ' and can mint valid tokens for any user' : ' and can decrypt or sign as the service'}. Removing it from the code does not remove it from git history.`;
       fix('Load the key at run time from a secret manager or KMS, then rotate it.', '@Value("${jwt.secret}") String secret; // injected from Vault / K8s secret, no default', "const key = process.env.JWT_SECRET ?? fail('JWT_SECRET not set');");
       break;
+    case 'R23': {
+      const names = [...new Set((ctx.fields ?? []).map((f: any) => code(f.name)))];
+      ex.facts.push({ text: `Sensitive data here: ${list(names, 6)}.` });
+      ex.facts.push({ text: `NIST deprecates ${a.algorithm} after ${PQC_TIMELINE.deprecated_after} and disallows it after ${PQC_TIMELINE.disallowed_after}, at any key size (${PQC_TIMELINE.source}).` });
+      ex.scenario = `Someone who records the encrypted data today can keep it and decrypt it once a large enough quantum computer exists. A longer ${a.algorithm} key does not prevent that.`;
+      fix('Move to ML-KEM, or a hybrid of X25519 and ML-KEM so the data is safe if either one holds. Start by making the algorithm a setting.',
+        '// JDK 24+ (JEP 496); BouncyCastle on older versions\nKeyPairGenerator g = KeyPairGenerator.getInstance("ML-KEM");\ng.initialize(NamedParameterSpec.ML_KEM_768);',
+        "// Node 24.7+ (OpenSSL 3.5)\nconst { publicKey, privateKey } = crypto.generateKeyPairSync('ml-kem-768');\nconst { sharedKey, ciphertext } = crypto.encapsulate(publicKey); // sharedKey -> AES-256-GCM");
+      break;
+    }
+    case 'R24': {
+      const c = a.certificate ?? {};
+      if (c.subject) ex.facts.push({ text: `Subject: ${code(c.subject)}${c.issuer ? `, issued by ${code(c.issuer)}` : ''}.` });
+      const past = new Date(c.not_after) < new Date();
+      ex.scenario = past
+        ? 'If this certificate is still served, clients refuse the connection, or have been told to skip certificate checks, which lets anyone on the path impersonate the service.'
+        : 'When it expires, clients refuse to connect. The usual quick fix, turning certificate checks off, lets anyone on the path impersonate the service.';
+      ex.fix = { summary: 'Renew the certificate, automate renewal, and delete the file if nothing uses it.' };
+      break;
+    }
   }
   if (unknown(a.purpose) && (rule === 'R15' && a.primitive === 'hash')) return { confidence: 'unassessed', reason: 'Whether this use is security-relevant has not been assessed; an agent or a person should set its purpose.' };
+  if (rule === 'R24') return { confidence: a.source === 'human' ? 'confirmed' : a.source === 'llm' ? 'agent' : 'scanner', reason: 'The date comes from the certificate itself; whether the certificate is in use is not known.' };
   if (a.source === 'import') return { confidence: 'scanner', reason: `From a ${a.tool ?? 'CBOM'} import; the tool's detection was not reviewed.` };
   return confidenceOf(a.algorithm ?? a.asset_type, a.source, 'This cryptographic use');
 }
@@ -514,7 +536,9 @@ export function explain(m: Model, rule: string, ctx: Ctx, generic: string): { co
     case 'R18':
     case 'R19':
     case 'R20':
-    case 'R21': {
+    case 'R21':
+    case 'R23':
+    case 'R24': {
       conf = explainCrypto(m, rule, ctx, ex, st);
       break;
     }
@@ -540,7 +564,7 @@ export function explain(m: Model, rule: string, ctx: Ctx, generic: string): { co
       break;
     }
   }
-  if ((st === 'python' || st === 'go' || st === 'dotnet') && !/^R1[5-9]$|^R2[01]$/.test(rule)) ex.fix = stackFix(rule, st, ctx) ?? ex.fix;
+  if ((st === 'python' || st === 'go' || st === 'dotnet') && !/^R1[5-9]$|^R2[0134]$/.test(rule)) ex.fix = stackFix(rule, st, ctx) ?? ex.fix;
   ex.confidence_reason = conf.reason;
   // Show each piece of evidence once: a later fact that cites the same lines keeps its text but drops the citation.
   const seen = new Set<string>();

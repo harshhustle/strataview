@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import { api, go, href, q, useApi } from './api.ts';
 import { Card, Chip, Cite, Confidence, confidenceLabel, Ctl, Empty, Fields, Loading, Method, PathChain, SensTag, Sev, SEV_ORDER, Source, Stat, Table, cx } from './ui.tsx';
 import { FindingDetail, Md, findingPage } from './findings.tsx';
+import { CryptoCard } from './crypto.tsx';
 
 const O = (org: string) => `/orgs/${encodeURIComponent(org)}`;
 
@@ -346,6 +347,7 @@ export function EndpointPage({ org, k }: { org: string; k: string }) {
               </a>
             )) : <Empty>No findings</Empty>}
           </Card>
+          <CryptoCard org={org} rows={e.data.crypto} empty="No crypto found in this endpoint's code" />
           <Card title={`Callers (${inbound.length})`}>
             {inbound.length ? inbound.map((x: any) => (
               <a key={x.key} href={href(org, 'endpoint', { key: x.from_endpoint ?? '' })} className="block truncate py-0.5 text-[12px] hover:underline">{x.from_service} <span className="mono text-zinc-400">{x.from_endpoint?.split('|').slice(1).join(' ')}</span></a>
@@ -416,6 +418,7 @@ export function DatastorePage({ org, k }: { org: string; k: string }) {
             </div>
             {(c.citations ?? []).map((x: any, i: number) => <Cite key={i} c={x} />)}
           </Card>
+          <CryptoCard org={org} rows={d.data.crypto} empty="No crypto found in the endpoints that write here" />
           <Card title={`Findings (${d.data.findings.length})`}>
             {d.data.findings.map((f: any) => (
               <a key={f.id} href={findingPage(org, f.ref)} className="mb-2 block rounded-md border border-zinc-200 p-2.5 hover:border-zinc-300 hover:bg-zinc-50">

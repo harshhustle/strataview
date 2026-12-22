@@ -139,6 +139,9 @@ export function quantumSafe(algorithm: string | null | undefined, keySize?: numb
   return null;
 }
 
+/** Symmetric ciphers: a longer key is enough against quantum attacks, no new scheme needed. */
+export const isSymmetric = (algorithm: string | null | undefined) => ['AES', 'ChaCha20', 'ARIA', 'CAMELLIA'].includes(algorithm ?? '');
+
 /** Algorithms that are not cryptographically secure random generators. */
 export const NON_CSPRNG = new Set(['java.util.Random', 'Math.random', 'ThreadLocalRandom', 'java.util.SplittableRandom', 'RandomStringUtils.random', 'RandomStringUtils.randomAlphanumeric', 'lodash.random', 'uuid.v1', 'python.random', 'math/rand', 'System.Random']);
 

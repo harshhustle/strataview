@@ -6,6 +6,7 @@
 import type { Model } from './model.ts';
 import { sensitiveFields } from './model.ts';
 import { buildFlow } from './flows.ts';
+import { assess, PQC_TIMELINE, endpointOf } from './pqc.ts';
 import { explain, type Confidence, type Ctx, type Explanation } from './explain.ts';
 
 export type Bucket = 'authn_authz' | 'resource_authz' | 'data_exposure' | 'transport_secrets' | 'cryptography' | 'input' | 'lifecycle' | 'coverage';
@@ -15,7 +16,7 @@ export const BUCKETS: { key: Bucket; label: string; description: string }[] = [
   { key: 'resource_authz', label: 'Resource-Level Authorization', description: 'Whether a caller may touch the specific object they asked for (IDOR / BOLA).' },
   { key: 'data_exposure', label: 'Sensitive data exposure', description: 'PII, card data and secrets returned, stored or published without protection.' },
   { key: 'transport_secrets', label: 'Transport & secrets', description: 'Plaintext connections and credentials kept in configuration.' },
-  { key: 'cryptography', label: 'Cryptography', description: 'Broken or weak algorithms, short keys, password storage, JWT verification, TLS settings, predictable secrets and keys in source.' },
+  { key: 'cryptography', label: 'Cryptography', description: 'Broken or weak algorithms, short keys, password storage, JWT verification, TLS settings, predictable secrets, keys in source, expiring certificates and data a quantum computer could expose.' },
   { key: 'input', label: 'Input handling', description: 'Request data accepted without validation.' },
   { key: 'lifecycle', label: 'Architecture & lifecycle', description: 'Dependencies on deprecated or retired services.' },
   { key: 'coverage', label: 'Coverage gaps', description: 'Places the model could not see. Not vulnerabilities; shown on the Coverage page.' },
@@ -67,13 +68,15 @@ export const RULES: Record<string, RuleDef> = {
   R13: { title: 'Incomplete extraction coverage', bucket: 'coverage', cwe: [], remediation: 'Re-run extraction; review endpoints the parser found but the extraction did not describe.' },
   R14: { title: 'Unresolved outbound calls', bucket: 'coverage', cwe: [], remediation: 'Upload the services these calls go to, add routing facts (env vars, hostnames), or map the host manually.' },
   R15: { title: 'Broken or risky cryptographic algorithm', bucket: 'cryptography', owasp: 'A02:2021 Cryptographic Failures', cwe: ['CWE-327', 'CWE-328', 'CWE-329'], remediation: 'Use AES-GCM (or ChaCha20-Poly1305) with a random nonce, SHA-256 or better for hashing, and RSA-OAEP for encryption.' },
-  R16: { title: 'Insufficient key size', bucket: 'cryptography', owasp: 'A02:2021 Cryptographic Failures', cwe: ['CWE-326'], remediation: 'Use RSA/DH/DSA keys of at least 2048 bits (3072 for use past 2030), EC curves of at least 224 bits (P-256), and 128-bit or larger symmetric keys.' },
+  R16: { title: 'Insufficient key size', bucket: 'cryptography', owasp: 'A02:2021 Cryptographic Failures', cwe: ['CWE-326'], remediation: 'Use RSA/DH/DSA keys of at least 2048 bits, EC curves of at least 224 bits (P-256), and 128-bit or larger symmetric keys.' },
   R17: { title: 'Weak password storage', bucket: 'cryptography', owasp: 'A02:2021 Cryptographic Failures', cwe: ['CWE-916', 'CWE-759'], remediation: 'Hash passwords with Argon2id, scrypt, bcrypt (cost 10 or more) or PBKDF2 at OWASP iteration counts; never a plain or single-round digest.' },
   R18: { title: 'JWT not safely verified', bucket: 'cryptography', owasp: 'API2:2023 Broken Authentication', cwe: ['CWE-347', 'CWE-345'], remediation: 'Verify every token signature with an explicit algorithms allow-list and never accept alg "none".' },
   R19: { title: 'TLS weakened', bucket: 'cryptography', owasp: 'A02:2021 Cryptographic Failures', cwe: ['CWE-295', 'CWE-757'], remediation: 'Keep certificate and hostname verification on and require TLS 1.2 or later.' },
   R20: { title: 'Predictable randomness for secrets', bucket: 'cryptography', owasp: 'A02:2021 Cryptographic Failures', cwe: ['CWE-338'], remediation: 'Generate tokens, codes and keys with a CSPRNG: SecureRandom in Java, crypto.randomBytes / crypto.randomUUID in Node, the secrets module in Python, crypto/rand in Go, RandomNumberGenerator in .NET.' },
   R22: { title: 'Sensitive data protected only when a header or flag is set', bucket: 'data_exposure', owasp: 'A02:2021 Cryptographic Failures', cwe: ['CWE-311', 'CWE-693'], remediation: 'Protect the data on every path: encrypt unconditionally, or reject the request when the protection cannot run. If a header or flag must choose, make the unprotected path fail closed and test it.' },
   R21: { title: 'Cryptographic key in source or repository', bucket: 'cryptography', owasp: 'A02:2021 Cryptographic Failures', cwe: ['CWE-321', 'CWE-798'], remediation: 'Load keys from a secret manager or KMS at run time, remove them from the repository and its history, and rotate them.' },
+  R23: { title: 'Long-lived sensitive data behind quantum-vulnerable encryption', bucket: 'cryptography', owasp: 'A02:2021 Cryptographic Failures', cwe: ['CWE-327'], remediation: 'Plan a move to ML-KEM (FIPS 203), or a hybrid of X25519 and ML-KEM, for whatever encrypts this data or agrees its keys. Put algorithm names in configuration so the change is a setting, not a rewrite.' },
+  R24: { title: 'Certificate expired or about to expire', bucket: 'cryptography', cwe: ['CWE-298'], remediation: 'Renew the certificate and automate renewal (ACME, cert-manager or your CA). Remove certificates nobody uses.' },
 };
 
 /**
@@ -84,6 +87,7 @@ export const RULES: Record<string, RuleDef> = {
  *  - NIST SP 800-52 Rev. 2: TLS 1.2 minimum.
  *  - NIST SP 800-131A Rev. 2 section 10: HMAC keys below 112 bits are disallowed. RFC 7518 section 3.2: a JWT HS256/384/512
  *    key must be at least as long as the hash output (256/384/512 bits).
+ *  - NIST IR 8547 (final, October 2026): quantum-vulnerable public-key schemes; dates in PQC_TIMELINE (pqc.ts).
  *  - OWASP Password Storage Cheat Sheet (2023+): bcrypt cost >= 10, PBKDF2-HMAC-SHA256 600,000 iterations,
  *    PBKDF2-HMAC-SHA512 210,000, PBKDF2-HMAC-SHA1 1,300,000.
  */
@@ -96,6 +100,8 @@ export const CRYPTO_THRESHOLDS = {
   hmac_min_bits: 112,
   tls_min_version: '1.2',
   bcrypt_min_cost: 10,
+  /** Warn this long before a certificate expires. */
+  cert_expiry_days: 30,
   pbkdf2_min_iterations: { 'SHA-1': 1_300_000, 'SHA-256': 600_000, 'SHA-512': 210_000, default: 600_000 } as Record<string, number>,
   broken_ciphers: ['DES', '3DES', 'RC4', 'RC2', 'Blowfish', 'IDEA'],
   broken_hashes: ['MD2', 'MD4', 'MD5', 'SHA-1', 'RIPEMD-160'],
@@ -107,7 +113,7 @@ const SEV = ['Info', 'Low', 'Medium', 'High', 'Critical'] as const;
 const raise = (s: Finding['severity'], max: Finding['severity'] = 'High'): Finding['severity'] => SEV[Math.min(SEV.indexOf(s) + 1, SEV.indexOf(max))] ?? s;
 
 /** Why each crypto rule fires for an asset; empty when it does not. Exported for tests and the agent tools. */
-export function cryptoReasons(a: any): Record<string, { severity: Finding['severity']; reasons: string[] }> {
+export function cryptoReasons(a: any, now = new Date()): Record<string, { severity: Finding['severity']; reasons: string[] }> {
   const T = CRYPTO_THRESHOLDS;
   const out: Record<string, { severity: Finding['severity']; reasons: string[] }> = {};
   const hit = (rule: string, severity: Finding['severity'], reason: string) => {
@@ -171,6 +177,16 @@ export function cryptoReasons(a: any): Record<string, { severity: Finding['sever
     const v = String(a.version ?? '');
     if (/^(SSL|ssl)|^(2|3)\.0$/.test(v) || a.protocol === 'ssl') hit('R19', 'High', `SSL ${v} is broken`);
     else if (v === '1.0' || v === '1.1') hit('R19', 'Medium', `TLS ${v} is below TLS ${T.tls_min_version}`);
+  }
+  if (type === 'certificate' && a.certificate?.not_after) {
+    // R24
+    const end = new Date(a.certificate.not_after);
+    const days = Math.floor((end.getTime() - now.getTime()) / 86_400_000);
+    if (!Number.isNaN(days)) {
+      const on = end.toISOString().slice(0, 10);
+      if (end < now) hit('R24', 'Medium', `the certificate expired on ${on}`);
+      else if (days <= T.cert_expiry_days) hit('R24', 'Medium', `the certificate expires on ${on}, in ${days === 0 ? 'less than a day' : days === 1 ? '1 day' : `${days} days`}`);
+    }
   }
   if (type === 'related-crypto-material') {
     const m = a.material ?? {};
@@ -360,7 +376,7 @@ export function runRules(m: Model, triage: Map<string, any>): Finding[] {
     }
   }
 
-  // Cryptography (R15-R21): one finding per rule and asset.
+  // Cryptography (R15-R21, R24): one finding per rule and asset.
   for (const a of m.crypto.values()) {
     if (a.status && a.status !== 'active') continue;
     const bound = a.bound_to?.kind === 'endpoint' ? m.endpoints.get(a.bound_to.key) : null;
@@ -375,6 +391,23 @@ export function runRules(m: Model, triage: Map<string, any>): Finding[] {
         citations: (a.citations ?? []).slice(0, 3), related: a.bound_to?.key ? [a.bound_to.key] : [],
       }, { asset: a, reasons: r.reasons, ep: bound ?? undefined, exposed });
     }
+  }
+
+  // R23: encryption a quantum computer breaks, over data still sensitive after the deprecation date. Low until then:
+  // nothing is broken today, but recorded ciphertext is. Signatures are left to the migration view.
+  const year = new Date().getUTCFullYear();
+  for (const a of m.crypto.values()) {
+    if (a.status && a.status !== 'active') continue;
+    const q = assess(m, a);
+    if (q?.wave !== 'first' || cryptoReasons(a).R16) continue; // R16: already too weak today
+    const ep = endpointOf(m, a);
+    const names = [...new Set(q.long_lived.map((d) => `${d.name} (${d.tag})`))];
+    add('R23', {
+      severity: year > PQC_TIMELINE.disallowed_after ? 'High' : year > PQC_TIMELINE.deprecated_after ? 'Medium' : 'Low',
+      target_type: 'crypto_asset', target_key: a.key, service: a.service,
+      description: `${a.service}${ep ? ` in ${ep.data.method} ${ep.data.path}` : ''}: ${a.name ?? a.algorithm} encrypts ${names.slice(0, 5).join(', ')}${names.length > 5 ? ` and ${names.length - 5} more` : ''}, still sensitive after ${PQC_TIMELINE.deprecated_after}.`,
+      citations: (a.citations ?? []).slice(0, 3), related: [...new Set([a.bound_to?.key, ep?.key].filter(Boolean))] as string[],
+    }, { asset: a, reasons: [q.reason], ep: ep ?? undefined, exposed: false, fields: q.long_lived });
   }
 
   // Coverage

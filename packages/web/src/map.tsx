@@ -92,6 +92,22 @@ const BandNode = memo(({ data }: { data: any }) => (
   </div>
 ));
 
+/** What the map colours by: every finding, or cryptography only. Kept while you visit other pages. */
+type Lens = 'all' | 'crypto';
+let lastLens: Lens = 'all';
+const LensMode = createContext<Lens>('all');
+/** Crypto lens: colour, word and swatch for a service's worst open crypto finding. */
+const CRYPTO_LENS: Record<string, { ring: string; text: string; swatch: string; label: string }> = {
+  Critical: { ring: 'border-red-500 bg-red-50', text: 'text-red-700', swatch: 'bg-red-500', label: 'Critical' },
+  High: { ring: 'border-orange-400 bg-orange-50', text: 'text-orange-700', swatch: 'bg-orange-400', label: 'High' },
+  Medium: { ring: 'border-amber-400 bg-amber-50', text: 'text-amber-800', swatch: 'bg-amber-400', label: 'Medium' },
+  Low: { ring: 'border-zinc-400 bg-zinc-100', text: 'text-zinc-700', swatch: 'bg-zinc-400', label: 'Low' },
+  clean: { ring: 'border-emerald-400 bg-white', text: 'text-emerald-700', swatch: 'bg-emerald-400', label: 'Crypto, no findings' },
+  none: { ring: 'border-dashed border-zinc-300 bg-white', text: 'text-zinc-500', swatch: 'border border-dashed border-zinc-400', label: 'No crypto found' },
+};
+const cryptoState = (c: any) => c?.worst ?? (c?.assets ? 'clean' : 'none');
+const cryptoText = (c: any) => (!c?.assets && !c?.findings ? 'no crypto found' : c.findings ? `${c.findings} crypto finding${c.findings === 1 ? '' : 's'}, worst ${String(c.worst).toLowerCase()}` : `${c.assets} crypto asset${c.assets === 1 ? '' : 's'}, no findings`);
+
 /** Edit mode: long-press cards to regroup; groups show an opening-depth stepper, and their label opens the group editor. */
 const GroupMode = createContext<{ on: boolean; setDepth?: (domain: string, depth: number) => void; editGroup?: (domain: string, at: { x: number; y: number }) => void }>({ on: false });
 
@@ -100,6 +116,7 @@ export const DEPTH_Z = [0, 0, 0.2, 0.32, 0.45];
 
 const DomainNode = memo(({ data }: { data: any }) => {
   const g = useContext(GroupMode);
+  const crit = useContext(LensMode) === 'crypto' ? data.cryptoBad : data.crit;
   const depth = data.depth ?? 1;
   const step = (e: React.MouseEvent, d: number) => { e.stopPropagation(); g.setDepth?.(data.domain, Math.min(4, Math.max(1, d))); };
   return (
@@ -127,7 +144,7 @@ const DomainNode = memo(({ data }: { data: any }) => {
       >
         <span className="pointer-events-none inline-block h-[0.7em] w-[0.7em] rounded-[0.15em]" style={{ background: data.color }} />
         <span className="pointer-events-none">{data.label}</span>
-        {data.crit > 0 && <span className="pointer-events-none ml-[0.3em] rounded bg-red-600 px-[0.25em] align-middle text-[0.6em] text-white">{data.crit}</span>}
+        {crit > 0 && <span className="pointer-events-none ml-[0.3em] rounded bg-red-600 px-[0.25em] align-middle text-[0.6em] text-white">{crit}</span>}
         {g.on && !data.data && <span className="pointer-events-none ml-[0.15em] text-[0.7em] font-normal text-zinc-500">✎</span>}
       </div>
     </div>
@@ -138,20 +155,21 @@ const ServiceNode = memo(({ data }: { data: any }) => {
   const grouping = useContext(GroupMode).on;
   const s = data.s;
   const sev = s.findings.critical ? 'critical' : s.findings.high ? 'high' : 'none';
+  const lens = useContext(LensMode) === 'crypto' ? CRYPTO_LENS[cryptoState(s.crypto)] : null;
   const fsMax = Math.min(56, (SW * 3) / s.name.length);
   return (
-    <div className={cx('relative h-full w-full rounded-2xl border-2 bg-white shadow-sm', SEV_RING[sev], grouping && 'nopan cursor-grab')}>
+    <div className={cx('relative h-full w-full rounded-2xl shadow-sm', lens ? `border-4 ${lens.ring}` : `border-2 bg-white ${SEV_RING[sev]}`, grouping && 'nopan cursor-grab')}>
       <Handles />
       <div className="f-svc-big pointer-events-none absolute inset-0 flex flex-col items-center justify-center px-4 text-center" style={{ ['--fsmax' as any]: `${fsMax}px` }}>
         <div className="f-svc-name font-semibold leading-tight break-all">{s.name}</div>
         <div className="f-svc-stats mt-2 text-zinc-500">{s.endpoints} endpoints · {s.public_endpoints} public</div>
-        {s.findings.total > 0 && <div className="f-svc-stats text-red-600">{s.findings.critical} critical · {s.findings.high} high</div>}
+        {lens ? <div className={cx('f-svc-stats whitespace-nowrap', lens.text)}>{cryptoText(s.crypto).split(',')[0]}</div> : s.findings.total > 0 && <div className="f-svc-stats text-red-600">{s.findings.critical} critical · {s.findings.high} high</div>}
       </div>
       <div className="f-svc-head absolute inset-x-0 top-0 px-3 pt-2" style={{ height: HEAD }}>
         <div className="truncate text-[15px] font-semibold">{s.name}</div>
         <div className="truncate text-[10px] text-zinc-500">{s.language} · {s.framework} · {s.trust_boundary} · in {s.inbound} / out {s.outbound}</div>
         <div className="text-[10px]">
-          {s.findings.total > 0 ? <span className="text-red-600">{s.findings.critical} critical · {s.findings.high} high · {s.findings.total} open</span> : <span className="text-emerald-700">no open findings</span>}
+          {lens ? <a className={cx('hover:underline', lens.text)} href={href(data.org, 'crypto', { service: s.name })} onClick={(e) => e.stopPropagation()}>{cryptoText(s.crypto)}{s.crypto?.migrate_first ? ` · ${s.crypto.migrate_first} to migrate first` : ''}</a> : s.findings.total > 0 ? <span className="text-red-600">{s.findings.critical} critical · {s.findings.high} high · {s.findings.total} open</span> : <span className="text-emerald-700">no open findings</span>}
           <a className="ml-2 text-sky-700 hover:underline" href={href(data.org, 'service', { name: s.name })} onClick={(e) => e.stopPropagation()}>open ↗</a>
         </div>
       </div>
@@ -405,9 +423,10 @@ async function layoutAtlas(a: any, org: string): Promise<Layout> {
     const p = domPos.get(d.id)!;
     abs.set(d.id, p);
     const crit = d.svcs.reduce((n, s) => n + s.findings.critical, 0);
+    const cryptoBad = d.svcs.reduce((n, s) => n + (s.crypto?.critical ?? 0) + (s.crypto?.high ?? 0), 0);
     const depth = depthOf(d.label);
     const dz = depth > 1 ? `f-dz-${depth}` : '';
-    nodes.push({ id: d.id, type: 'domain', className: depth > 1 ? `f-dzd-${depth}` : undefined, position: { x: p.x, y: p.y }, style: { width: p.w, height: p.h }, data: { label: d.tier === 'Data' ? `${d.label} data` : d.label, domain: d.label, depth, count: d.tier === 'Data' ? d.stores.length : d.svcs.length, crit, data: d.tier === 'Data', color: hueOf.get(d.id) }, zIndex: -10 });
+    nodes.push({ id: d.id, type: 'domain', className: depth > 1 ? `f-dzd-${depth}` : undefined, position: { x: p.x, y: p.y }, style: { width: p.w, height: p.h }, data: { label: d.tier === 'Data' ? `${d.label} data` : d.label, domain: d.label, depth, count: d.tier === 'Data' ? d.stores.length : d.svcs.length, crit, cryptoBad, data: d.tier === 'Data', color: hueOf.get(d.id) }, zIndex: -10 });
     const { res, pairs } = inner.get(d.id)!;
     const dx = (p.w - res.width) / 2; // centered when the block was widened
     for (const c of res.children ?? []) {
@@ -477,6 +496,7 @@ function AtlasCanvas({ org, focus }: { org: string; focus?: string | null }) {
   const sel = hover ?? pinned;
 
   // ---- grouping mode: long-press a service, drop it on a domain, a tier, or another service (new group)
+  const [lens, setLens] = useState<Lens>(lastLens);
   const [grouping, setGrouping] = useState(false);
   const [drag, setDrag] = useState<null | { svc: string; x: number; y: number; target: DropTarget | null }>(null);
   const [prompt, setPrompt] = useState<null | { svc: string; other: string; x: number; y: number; suggestion: string }>(null);
@@ -761,6 +781,12 @@ function AtlasCanvas({ org, focus }: { org: string; focus?: string | null }) {
           <div className="text-zinc-500">Scroll to zoom from tiers to domains, services, endpoints and controls. Hover or click a service or endpoint to see its connections. Click any line to open its flow.</div>
         </div>
         <div className="flex shrink-0 items-center gap-2">
+          <label className="flex items-center gap-1.5 text-zinc-600">Colour by
+            <select value={lens} onChange={(e) => { lastLens = e.target.value as Lens; setLens(lastLens); }} className="rounded-md border bg-white px-2 py-1 text-zinc-900">
+              <option value="all">All findings</option>
+              <option value="crypto">Cryptography</option>
+            </select>
+          </label>
           {pinned && <button onClick={() => setPinned(null)} className="rounded-md border px-2 py-1">Clear selection</button>}
           <button
             role="switch"
@@ -785,6 +811,7 @@ function AtlasCanvas({ org, focus }: { org: string; focus?: string | null }) {
           </div>
         )}
         {L ? (
+          <LensMode.Provider value={lens}>
           <GroupMode.Provider value={groupCtx}>
           <ReactFlow
             nodes={L.nodes}
@@ -813,6 +840,7 @@ function AtlasCanvas({ org, focus }: { org: string; focus?: string | null }) {
             <MiniMap pannable zoomable nodeColor={(n) => (n.type === 'band' ? 'oklch(0.93 0.008 250)' : n.type === 'domain' ? `color-mix(in oklch, ${(n.data as any).color} 40%, white)` : 'transparent')} nodeStrokeWidth={0} />
           </ReactFlow>
           </GroupMode.Provider>
+          </LensMode.Provider>
         ) : <div className="p-6 text-zinc-400">{a.error ?? 'Laying out…'}</div>}
 
         {drag && <style>{dragCss(drag.svc, drag.target)}</style>}
@@ -878,6 +906,12 @@ function AtlasCanvas({ org, focus }: { org: string; focus?: string | null }) {
               </span>
             ))}
           </div>
+          {lens === 'crypto' && (
+            <div className="flex flex-wrap gap-x-3 border-t border-zinc-200 pt-1" title="The number on a group counts its critical and high crypto findings">
+              <span className="text-zinc-700">Worst crypto finding:</span>
+              {Object.values(CRYPTO_LENS).map((l) => <span key={l.label} className="flex items-center gap-1"><span className={cx('inline-block size-2 rounded-sm', l.swatch)} />{l.label}</span>)}
+            </div>
+          )}
         </div>
 
         {selCss && <style>{selCss}</style>}

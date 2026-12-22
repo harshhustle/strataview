@@ -292,7 +292,8 @@ export class ModelCache {
   async get(org: string): Promise<Model> {
     const v = this.store.versionOf(org);
     const hit = this.cache.get(org);
-    if (hit && hit.version === v) return hit;
+    // Certificate expiry and migration dates move with the calendar, so a model lasts one day at most.
+    if (hit && hit.version === v && hit.builtAt.slice(0, 10) === new Date().toISOString().slice(0, 10)) return hit;
     const [tax, rows, triage, grouping, repos] = await Promise.all([
       this.store.getTaxonomy(org), this.store.loadEntities(org), this.store.triage(org), this.store.getGrouping(org), this.store.listRepos(org),
     ]);
