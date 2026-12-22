@@ -10,6 +10,7 @@ import { KINDS, trackedBranch } from './store.ts';
 import type { ModelCache, Model } from './model.ts';
 import { highestSensitivity } from './model.ts';
 import { buildFlow, flowDossier } from './flows.ts';
+import { flowThreats, serviceThreats, threatReport } from './threats.ts';
 import { RULES, BUCKETS, isSecurity } from './rules.ts';
 import { toCycloneDx, cryptoRows } from './cbom.ts';
 import { cryptoInventory, cryptoAssetDetail, endpointCrypto, datastoreCrypto, serviceCrypto, pqcMigration } from './crypto-view.ts';
@@ -225,6 +226,20 @@ export function registerApi(app: FastifyInstance, store: Store, cache: ModelCach
     const m = await model(req.params.org);
     const md = flowDossier(m, buildFlow(m, req.query.key, 10, { upstream: true }));
     reply.header('content-type', 'text/markdown; charset=utf-8').header('content-disposition', 'attachment; filename="flow-dossier.md"');
+    return md;
+  });
+  // Threat model of a flow (key = endpoint key) or a service (key = its name): JSON, or a Markdown report.
+  const threatsOf = async (org: string, q: Record<string, string>) => {
+    if (q.scope !== 'flow' && q.scope !== 'service') throw Object.assign(new Error('scope must be flow or service'), { statusCode: 400 });
+    const m = await model(org);
+    const t = q.scope === 'flow' ? flowThreats(m, q.key) : serviceThreats(m, q.key);
+    if (!t) throw Object.assign(new Error(`no ${q.scope === 'flow' ? 'endpoint' : 'service'} ${q.key}`), { statusCode: 404 });
+    return t;
+  };
+  app.get<Q>(`${P}/threats`, (req) => threatsOf(req.params.org, req.query as Record<string, string>));
+  app.get<Q>(`${P}/threats/report.md`, async (req, reply) => {
+    const md = threatReport(await threatsOf(req.params.org, req.query as Record<string, string>));
+    reply.header('content-type', 'text/markdown; charset=utf-8').header('content-disposition', 'attachment; filename="threat-model.md"');
     return md;
   });
   app.get<Q>(`${P}/search`, async (req) => {
