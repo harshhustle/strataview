@@ -5,7 +5,7 @@
  */
 import { useMemo, useState } from 'react';
 import { api, href, useApi } from './api.ts';
-import { cx, Loading } from './ui.tsx';
+import { Btn, cx, Header, LinkBtn, Loading, Search } from './ui.tsx';
 
 type Row = {
   name: string; repo: string | null; framework: string | null; tier: string; domain: string; src: string;
@@ -14,7 +14,7 @@ type Row = {
 type Edit = { tier?: string; domain?: string; clear?: boolean; why?: string };
 
 const SRC: Record<string, [string, string, string]> = {
-  H: ['You', 'Set by a person here; agents never change it', 'bg-sky-100 text-sky-800'],
+  H: ['You', 'Set by a person here; agents never change it', 'bg-ray-100 text-ray-800'],
   L: ['Agent', 'Set by an LLM agent with strataview_set_grouping', 'bg-violet-100 text-violet-800'],
   B: ['Repo', 'Set in a repo bundle (domain_cluster / tier)', 'bg-zinc-200 text-zinc-700'],
   R: ['Rule', 'From a taxonomy assignment rule', 'bg-zinc-200 text-zinc-700'],
@@ -22,7 +22,7 @@ const SRC: Record<string, [string, string, string]> = {
 };
 const Src = ({ s }: { s: string }) => {
   const [l, t, c] = SRC[s] ?? SRC['~'];
-  return <span title={t} className={cx('rounded px-1 py-px text-[10px] font-medium', c)}>{l}</span>;
+  return <span title={t} className={cx('rounded-md px-1.5 py-px text-[11px] font-medium', c)}>{l}</span>;
 };
 
 export function GroupingPage({ org }: { org: string }) {
@@ -124,51 +124,46 @@ export function GroupingPage({ org }: { org: string }) {
 
   return (
     <div className="flex h-full flex-col">
-      <div className="flex items-end justify-between gap-4 border-b border-zinc-200 bg-white px-6 py-4">
-        <div className="min-w-0">
-          <h1 className="text-lg font-semibold tracking-tight">Grouping</h1>
-          <div className="mt-0.5 text-zinc-500">
-            Tiers and domains the map groups services by. What you save here is marked <Src s="H" /> and agents never change it.
-            {guessed > 0 && <> {guessed} service{guessed === 1 ? ' is' : 's are'} still a <Src s="~" />.</>}
-          </div>
-        </div>
-        <div className="flex shrink-0 items-center gap-2">
-          <a href={href(org, 'map')} className="rounded border border-zinc-200 px-3 py-1.5 text-zinc-600 hover:bg-zinc-50">Open map</a>
-          {edits.size > 0 && <button onClick={() => { setEdits(new Map()); setMsg(null); }} className="rounded border border-zinc-200 px-3 py-1.5 text-zinc-600 hover:bg-zinc-50">Discard</button>}
-          <button disabled={!edits.size || busy} onClick={doReview} className="rounded-md bg-zinc-900 px-3 py-1.5 font-medium text-white hover:bg-zinc-700 disabled:opacity-40">
-            Review {edits.size || ''} change{edits.size === 1 ? '' : 's'}
-          </button>
-        </div>
+      <div className="border-b border-zinc-200">
+        <Header
+          title="Grouping"
+          sub={<>The tiers and domains the map groups services by. What you save here is marked <Src s="H" /> and agents never change it.{guessed > 0 && <> {guessed} service{guessed === 1 ? ' is' : 's are'} still a <Src s="~" />.</>}</>}
+          right={<>
+            <LinkBtn href={href(org, 'map')}>Open the map</LinkBtn>
+            {edits.size > 0 && <Btn onClick={() => { setEdits(new Map()); setMsg(null); }}>Discard</Btn>}
+            <Btn primary disabled={!edits.size || busy} onClick={doReview}>Review {edits.size || ''} change{edits.size === 1 ? '' : 's'}</Btn>
+          </>}
+        />
       </div>
-      {msg && <div className="flex justify-between border-b border-sky-200 bg-sky-50 px-6 py-2 text-sky-900">{msg}<button onClick={() => setMsg(null)} className="text-sky-600">Dismiss</button></div>}
+      {msg && <div role="status" className="flex justify-between gap-4 border-b border-ray-200 bg-ray-50 px-5 py-2 text-ray-900 md:px-8">{msg}<button onClick={() => setMsg(null)} className="text-ray-700 hover:underline">Dismiss</button></div>}
 
       <div className="flex min-h-0 flex-1">
         {/* Left: tiers and domains */}
-        <aside className="w-44 shrink-0 lg:w-56 overflow-auto border-r border-zinc-200 bg-white p-3">
-          <button onClick={() => setFilter({ text: filter.text })} className={cx('mb-2 w-full rounded px-2 py-1 text-left', !filter.tier && !filter.domain && !filter.guessed ? 'bg-zinc-900 text-white' : 'hover:bg-zinc-100')}>
+        <aside className="w-44 shrink-0 overflow-auto border-r border-zinc-200 bg-paper p-3 text-[13px] lg:w-60">
+          <button onClick={() => setFilter({ text: filter.text })} className={cx('mb-1 w-full rounded-lg px-2.5 py-1.5 text-left', !filter.tier && !filter.domain && !filter.guessed ? 'bg-ray-100/70 font-medium text-ray-800' : 'hover:bg-zinc-100')}>
             All services <span className="float-right opacity-60">{rows.length}</span>
           </button>
           {guessed > 0 && (
-            <button onClick={() => setFilter({ guessed: !filter.guessed })} className={cx('mb-3 w-full rounded px-2 py-1 text-left', filter.guessed ? 'bg-amber-200' : 'hover:bg-amber-50')}>
+            <button onClick={() => setFilter({ guessed: !filter.guessed })} className={cx('mb-3 w-full rounded-lg px-2.5 py-1.5 text-left', filter.guessed ? 'bg-amber-100 font-medium text-amber-900' : 'hover:bg-zinc-100')}>
               Still guessed <span className="float-right opacity-60">{guessed}</span>
             </button>
           )}
-          <div className="px-2 pb-1 text-[11px] font-semibold uppercase tracking-wide text-zinc-400">Tiers</div>
+          <div className="px-2.5 pb-1 pt-2 text-[12px] text-zinc-500">Tiers</div>
           {tiers.map((x) => (
-            <button key={x} onClick={() => setFilter({ tier: filter.tier === x ? undefined : x })} className={cx('w-full rounded px-2 py-1 text-left', filter.tier === x ? 'bg-zinc-200' : 'hover:bg-zinc-100')}>
+            <button key={x} onClick={() => setFilter({ tier: filter.tier === x ? undefined : x })} className={cx('w-full rounded-lg px-2.5 py-1.5 text-left', filter.tier === x ? 'bg-ray-100/70 font-medium text-ray-800' : 'hover:bg-zinc-100')}>
               {x} <span className="float-right text-zinc-400">{tierCount(x)}</span>
             </button>
           ))}
-          <div className="mt-3 px-2 pb-1 text-[11px] font-semibold uppercase tracking-wide text-zinc-400">Domains · {domains.length}</div>
+          <div className="mt-3 px-2.5 pb-1 text-[12px] text-zinc-500">Domains ({domains.length})</div>
           {domains.map(([d, x]) =>
             renaming === d ? (
               <form key={d} onSubmit={(e) => { e.preventDefault(); renameDomain(d, (e.currentTarget.elements.namedItem('n') as HTMLInputElement).value); }} className="px-1 py-0.5">
-                <input name="n" autoFocus defaultValue={d} list="sv-domains" onBlur={(e) => renameDomain(d, e.target.value)} onKeyDown={(e) => e.key === 'Escape' && setRenaming(null)} className="w-full rounded border border-sky-400 px-1.5 py-0.5" />
+                <input name="n" autoFocus defaultValue={d} list="sv-domains" onBlur={(e) => renameDomain(d, e.target.value)} onKeyDown={(e) => e.key === 'Escape' && setRenaming(null)} className="w-full rounded-lg border !border-ray-400 px-2 py-1" />
                 <div className="px-0.5 pt-0.5 text-[11px] text-zinc-500">Type an existing name to merge. Enter to apply.</div>
               </form>
             ) : (
-              <div key={d} className={cx('group flex items-center rounded', filter.domain === d ? 'bg-zinc-200' : 'hover:bg-zinc-100')}>
-                <button onClick={() => setFilter({ domain: filter.domain === d ? undefined : d })} className="min-w-0 flex-1 truncate px-2 py-1 text-left">
+              <div key={d} className={cx('group flex items-center rounded-lg', filter.domain === d ? 'bg-ray-100/70 font-medium text-ray-800' : 'hover:bg-zinc-100')}>
+                <button onClick={() => setFilter({ domain: filter.domain === d ? undefined : d })} className="min-w-0 flex-1 truncate px-2.5 py-1.5 text-left">
                   {d} {x.tiers.size > 1 && <span title={`Spans tiers: ${[...x.tiers].join(', ')}`} className="text-[10px] text-zinc-400">· {x.tiers.size} tiers</span>}
                 </button>
                 <select
@@ -180,7 +175,7 @@ export function GroupingPage({ org }: { org: string }) {
                   {[1, 2, 3, 4].map((n) => <option key={n} value={n}>depth {n}</option>)}
                   <option value={0}>let agent decide</option>
                 </select>
-                <button onClick={() => setRenaming(d)} title="Rename or merge this domain" className="hidden px-1 text-zinc-400 hover:text-zinc-800 group-hover:inline">Rename</button>
+                <button onClick={() => setRenaming(d)} title="Rename or merge this domain" className="hidden px-1 text-[12px] font-normal text-zinc-500 hover:text-zinc-900 group-hover:inline group-focus-within:inline">Rename</button>
                 <span className="w-7 pr-2 text-right text-zinc-400">{x.n}</span>
               </div>
             ),
@@ -189,9 +184,9 @@ export function GroupingPage({ org }: { org: string }) {
 
         {/* Right: services */}
         <section className="min-w-0 flex-1 overflow-auto">
-          <div className="sticky top-0 z-10 flex items-center gap-3 border-b border-zinc-200 bg-zinc-50 px-4 py-2">
-            <input value={filter.text ?? ''} onChange={(e) => setFilter({ ...filter, text: e.target.value })} placeholder="Filter services…" className="w-64 rounded border border-zinc-200 bg-white px-2 py-1" />
-            <span className="text-zinc-500">{shown.length} shown</span>
+          <div className="sticky top-0 z-10 flex items-center gap-3 border-b border-zinc-100 bg-surface px-5 py-3">
+            <Search value={filter.text ?? ''} onChange={(e) => setFilter({ ...filter, text: e.target.value })} placeholder="Search services" />
+            <span className="text-[13px] tabular-nums text-zinc-500">{shown.length} of {rows.length}</span>
           </div>
           <datalist id="sv-domains">{domains.map(([d]) => <option key={d} value={d} />)}</datalist>
           <div>
@@ -199,28 +194,28 @@ export function GroupingPage({ org }: { org: string }) {
               const v = eff(r);
               const e = v.e;
               return (
-                <div key={r.name} className={cx('border-b border-zinc-100 px-4 py-2.5 text-[12px] text-zinc-600', e && (e.clear ? 'bg-zinc-100' : 'bg-amber-50'))}>
+                <div key={r.name} className={cx('border-b border-zinc-100 px-5 py-3.5 text-[12.5px] text-zinc-600', e && (e.clear ? 'bg-zinc-100' : 'bg-amber-50'))}>
                   <div className="flex flex-wrap items-start gap-x-4 gap-y-1.5">
                     <div className="min-w-[13rem] flex-1">
-                      <a href={href(org, 'service', { name: r.name })} className="text-[13px] font-medium text-zinc-900 hover:underline">{r.name}</a>
-                      <div className="text-[11px] text-zinc-400">{[r.framework, r.repo].filter(Boolean).join(' · ')}</div>
+                      <a href={href(org, 'service', { name: r.name })} className="text-[14px] font-medium text-zinc-950 hover:underline">{r.name}</a>
+                      <div className="text-[12.5px] text-zinc-500">{[r.framework, r.repo].filter(Boolean).join(' · ')}</div>
                     </div>
                     <label className="flex flex-col">
-                      <span className="flex items-center gap-1.5 pb-0.5 text-[10px] uppercase tracking-wide text-zinc-400">Tier {!e?.tier && <Src s={r.src[1]} />}</span>
-                      <select value={v.tier} onChange={(x) => stage(r.name, { tier: x.target.value })} className={cx('w-36 rounded border bg-white px-1.5 py-1 text-[13px] text-zinc-900', e?.tier ? 'border-amber-400' : 'border-zinc-200')}>
+                      <span className="flex items-center gap-1.5 pb-1 text-[12px] text-zinc-500">Tier {!e?.tier && <Src s={r.src[1]} />}</span>
+                      <select value={v.tier} onChange={(x) => stage(r.name, { tier: x.target.value })} className={cx('h-8 w-36 rounded-lg border px-2 text-[13px] text-zinc-900', e?.tier ? '!border-amber-400' : '!border-zinc-200')}>
                         {tiers.map((x) => <option key={x}>{x}</option>)}
                       </select>
                       {e?.tier && <span className="pt-0.5 text-[11px] text-zinc-400 line-through">{r.tier}</span>}
                     </label>
                     <label className="flex flex-col">
-                      <span className="flex items-center gap-1.5 pb-0.5 text-[10px] uppercase tracking-wide text-zinc-400">Domain {!e?.domain && <Src s={r.src[0]} />}</span>
+                      <span className="flex items-center gap-1.5 pb-1 text-[12px] text-zinc-500">Domain {!e?.domain && <Src s={r.src[0]} />}</span>
                       <input
                         key={v.domain}
                         defaultValue={v.domain}
                         list="sv-domains"
                         onBlur={(x) => x.target.value.trim() && stage(r.name, { domain: x.target.value.trim() })}
                         onKeyDown={(x) => x.key === 'Enter' && (x.target as HTMLInputElement).blur()}
-                        className={cx('w-40 rounded border bg-white px-1.5 py-1 text-[13px] text-zinc-900', e?.domain ? 'border-amber-400' : 'border-zinc-200')}
+                        className={cx('h-8 w-40 rounded-lg border px-2 text-[13px] text-zinc-900', e?.domain ? '!border-amber-400' : '!border-zinc-200')}
                       />
                       {e?.domain && <span className="pt-0.5 text-[11px] text-zinc-400 line-through">{r.domain}</span>}
                     </label>
@@ -233,12 +228,12 @@ export function GroupingPage({ org }: { org: string }) {
                       {e?.clear && <div className="text-[11px] text-zinc-500">will be handed back</div>}
                     </div>
                   </div>
-                  <div className="mt-1 space-y-px">
+                  <div className="mt-1.5 space-y-0.5">
                     {r.rationale && <div className="truncate text-zinc-800" title={r.rationale}>“{r.rationale}”</div>}
-                    {r.paths.length > 0 && <div className="truncate" title={r.paths.join(' ')}><span className="text-zinc-400">paths </span><code>{r.paths.join(' ')}</code></div>}
-                    {r.calls.length > 0 && <div className="truncate" title={r.calls.join(', ')}><span className="text-zinc-400">calls </span>{r.calls.join(', ')}</div>}
-                    {r.calledBy.length > 0 && <div className="truncate" title={r.calledBy.join(', ')}><span className="text-zinc-400">called by </span>{r.calledBy.join(', ')}</div>}
-                    {(r.stores.length > 0 || r.consumer) && <div className="truncate"><span className="text-zinc-400">{r.stores.length ? 'stores ' : ''}</span>{r.stores.join(', ')}{r.consumer && <span className="ml-1 rounded bg-zinc-100 px-1">queue consumer</span>}</div>}
+                    {r.paths.length > 0 && <div className="truncate" title={r.paths.join(' ')}><span className="text-zinc-500">Paths </span><code>{r.paths.join(' ')}</code></div>}
+                    {r.calls.length > 0 && <div className="truncate" title={r.calls.join(', ')}><span className="text-zinc-500">Calls </span>{r.calls.join(', ')}</div>}
+                    {r.calledBy.length > 0 && <div className="truncate" title={r.calledBy.join(', ')}><span className="text-zinc-500">Called by </span>{r.calledBy.join(', ')}</div>}
+                    {(r.stores.length > 0 || r.consumer) && <div className="truncate"><span className="text-zinc-500">{r.stores.length ? 'Stores ' : ''}</span>{r.stores.join(', ')}{r.consumer && <span className="ml-1 rounded bg-zinc-100 px-1">queue consumer</span>}</div>}
                   </div>
                 </div>
               );
@@ -248,9 +243,9 @@ export function GroupingPage({ org }: { org: string }) {
       </div>
 
       {review && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/30" onClick={() => setReview(null)}>
-          <div className="max-h-[80vh] w-[40rem] overflow-auto rounded-lg bg-white p-5 shadow-xl" onClick={(e) => e.stopPropagation()}>
-            <h2 className="text-base font-semibold">Review changes</h2>
+        <div className="sv-fade fixed inset-0 z-50 flex items-center justify-center bg-zinc-950/20 p-4" onClick={() => setReview(null)}>
+          <div role="dialog" aria-label="Review changes" className="sv-rise max-h-[80vh] w-[40rem] max-w-full overflow-auto rounded-2xl bg-surface p-6 shadow-[0_24px_60px_-12px_oklch(0.2_0.02_260/0.3)] ring-1 ring-zinc-950/10" onClick={(e) => e.stopPropagation()}>
+            <h2 className="text-[17px] font-semibold text-zinc-950">Review changes</h2>
             {review.errors?.length > 0 && <ul className="mt-3 list-disc rounded bg-red-50 py-2 pl-6 pr-3 text-red-800">{review.errors.map((x: string) => <li key={x}>{x}</li>)}</ul>}
             {review.warnings?.length > 0 && <ul className="mt-3 list-disc rounded bg-amber-50 py-2 pl-6 pr-3 text-amber-900">{review.warnings.map((x: string) => <li key={x}>{x}</li>)}</ul>}
             <table className="mt-3 w-full text-[13px]">
@@ -270,8 +265,8 @@ export function GroupingPage({ org }: { org: string }) {
               After saving: {Object.entries(review.result.tiers).map(([k, n]) => `${k} ${n}`).join(' · ')} · {review.result.domains.length} domains
             </div>
             <div className="mt-4 flex justify-end gap-2">
-              <button onClick={() => setReview(null)} className="rounded border border-zinc-200 px-3 py-1.5">Keep editing</button>
-              <button disabled={busy || review.errors?.length > 0} onClick={save} className="rounded-md bg-zinc-900 px-3 py-1.5 font-medium text-white hover:bg-zinc-700 disabled:opacity-40">Save</button>
+              <Btn onClick={() => setReview(null)}>Keep editing</Btn>
+              <Btn primary disabled={busy || review.errors?.length > 0} onClick={save}>Save</Btn>
             </div>
           </div>
         </div>

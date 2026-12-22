@@ -1,7 +1,7 @@
 /** Sign-in, the MCP consent screen, personal access tokens and members. */
 import { useEffect, useState, type ReactNode } from 'react';
 import { api, useApi } from './api.ts';
-import { Card, Loading, Logo, Table, cx } from './ui.tsx';
+import { Body, Btn, Code, Header, Loading, Logo, Panel, Section, Table, cx } from './ui.tsx';
 
 export interface Me {
   id: string;
@@ -34,22 +34,22 @@ export const signOut = async () => {
 };
 export const isAdmin = (me: Me | null | undefined) => !!me && (me.all_orgs === 'admin' || Object.values(me.orgs).includes('admin'));
 
-const input = 'w-full rounded-md border px-3 py-2 outline-none';
-const primary = 'w-full rounded-md bg-zinc-900 px-3 py-2 font-medium text-white hover:bg-zinc-700 disabled:opacity-50';
+const input = 'h-10 w-full rounded-lg border px-3';
+const primary = 'h-10 w-full rounded-lg bg-zinc-900 px-3 font-medium text-white hover:bg-zinc-700 disabled:opacity-50';
 
 function Shell({ children, title, sub }: { children: ReactNode; title: string; sub?: ReactNode }) {
   return (
-    <div className="flex h-full flex-col items-center justify-center gap-6 bg-bedrock px-4">
+    <div className="flex h-full flex-col items-center justify-center gap-7 bg-paper px-4">
       <div className="flex items-center gap-2.5">
-        <Logo size={26} onDark />
-        <span className="text-[17px] font-semibold tracking-[-0.01em] text-white">Strata<span className="font-normal text-zinc-400">View</span></span>
+        <Logo size={26} />
+        <span className="text-[18px] font-semibold tracking-[-0.015em] text-zinc-950">Strata<span className="font-normal text-zinc-500">View</span></span>
       </div>
-      <div className="sv-rise w-full max-w-[380px] rounded-xl bg-surface p-7 shadow-[0_24px_48px_-16px_oklch(0.1_0.02_260/0.6)]">
-        <h1 className="text-[19px] font-semibold tracking-[-0.01em] text-zinc-950">{title}</h1>
+      <div className="sv-rise w-full max-w-[400px] rounded-2xl border border-zinc-200 bg-surface p-8 shadow-[0_16px_40px_-20px_oklch(0.2_0.02_260/0.25)]">
+        <h1 className="text-[20px] font-semibold tracking-[-0.015em] text-zinc-950">{title}</h1>
         {sub && <p className="mt-1 text-zinc-500">{sub}</p>}
-        <div className="mt-5">{children}</div>
+        <div className="mt-6">{children}</div>
       </div>
-      <p className="mono text-[10.5px] text-zinc-500">StrataView · self-hosted</p>
+      <p className="text-[12.5px] text-zinc-500">Self-hosted. Your code and model stay on this server.</p>
     </div>
   );
 }
@@ -157,7 +157,7 @@ export function Consent() {
       <p className="mt-3 text-[12px] text-zinc-500">Access lasts until you disconnect it under Tokens. Each sign-in token expires after an hour and is refreshed automatically.</p>
       {err && <div className="mt-3 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-red-800">{err}</div>}
       <div className="mt-5 flex gap-2">
-        <button onClick={() => answer(false)} className="flex-1 rounded-md px-3 py-2 font-medium ring-1 ring-zinc-300 hover:bg-zinc-50">Deny</button>
+        <button onClick={() => answer(false)} className="h-10 flex-1 rounded-lg border border-zinc-200 px-3 font-medium hover:bg-zinc-50">Deny</button>
         <button onClick={() => answer(true)} className={cx(primary, 'flex-1')}>Allow</button>
       </div>
     </Shell>
@@ -201,38 +201,32 @@ export function TokensPage({ org, me }: { org: string; me: Me }) {
     apps.reload();
   };
   const orgs = Object.keys(me.orgs);
-  const sel = 'rounded-md border px-2 py-1';
+  const sel = 'h-8 rounded-lg border px-2.5';
   return (
     <div>
-      <div className="border-b border-zinc-200 px-6 pb-4 pt-6">
-        <h1 className="text-[22px] font-semibold leading-tight tracking-[-0.015em] text-zinc-950">Tokens</h1>
-        <p className="text-zinc-500">How agents, the CLI and CI sign in as you. Signed in as {me.email}.</p>
-      </div>
-      <div className="grid grid-cols-2 gap-4 p-6">
-        <Card title="Connect Claude Code or another MCP client">
-          <p className="mb-2 text-zinc-600">Add the server, then sign in from the browser window it opens. No secret to copy.</p>
-          <pre className="mono overflow-auto rounded-md bg-bedrock p-3 text-[11px] leading-relaxed text-zinc-200">{`claude mcp add --transport http strataview ${origin}/mcp/${org}`}</pre>
-          <p className="mt-2 text-[12px] text-zinc-500">In Claude Code, run <span className="mono">/mcp</span> and pick strataview → Authenticate if it does not open on its own.</p>
-        </Card>
-        <Card title="Connected MCP apps">
+      <Header title="Tokens" sub={`How agents, the CLI and CI sign in as you. You are signed in as ${me.email}.`} />
+      <Body className="max-w-[1000px] space-y-10 border-t border-zinc-100">
+        <Section title="Connect an agent" sub="Add the server, then sign in from the browser window it opens. There is no secret to copy.">
+          <Code>{`claude mcp add --transport http strataview ${origin}/mcp/${org}`}</Code>
+          <p className="mt-2 text-[13px] text-zinc-500">In Claude Code, run <span className="mono">/mcp</span> and pick strataview, then Authenticate, if the browser does not open on its own.</p>
+        </Section>
+        <Section title="Connected apps">
           {!apps.data ? <Loading error={apps.error} /> : !apps.data.length ? <p className="text-zinc-500">None yet. Apps you allow from the sign-in screen show up here.</p> : (
-            <Table dense head={['App', 'Allowed', 'Last sign-in', '']}>
-              {apps.data.map((a) => (
-                <tr key={a.client_id}>
-                  <td className="max-w-[220px] truncate" title={a.client_id}>{a.name}</td>
-                  <td>{when(a.since)}</td>
-                  <td>{ago(a.last_token)}</td>
-                  <td className="text-right"><button onClick={() => disconnect(a.client_id)} className="text-red-700 hover:underline">Disconnect</button></td>
-                </tr>
-              ))}
-            </Table>
+            <Panel>
+              <Table dense head={['App', 'Allowed', 'Last sign-in', '']}>
+                {apps.data.map((a) => (
+                  <tr key={a.client_id}>
+                    <td className="max-w-[260px] truncate font-medium text-zinc-950" title={a.client_id}>{a.name}</td>
+                    <td>{when(a.since)}</td>
+                    <td>{ago(a.last_token)}</td>
+                    <td className="text-right"><Btn danger onClick={() => disconnect(a.client_id)}>Disconnect</Btn></td>
+                  </tr>
+                ))}
+              </Table>
+            </Panel>
           )}
-        </Card>
-        <Card title="Personal access tokens" className="col-span-2">
-          <p className="mb-3 text-zinc-600">
-            For the CLI, CI and MCP clients that can't sign in through a browser. Send it as <span className="mono">Authorization: Bearer sv_…</span>,
-            or set <span className="mono">STRATAVIEW_TOKEN</span> for <span className="mono">npm run push</span>.
-          </p>
+        </Section>
+        <Section title="Personal access tokens" sub={<>For the CLI, CI and MCP clients that cannot sign in through a browser. Send one as <span className="mono text-[12.5px]">Authorization: Bearer sv_…</span>, or set <span className="mono text-[12.5px]">STRATAVIEW_TOKEN</span> for <span className="mono text-[12.5px]">npm run push</span>.</>}>
           {me.via !== 'session' ? <p className="text-zinc-500">Sign in to the web app to create tokens.</p> : (
             <form onSubmit={create} className="flex flex-wrap items-center gap-2">
               <input className={cx(sel, 'w-56')} placeholder='Name, e.g. "CI scanner"' value={f.name} onChange={(e) => setF({ ...f, name: e.target.value })} required />
@@ -248,42 +242,42 @@ export function TokensPage({ org, me }: { org: string; me: Me }) {
               <select className={sel} value={f.days} onChange={(e) => setF({ ...f, days: Number(e.target.value) })}>
                 {[7, 30, 90, 180, 366].map((d) => <option key={d} value={d}>Expires in {d === 366 ? '1 year' : `${d} days`}</option>)}
               </select>
-              <button className="rounded-md bg-zinc-900 px-3 py-1.5 font-medium text-white hover:bg-zinc-700">Create token</button>
+              <Btn primary>Create token</Btn>
             </form>
           )}
-          {err && <div className="mt-2 text-red-700">{err}</div>}
+          {err && <div role="alert" className="mt-2 text-red-700">{err}</div>}
           {made && (
-            <div className="mt-3 rounded-md border border-amber-300 bg-amber-50 p-3">
+            <div className="mt-3 rounded-lg border border-amber-300 bg-amber-50 p-3">
               <div className="mb-1 font-medium">Copy “{made.name}” now. It won't be shown again.</div>
               <div className="flex gap-2">
-                <code className="mono flex-1 truncate rounded-sm bg-surface px-2 py-1 ring-1 ring-amber-200">{made.key}</code>
-                <button onClick={() => { navigator.clipboard.writeText(made.key); setCopied(true); }} className="rounded-md bg-zinc-900 px-3 py-1.5 font-medium text-white hover:bg-zinc-700">{copied ? 'Copied' : 'Copy'}</button>
-                <button onClick={() => { setMade(null); setCopied(false); }} className="px-2 text-zinc-500 hover:text-zinc-800">Done</button>
+                <code className="mono flex h-8 flex-1 items-center truncate rounded-lg bg-surface px-2.5 ring-1 ring-amber-200">{made.key}</code>
+                <Btn primary onClick={() => { navigator.clipboard.writeText(made.key); setCopied(true); }}>{copied ? 'Copied' : 'Copy'}</Btn>
+                <Btn quiet onClick={() => { setMade(null); setCopied(false); }}>Done</Btn>
               </div>
             </div>
           )}
           <div className="mt-4">
-            {!tokens.data ? <Loading error={tokens.error} /> : !tokens.data.length ? <p className="text-zinc-500">No tokens.</p> : (
-              <Table dense head={['Name', 'Starts with', 'Limited to', 'Created', 'Expires', 'Last used', '']}>
+            {!tokens.data ? <Loading error={tokens.error} /> : !tokens.data.length ? <p className="text-zinc-500">No tokens yet.</p> : (
+              <Panel><Table dense head={['Name', 'Starts with', 'Limited to', 'Created', 'Expires', 'Last used', '']}>
                 {tokens.data.map((t) => {
                   const expired = t.expires_at && new Date(t.expires_at) < new Date();
                   return (
                     <tr key={t.id} className={cx(expired && 'text-zinc-400')}>
-                      <td>{t.name}</td>
-                      <td className="mono">{t.start}…</td>
+                      <td className="font-medium">{t.name}</td>
+                      <td className="mono text-[12.5px]">{t.start}…</td>
                       <td>{[t.org ?? 'all orgs', t.role ? (t.role === 'viewer' ? 'read only' : `≤ ${t.role}`) : null].filter(Boolean).join(', ')}</td>
                       <td>{when(t.created_at)}</td>
                       <td>{expired ? 'expired' : when(t.expires_at)}</td>
                       <td>{ago(t.last_used)}</td>
-                      <td className="text-right"><button onClick={() => revoke(t.id)} className="text-red-700 hover:underline">Revoke</button></td>
+                      <td className="text-right"><Btn danger onClick={() => revoke(t.id)}>Revoke</Btn></td>
                     </tr>
                   );
                 })}
-              </Table>
+              </Table></Panel>
             )}
           </div>
-        </Card>
-      </div>
+        </Section>
+      </Body>
     </div>
   );
 }
@@ -312,15 +306,12 @@ export function MembersPage({ me }: { me: Me }) {
   const label = (o: string) => (o === '*' ? 'All orgs' : o);
   const people = new Map<string, any[]>();
   for (const r of m.data.members) people.set(r.email, [...(people.get(r.email) ?? []), r]);
-  const sel = 'rounded-md border px-2 py-1';
+  const sel = 'h-8 rounded-lg border px-2.5';
   return (
     <div>
-      <div className="border-b border-zinc-200 px-6 pb-4 pt-6">
-        <h1 className="text-[22px] font-semibold leading-tight tracking-[-0.015em] text-zinc-950">Members</h1>
-        <p className="text-zinc-500">Admin manages members. Editor can push data and change grouping. Viewer reads.</p>
-      </div>
-      <div className="p-6">
-        <Card title="Invite or change access">
+      <Header title="Members" sub="Admins manage members. Editors can push data, triage and change grouping. Viewers read." />
+      <Body className="max-w-[1000px] space-y-10 border-t border-zinc-100">
+        <Section title="Invite or change access" sub="People who have not signed up yet can then create their account with this email.">
           <form
             onSubmit={async (e) => {
               e.preventDefault();
@@ -337,17 +328,16 @@ export function MembersPage({ me }: { me: Me }) {
               <option value="editor">Editor</option>
               <option value="admin">Admin</option>
             </select>
-            <button className="rounded-md bg-zinc-900 px-3 py-1.5 font-medium text-white hover:bg-zinc-700">Save</button>
-            <span className="text-[12px] text-zinc-500">People who haven't signed up yet can then create their account with this email.</span>
+            <Btn primary>Save</Btn>
           </form>
-          {msg && <div className="mt-2 text-red-700">{msg}</div>}
-        </Card>
-        <div className="mt-4">
-          <Table head={['Person', 'Access', 'Last seen', '']}>
+          {msg && <div role="alert" className="mt-2 text-red-700">{msg}</div>}
+        </Section>
+        <Section title={`People (${people.size})`}>
+          <Panel><Table head={['Person', 'Access', 'Last seen', '']}>
             {[...people].map(([email, rows]) => (
               <tr key={email} className="align-top">
                 <td>
-                  <div className="font-medium">{rows[0].name ?? email}</div>
+                  <div className="font-medium text-zinc-950">{rows[0].name ?? email}</div>
                   <div className="text-zinc-500">{rows[0].name ? email : ''}{!rows[0].user_id && <span className="ml-1 rounded-full bg-amber-100 px-1.5 text-[11px] font-medium text-amber-800">invited</span>}{email === me.email && <span className="ml-1 text-[11px] text-zinc-400">(you)</span>}</div>
                 </td>
                 <td>
@@ -360,7 +350,7 @@ export function MembersPage({ me }: { me: Me }) {
                           <option value="editor">Editor</option>
                           <option value="admin">Admin</option>
                         </select>
-                        <button onClick={() => set(email, r.org, null)} className="text-red-700 hover:underline">Remove</button>
+                        <Btn danger onClick={() => set(email, r.org, null)}>Remove</Btn>
                       </div>
                     ))}
                   </div>
@@ -369,9 +359,9 @@ export function MembersPage({ me }: { me: Me }) {
                 <td />
               </tr>
             ))}
-          </Table>
-        </div>
-      </div>
+          </Table></Panel>
+        </Section>
+      </Body>
     </div>
   );
 }

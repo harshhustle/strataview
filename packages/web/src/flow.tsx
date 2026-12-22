@@ -6,14 +6,14 @@ import ELK from 'elkjs/lib/elk.bundled.js';
 import { go, href, useApi } from './api.ts';
 import { CryptoCard } from './crypto.tsx';
 import { ThreatLink } from './threats.tsx';
-import { Card, Chip, Ctl, Fields, Loading, Method, Sev, cx, tone } from './ui.tsx';
+import { Btn, Chip, Ctl, Fields, LinkBtn, Loading, Method, Pick, Section, Sev, cx, human, tone } from './ui.tsx';
 
 const elk = new ELK();
 const W = 250;
 const H = 74;
 
 const KIND_STYLE: Record<string, string> = {
-  endpoint: 'border-zinc-300 bg-white',
+  endpoint: 'border-zinc-200 bg-white',
   datastore: 'border-fuchsia-300 bg-fuchsia-50',
   external: 'border-sky-300 bg-sky-50',
   unmapped: 'border-dashed border-zinc-400 bg-zinc-50',
@@ -254,25 +254,29 @@ export function FlowPage({ org, k }: { org: string; k: string }) {
 
   return (
     <div className="flex h-full flex-col">
-      <div className="flex items-center justify-between gap-4 border-b border-zinc-200 bg-white px-6 py-3">
-        <div className="min-w-0">
-          <div className="label">
-            {fromMapTrip && (
-              <button onClick={backToMap} title="Back to the map, where you were" className="mr-2 rounded border border-zinc-200 px-1.5 py-px align-middle normal-case tracking-normal text-zinc-700 hover:bg-zinc-100">← Map</button>
-            )}
-            Flow · <a className="hover:underline" href={href(org, 'service', { name: entry.service })}>{entry.service}</a></div>
-          <h1 className="mono truncate text-[15px] font-semibold"><a className="hover:underline" href={href(org, 'endpoint', { key: k })}>{entry.title}</a></h1>
-          {origins.length > 0 && <div className="mt-0.5 text-[12px] text-zinc-600">Starts from: {origins.map((o, i) => <button key={o.id} onClick={() => setSel(o.id)} className="mr-2 rounded bg-emerald-50 px-1.5 text-emerald-800 hover:underline">{o.title}{o.title === 'No known caller' ? ` (${o.service})` : ''}</button>)}</div>}
-          <div className="text-zinc-500">{s.upstream ? `${s.upstream} upstream · ` : ''}{s.hops} hops · {s.services} services · {s.datastores} data stores · depth {s.max_depth} · <span className={s.warnings ? 'text-red-600' : ''}>{s.warnings} warnings</span> · {f.data.findings.length} findings on path
-            {s.leaves_map > 0 && <> · <button onClick={() => setSel(hops.find((h) => h.kind === 'unmapped')!.id)} title={`Services not uploaded: ${[...new Set(hops.filter((h) => h.kind === 'unmapped').map((h) => h.service))].join(', ')}`} className="text-zinc-700 underline decoration-dashed underline-offset-2">{s.leaves_map} {s.leaves_map === 1 ? 'call leaves' : 'calls leave'} the map</button></>}
-            {s.unresolved > 0 && <> · <span className="text-amber-700">{s.unresolved} unresolved</span></>}
-            {s.truncated > 0 && <> · {deeper ? <button onClick={() => deepen(deeper)} className="text-zinc-700 underline decoration-dashed underline-offset-2">{s.truncated} more steps past depth {depth}</button> : <span>{s.truncated} more steps past depth {depth}</span>}</>}
+      <div className="flex flex-wrap items-start justify-between gap-x-6 gap-y-3 border-b border-zinc-200 px-5 pb-4 pt-6 md:px-8">
+        <div className="min-w-0 flex-1 basis-96">
+          <nav aria-label="Breadcrumb" className="mb-1.5 flex items-center gap-1.5 text-[12.5px] text-zinc-500">
+            {fromMapTrip && <button onClick={backToMap} title="Back to the map, where you were" className="mr-1 rounded-md border border-zinc-200 px-1.5 py-px text-zinc-700 hover:bg-zinc-100">← Map</button>}
+            <a className="hover:text-zinc-900 hover:underline" href={href(org, 'endpoints')}>Endpoints</a><span className="text-zinc-300">/</span>
+            <a className="hover:text-zinc-900 hover:underline" href={href(org, 'service', { name: entry.service })}>{entry.service}</a><span className="text-zinc-300">/</span><span>Request flow</span>
+          </nav>
+          <h1 className="mono truncate text-[19px] font-semibold tracking-[-0.01em] text-zinc-950"><a className="hover:underline" href={href(org, 'endpoint', { key: k })}>{entry.title}</a></h1>
+          <div className="mt-1.5 flex flex-wrap items-center gap-x-4 gap-y-1 text-[13px] text-zinc-500">
+            <span><b className="font-medium text-zinc-900">{s.hops}</b> steps through <b className="font-medium text-zinc-900">{s.services}</b> services and <b className="font-medium text-zinc-900">{s.datastores}</b> data stores</span>
+            {s.upstream > 0 && <span>{s.upstream} upstream</span>}
+            {s.warnings > 0 && <span className="text-red-700">{s.warnings} warnings</span>}
+            {f.data.findings.length > 0 && <span>{f.data.findings.length} findings on the path</span>}
+            {s.leaves_map > 0 && <button onClick={() => setSel(hops.find((h) => h.kind === 'unmapped')!.id)} title={`Services not uploaded: ${[...new Set(hops.filter((h) => h.kind === 'unmapped').map((h) => h.service))].join(', ')}`} className="underline decoration-dashed underline-offset-2 hover:text-zinc-900">{s.leaves_map} {s.leaves_map === 1 ? 'call leaves' : 'calls leave'} the map</button>}
+            {s.unresolved > 0 && <span className="text-amber-800">{s.unresolved} unresolved</span>}
+            {s.truncated > 0 && (deeper ? <button onClick={() => deepen(deeper)} className="underline decoration-dashed underline-offset-2 hover:text-zinc-900">{s.truncated} more steps below depth {depth}</button> : <span>{s.truncated} more steps below depth {depth}</span>)}
           </div>
+          {origins.length > 0 && <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[13px] text-zinc-500">Starts from{origins.map((o) => <button key={o.id} onClick={() => setSel(o.id)} className="rounded-md bg-emerald-50 px-1.5 py-px text-emerald-800 hover:underline">{o.title}{o.title === 'No known caller' ? ` (${o.service})` : ''}</button>)}</div>}
         </div>
-        <div className="flex items-center gap-2">
-          <label className="text-zinc-500">Depth <select value={depth} onChange={(e) => deepen(Number(e.target.value))} className="rounded border border-zinc-200 px-1 py-0.5">{DEPTHS.map((d) => <option key={d}>{d}</option>)}</select></label>
-          <ThreatLink org={org} scope="flow" k={k} className="px-3 py-1.5 font-medium text-zinc-900" />
-          <a href={`/api/v1/orgs/${encodeURIComponent(org)}/flow/dossier.md?key=${encodeURIComponent(k)}`} className="rounded-md bg-zinc-900 px-3 py-1.5 font-medium text-white hover:bg-zinc-700">Download dossier (.md)</a>
+        <div className="flex flex-wrap items-center gap-2">
+          <Pick label="Depth" options={DEPTHS.map(String)} value={String(depth)} onPick={(v) => v && deepen(Number(v))} fmt={(d) => `Depth ${d}`} />
+          <ThreatLink org={org} scope="flow" k={k} />
+          <LinkBtn primary href={`/api/v1/orgs/${encodeURIComponent(org)}/flow/dossier.md?key=${encodeURIComponent(k)}`} title="Markdown security dossier of this flow">Download dossier</LinkBtn>
         </div>
       </div>
       <div className="flex min-h-0 flex-1">
@@ -284,57 +288,57 @@ export function FlowPage({ org, k }: { org: string; k: string }) {
             </ReactFlow>
           )}
         </div>
-        <aside className="w-[420px] shrink-0 overflow-auto border-l border-zinc-200 bg-white">
+        <aside className="w-[400px] shrink-0 overflow-auto border-l border-zinc-200 bg-surface max-lg:w-[320px]">
           <div className="flex items-center justify-between border-b border-zinc-100 px-4 py-2">
-            <button disabled={idx <= 0} onClick={() => setSel(ordered[idx - 1].id)} className="rounded border border-zinc-200 px-2 py-0.5 disabled:opacity-30">← Prev</button>
-            <span className="text-[12px] text-zinc-500">Step {idx + 1} of {ordered.length}</span>
-            <button disabled={idx >= ordered.length - 1} onClick={() => setSel(ordered[idx + 1].id)} className="rounded border border-zinc-200 px-2 py-0.5 disabled:opacity-30">Next →</button>
+            <Btn quiet disabled={idx <= 0} onClick={() => setSel(ordered[idx - 1].id)}>Previous</Btn>
+            <span className="text-[13px] tabular-nums text-zinc-500">Step {idx + 1} of {ordered.length}</span>
+            <Btn quiet disabled={idx >= ordered.length - 1} onClick={() => setSel(ordered[idx + 1].id)}>Next</Btn>
           </div>
-          <div className="grid gap-3 p-4">
+          <div className="space-y-6 px-5 py-5">
             <div>
-              <div className="label">{hop.id === f.data.entry_id ? 'entry · ' : hop.upstream ? 'upstream · ' : ''}{hop.kind} · {hop.service} {hop.step_order != null && `· step #${hop.step_order} of parent`}</div>
-              <div className="mono mt-0.5 text-[13px] font-medium">{hop.title}</div>
-              {hop.endpoint_key && <a href={href(org, 'endpoint', { key: hop.endpoint_key })} className="text-[12px] text-sky-700 hover:underline">Open endpoint →</a>}
-              {hop.datastore_key && <a href={href(org, 'datastore', { key: hop.datastore_key })} className="text-[12px] text-sky-700 hover:underline">Open data store →</a>}
+              <div className="text-[12.5px] text-zinc-500">{hop.id === f.data.entry_id ? 'Entry · ' : hop.upstream ? 'Upstream · ' : ''}{human(hop.kind)} in {hop.service}</div>
+              <div className="mono mt-1 break-words text-[14px] font-medium text-zinc-950">{hop.title}</div>
+              {hop.endpoint_key && <a href={href(org, 'endpoint', { key: hop.endpoint_key })} className="mt-1 inline-block text-[13px] text-ray-700 hover:underline">Open endpoint</a>}
+              {hop.datastore_key && <a href={href(org, 'datastore', { key: hop.datastore_key })} className="mt-1 inline-block text-[13px] text-ray-700 hover:underline">Open data store</a>}
             </div>
             {(hop.note || hop.truncated > 0) && (
-              <div className="rounded border border-zinc-200 bg-zinc-50 p-2 text-[12px] text-zinc-700">
+              <div className="rounded-lg bg-zinc-50 px-3 py-2.5 text-[13px] text-zinc-700">
                 {hop.note && <div>{hop.note}</div>}
-                {hop.kind === 'unmapped' && <a href={href(org, 'coverage')} className="text-sky-700 hover:underline">See every service the map is missing →</a>}
-                {hop.truncated > 0 && <div>{hop.truncated} further step{hop.truncated === 1 ? '' : 's'} past depth {depth}. {deeper && <button onClick={() => deepen(deeper, hop.id)} className="text-sky-700 hover:underline">Show depth {deeper}</button>}</div>}
+                {hop.kind === 'unmapped' && <a href={href(org, 'coverage')} className="text-ray-700 hover:underline">See every service the map is missing</a>}
+                {hop.truncated > 0 && <div>{hop.truncated} further step{hop.truncated === 1 ? '' : 's'} past depth {depth}. {deeper && <button onClick={() => deepen(deeper, hop.id)} className="text-ray-700 hover:underline">Show depth {deeper}</button>}</div>}
               </div>
             )}
             {hop.warnings.length > 0 && (
-              <div className="rounded border border-red-200 bg-red-50 p-2 text-[12px] text-red-800">
-                {hop.warnings.map((w: string, i: number) => <div key={i}>⚠ {w}</div>)}
+              <div className="space-y-1 rounded-lg bg-red-50 px-3 py-2.5 text-[13px] text-red-900">
+                {hop.warnings.map((w: string, i: number) => <div key={i}>{w}</div>)}
               </div>
             )}
             {(hop.condition?.length > 0 || hop.categories?.length > 0) && (
-              <div className="grid gap-1 text-[12px]">
+              <div className="grid gap-1.5 text-[13px]">
                 {hop.categories?.length > 0 && <div><span className="text-zinc-500">Kind of service: </span>{hop.categories.map((c: string) => <span key={c} className="mr-1 rounded bg-violet-100 px-1.5 text-violet-800">{c}</span>)}</div>}
                 {hop.condition?.map((c: any, i: number) => (
-                  <div key={i} className="rounded border border-amber-200 bg-amber-50 px-2 py-1 text-amber-900">
+                  <div key={i} className="rounded-lg bg-amber-50 px-3 py-2 text-amber-900">
                     Runs {c.negated ? 'unless' : 'only if'} {c.kind} <span className="mono">{c.name ?? ''}</span> <span className="mono text-amber-700">({c.text})</span>
                   </div>
                 ))}
               </div>
             )}
             {hop.handoff?.length > 0 && (
-              <Card title={hop.handoff[0].direction === 'read_by' ? 'Read next by' : 'Written by'}>
+              <Section title={hop.handoff[0].direction === 'read_by' ? 'Read next by' : 'Written by'}>
                 <div className="grid gap-0.5 text-[12px]">
                   {hop.handoff.map((x: any) => (
                     <div key={x.endpoint + x.operation} className="flex items-center gap-2">
                       <span className="text-zinc-500">{x.service}</span>
-                      <a href={href(org, 'flow', { key: x.endpoint })} className="mono truncate text-sky-700 hover:underline">{x.endpoint.split('|').slice(1).join(' ')}</a>
+                      <a href={href(org, 'flow', { key: x.endpoint })} className="mono truncate text-ray-700 hover:underline">{x.endpoint.split('|').slice(1).join(' ')}</a>
                       <span className="ml-auto text-zinc-400">{x.operation}</span>
                     </div>
                   ))}
                   <div className="mt-1 text-[11px] text-zinc-500">The same table in another flow: open it to follow the data on.</div>
                 </div>
-              </Card>
+              </Section>
             )}
-            <Card title="Control passport">
-              <div className="grid grid-cols-[110px_1fr] items-center gap-y-1.5">
+            <Section title="Control passport">
+              <div className="grid grid-cols-[120px_1fr] items-center gap-y-2">
                 <span className="text-zinc-500">Transport</span><Ctl kind="transport" v={hop.passport.transport} />
                 <span className="text-zinc-500">Authentication</span><Ctl kind="authn" v={hop.passport.authn} />
                 <span className="text-zinc-500">Identity</span><Ctl kind="identity" v={hop.passport.identity} />
@@ -342,15 +346,15 @@ export function FlowPage({ org, k }: { org: string; k: string }) {
                 <span className="text-zinc-500">Validation</span><Ctl kind="validation" v={hop.passport.validation} />
                 <span className="text-zinc-500">At rest</span><Chip t={hop.passport.at_rest === '—' ? 'na' : /Unknown|None/.test(hop.passport.at_rest) ? 'warn' : 'good'}>{hop.passport.at_rest}</Chip>
               </div>
-            </Card>
+            </Section>
             {hop.endpoint_key && <CryptoCard org={org} rows={f.data.crypto?.[hop.endpoint_key] ?? []} />}
-            <Card title={hop.kind === 'datastore' ? 'Columns touched' : 'Data sent'}><Fields fields={hop.kind === 'datastore' ? hop.response_fields : hop.request_fields} /></Card>
-            {hop.kind !== 'datastore' && <Card title="Data returned"><Fields fields={hop.response_fields} empty="Not extracted" /></Card>}
+            <Section title={hop.kind === 'datastore' ? 'Columns touched' : 'Data sent'}><Fields fields={hop.kind === 'datastore' ? hop.response_fields : hop.request_fields} /></Section>
+            {hop.kind !== 'datastore' && <Section title="Data returned"><Fields fields={hop.response_fields} empty="Not extracted" /></Section>}
           </div>
-          <div className="border-t border-zinc-100 p-4">
-            <h4 className="mb-1 label">Findings on this path</h4>
+          <div className="border-t border-zinc-100 px-5 py-5">
+            <h2 className="mb-2 text-[15px] font-semibold text-zinc-950">Findings on this path</h2>
             {f.data.findings.length ? f.data.findings.slice(0, 30).map((x: any) => (
-              <a key={x.id} href={href(org, 'finding', { ref: x.ref })} title={x.explanation?.scenario?.replace(/`/g, '') ?? x.description} className="flex items-start gap-2 rounded py-0.5 hover:bg-zinc-50"><Sev s={x.severity} /><span className="text-[12px]"><span className="mono text-ray-700">{x.ref}</span> {x.title} <span className="text-zinc-400">· {x.category} · {x.service}</span></span></a>
+              <a key={x.id} href={href(org, 'finding', { ref: x.ref })} title={x.explanation?.scenario?.replace(/`/g, '') ?? x.description} className="-mx-2 flex items-start gap-2.5 rounded-lg px-2 py-1.5 hover:bg-zinc-50"><span className="pt-0.5"><Sev s={x.severity} icon /></span><span className="text-[13px]"><span className="text-zinc-900">{x.title}</span><span className="block text-[12.5px] text-zinc-500">{x.service} · <span className="mono">{x.ref}</span></span></span></a>
             )) : <div className="text-zinc-400">None</div>}
           </div>
         </aside>
@@ -364,15 +368,15 @@ export function FlowPage({ org, k }: { org: string; k: string }) {
 function PassportTable({ hops, sel, onSel }: { hops: any[]; sel: string; onSel: (id: string) => void }) {
   const [open, setOpen] = useState(false);
   return (
-    <div className="border-t border-zinc-200 bg-white">
-      <button onClick={() => setOpen(!open)} className="w-full px-6 py-1.5 text-left text-[12px] text-zinc-600 hover:bg-zinc-50">{open ? '▾' : '▸'} Passport table (all hops)</button>
+    <div className="border-t border-zinc-200 bg-surface">
+      <button aria-expanded={open} onClick={() => setOpen(!open)} className="w-full px-5 py-2 text-left text-[13px] text-zinc-600 hover:bg-zinc-50 md:px-8">{open ? '▾' : '▸'} Controls at every step</button>
       {open && (
-        <div className="max-h-64 overflow-auto px-6 pb-3">
-          <table className="w-full text-left text-[12px]">
-            <thead><tr className="text-[11px] uppercase text-zinc-500">{['#', 'Hop', 'Transport', 'AuthN', 'Identity', 'AuthZ', 'Validation', 'At rest'].map((h) => <th key={h} className="px-1 py-1">{h}</th>)}</tr></thead>
+        <div className="max-h-64 overflow-auto px-5 pb-3 md:px-8">
+          <table className="w-full text-left text-[12.5px]">
+            <thead><tr className="text-[12.5px] font-medium text-zinc-500">{['#', 'Step', 'Transport', 'Sign-in', 'Identity', 'Permissions', 'Input checks', 'At rest'].map((h) => <th key={h} className="px-1 py-1">{h}</th>)}</tr></thead>
             <tbody>
               {hops.map((h) => (
-                <tr key={h.id} onClick={() => onSel(h.id)} className={cx('cursor-pointer border-t border-zinc-100', h.id === sel && 'bg-zinc-100')}>
+                <tr key={h.id} onClick={() => onSel(h.id)} className={cx('cursor-pointer border-t border-zinc-100', h.id === sel && 'bg-ray-50')}>
                   <td className="px-1 text-zinc-400" style={{ paddingLeft: 4 + Math.max(0, h.depth) * 10 }}>{h.step_order ?? '·'}</td>
                   <td className="mono max-w-80 truncate px-1">{h.kind === 'endpoint' ? <><Method m={h.title.split(' ')[0]} /> {h.title.split(' ').slice(1).join(' ')}</> : h.title}</td>
                   <td className="px-1"><Ctl kind="transport" v={h.passport.transport} /></td>
@@ -405,14 +409,14 @@ function ProtectionTable({ trails, hops, onSel }: { trails: any[]; hops: any[]; 
   const num = new Map(hops.map((h, i) => [h.id, i + 1]));
   const bad = trails.filter((t) => t.verdict === 'cleartext' || t.verdict === 'conditional').length;
   return (
-    <div className="border-t border-zinc-200 bg-white">
-      <button onClick={() => setOpen(!open)} className="w-full px-6 py-1.5 text-left text-[12px] text-zinc-600 hover:bg-zinc-50">
-        {open ? '▾' : '▸'} Data protection: {trails.length} sensitive field{trails.length === 1 ? '' : 's'}{bad ? <span className="text-red-600"> · {bad} not always protected</span> : ''}
+    <div className="border-t border-zinc-200 bg-surface">
+      <button aria-expanded={open} onClick={() => setOpen(!open)} className="w-full px-5 py-2 text-left text-[13px] text-zinc-600 hover:bg-zinc-50 md:px-8">
+        {open ? '▾' : '▸'} Data protection: {trails.length} sensitive field{trails.length === 1 ? '' : 's'}{bad ? <span className="text-red-700"> · {bad} not always protected</span> : ''}
       </button>
       {open && (
-        <div className="max-h-56 overflow-auto px-6 pb-3">
-          <table className="w-full text-left text-[12px]">
-            <thead><tr className="text-[11px] uppercase text-zinc-500">{['Field', 'Tag', 'Verdict', 'At each hop'].map((h) => <th key={h} className="px-1 py-1">{h}</th>)}</tr></thead>
+        <div className="max-h-56 overflow-auto px-5 pb-3 md:px-8">
+          <table className="w-full text-left text-[12.5px]">
+            <thead><tr className="text-[12.5px] font-medium text-zinc-500">{['Field', 'Tag', 'Verdict', 'At each hop'].map((h) => <th key={h} className="px-1 py-1">{h}</th>)}</tr></thead>
             <tbody>
               {trails.map((t) => (
                 <tr key={t.field} className="border-t border-zinc-100 align-top">
@@ -422,7 +426,7 @@ function ProtectionTable({ trails, hops, onSel }: { trails: any[]; hops: any[]; 
                   <td className="px-1 py-1">
                     <div className="flex flex-wrap gap-1">
                       {t.steps.map((s: any) => (
-                        <button key={s.hop + s.carried} onClick={() => onSel(s.hop)} title={s.via ?? ''} className="rounded border border-zinc-200 px-1.5 hover:bg-zinc-50">
+                        <button key={s.hop + s.carried} onClick={() => onSel(s.hop)} title={s.via ?? ''} className="rounded-md border border-zinc-200 px-1.5 py-px hover:bg-zinc-50">
                           #{num.get(s.hop)} {s.carried} <span className={s.state === 'protected' ? 'text-emerald-700' : s.to_crypto ? 'text-zinc-500' : s.state === 'likely_protected' ? 'text-amber-700' : 'text-red-700'}>{s.to_crypto ? 'to crypto' : STATE[s.state].label}</span>
                         </button>
                       ))}
