@@ -128,7 +128,7 @@ export function ServicePage({ org, name }: { org: string; name: string }) {
       <Header
         title={name}
         sub={<>{sm.domain_cluster} · {sm.trust_boundary} · {sm.consumer_type} · {data.language} {data.framework} · <span className="mono">{data.repo}/{data.repo_path}</span></>}
-        right={<span className="flex gap-2"><a href={href(org, 'map', { focus: name })} className="rounded-md border border-zinc-300 bg-surface px-2.5 py-1 hover:border-zinc-400 hover:bg-zinc-50">Show on map</a><a href={href(org, 'findings', { service: name })} className="rounded-md border border-zinc-300 bg-surface px-2.5 py-1 hover:border-zinc-400 hover:bg-zinc-50">{open.length} open findings</a></span>}
+        right={<span className="flex gap-2"><a href={`/api/v1/orgs/${encodeURIComponent(org)}/threats/report.md?scope=service&key=${encodeURIComponent(name)}`} title="Data-flow diagram and STRIDE threats for this service" className="rounded-md border border-zinc-300 bg-surface px-2.5 py-1 hover:border-zinc-400 hover:bg-zinc-50">Download threat model (.md)</a><a href={href(org, 'map', { focus: name })} className="rounded-md border border-zinc-300 bg-surface px-2.5 py-1 hover:border-zinc-400 hover:bg-zinc-50">Show on map</a><a href={href(org, 'findings', { service: name })} className="rounded-md border border-zinc-300 bg-surface px-2.5 py-1 hover:border-zinc-400 hover:bg-zinc-50">{open.length} open findings</a></span>}
       />
       <div className="grid gap-4 p-6">
         <div className="grid grid-cols-5 divide-x divide-zinc-200 rounded-[var(--radius-panel)] border border-zinc-200 bg-surface">

@@ -42,7 +42,8 @@ were drawn. StrataView builds the model from the code instead, and keeps it curr
 | **Request flows** | End-to-end flow of a request across services, queues and data stores, starting from an HTTP route, a consumer or a scheduled job, exportable as a Markdown security dossier. Each hop shows what kind of service it reaches (crypto, auth, notification, payment…), the header, flag or config value it only runs under, and which other services read the tables it writes. A data protection table follows every sensitive field: cleartext, protected, or protected only under a condition. |
 | **Cross-repo linker** | Resolves outbound calls to target endpoints using routing facts: env vars, Spring config, Docker Compose and nginx gateway routes. |
 | **Findings** | Deterministic rules (IDOR/BOLA, missing auth, confused deputy, static secrets…) grouped into categories with OWASP API / CWE tags. Every finding has a stable ID (`SV-12-3`) and its own page explaining the attack scenario, reach path, evidence, confidence and a stack-specific fix. A sortable, filterable table lists them; triage persists across re-scans. |
-| **Cryptography (CBOM)** | A crypto inventory (algorithms, protocols, certificates, key material) tied to the service and, where known, the endpoint, call or store that uses them. Built-in Java, Node.js, Python, Go and C# detectors, CBOM import from CBOMkit and cdxgen, rules R15–R21 and CycloneDX 1.6 CBOM export. |
+| **Cryptography (CBOM)** | A crypto inventory (algorithms, protocols, certificates, key material) tied to the service and, where known, the endpoint, call or store that uses them. Built-in Java, Node.js, Python, Go and C# detectors, CBOM import from CBOMkit and cdxgen, rules R15–R21, R23 and R24, a post-quantum migration order and CycloneDX 1.6 CBOM export. |
+| **Threat model** | A data-flow diagram and STRIDE threats for one flow or one service, generated from the scanned code. Each threat is open, mitigated or unknown, and every mitigated one cites the code that shows the control. Downloads as Markdown. |
 | **Coverage** | Shows how much of each service the extraction actually described, so gaps are visible rather than silent. |
 | **Multi-tenant** | Organizations, per-org roles (viewer, editor, admin), OIDC single sign-on and scoped personal access tokens. |
 
@@ -249,6 +250,29 @@ not prove that the stored value is the encrypted one.
 **Agent enrichment.** `strataview_list_crypto_gaps` lists assets whose algorithm, key size, purpose or binding is
 still `Unknown`. The extraction skill tells the agent to read the code, decide (for example, MD5 for an ETag is
 `non_security`, `Random` building a reset token is `secret_generation`), and upsert the fact with a citation.
+
+## Threat model
+
+**Download threat model (.md)** on a flow or service page gives a draft to start a design review from, instead of a
+blank whiteboard:
+
+- a **data-flow diagram** (Mermaid, which GitHub and GitLab draw) with processes, data stores, external parties and trust
+  boundaries. Unencrypted connections are red;
+- **STRIDE threats** from a fixed catalogue, each for one endpoint, call, data store, secret or crypto asset;
+- what the model **does not cover**, such as calls to services that were not uploaded.
+
+| Status | Meaning |
+|---|---|
+| Open | The model shows the control is missing. Matching findings and their triage are listed with it. |
+| Unknown | The model cannot tell. The report names the fact that would settle it. |
+| Mitigated | The control is recorded **and** cited in code. A control with no code location counts as unknown. |
+
+Audit logging and rate limiting are always unknown for now, because no scanner detects them yet. Business-logic threats
+are not in the catalogue. The same data is available as JSON from `GET /api/v1/orgs/:org/threats?scope=flow|service&key=…`
+(`/threats/report.md` for the report); `key` is an endpoint key or a service name.
+
+The catalogue is in `packages/server/src/threats.ts`. Where [Threagile](https://github.com/Threagile/threagile) has a
+rule for the same threat, the entry names it.
 
 ## Security rules
 
