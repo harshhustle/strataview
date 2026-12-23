@@ -68,9 +68,9 @@ were drawn. StrataView builds the model from the code instead, and keeps it curr
 
 | Language pack | Frameworks and sources |
 |---|---|
-| Java | Spring Boot / Spring MVC, JAX-RS (Jersey, CXF), SOAP services (JAX-WS), Struts 1 and 2 actions, servlets (`@WebServlet` and `web.xml`), WebSocket endpoints (`@ServerEndpoint`, `@MessageMapping`); Spring Security in Java and in XML, `@PreAuthorize`, `ContainerRequestFilter`s, servlet filters (from `web.xml`, `FilterRegistrationBean` or `ServletContext.addFilter`), `web.xml` security constraints, `@RolesAllowed`; Bean Validation; HTTP clients (RestTemplate, WebClient, Feign, Retrofit, JAX-RS and MicroProfile clients, `HttpURLConnection`, `java.net.http`, Apache HttpClient, OkHttp, Unirest); Spring Data, JPA / Hibernate, JDBC, MongoDB, Redis, Cassandra, Spring Cloud Gateway |
-| Node.js | Express, Koa, Fastify and NestJS, basic hapi and restify routes; socket.io, ws, express-ws, Fastify sockets and NestJS gateways; auth middleware, hooks, guards and JWT handling, joi / zod / express-validator, HTTP clients, MySQL / PostgreSQL / MongoDB / Redis, Kafka and RabbitMQ producers |
-| Python | Flask, FastAPI (routers, `Depends`, WebSockets), Flask-SocketIO, Flask-Sock, python-socketio, websockets, Django Channels, the WebSocket routes of Starlette, aiohttp, Tornado and Sanic, Django and Django REST framework (urlpatterns, routers, viewsets, permission classes), Pydantic, SQLAlchemy / Django ORM, requests / httpx, MongoDB, Redis, Kafka and RabbitMQ |
+| Java | Spring Boot / Spring MVC, JAX-RS (Jersey, CXF), SOAP services (JAX-WS), Struts 1 and 2 actions, servlets (`@WebServlet` and `web.xml`), WebSocket endpoints (`@ServerEndpoint`, `@MessageMapping`); gRPC services with their interceptors; Spring Security in Java and in XML, `@PreAuthorize`, `ContainerRequestFilter`s, servlet filters (from `web.xml`, `FilterRegistrationBean` or `ServletContext.addFilter`), `web.xml` security constraints, `@RolesAllowed`; Bean Validation; HTTP clients (RestTemplate, WebClient, Feign, Retrofit, JAX-RS and MicroProfile clients, `HttpURLConnection`, `java.net.http`, Apache HttpClient, OkHttp, Unirest); Spring Data, JPA / Hibernate, JDBC, MongoDB, Redis, Cassandra, Spring Cloud Gateway |
+| Node.js | Express, Koa, Fastify and NestJS, basic hapi and restify routes; socket.io, ws, express-ws, Fastify sockets and NestJS gateways; gRPC services (`@grpc/grpc-js`, NestJS); auth middleware, hooks, guards and JWT handling, joi / zod / express-validator, HTTP clients, MySQL / PostgreSQL / MongoDB / Redis, Kafka and RabbitMQ producers |
+| Python | Flask, FastAPI (routers, `Depends`, WebSockets), Flask-SocketIO, Flask-Sock, python-socketio, websockets, Django Channels, the WebSocket routes of Starlette, aiohttp, Tornado and Sanic, gRPC services with their interceptors, Django and Django REST framework (urlpatterns, routers, viewsets, permission classes), Pydantic, SQLAlchemy / Django ORM, requests / httpx, MongoDB, Redis, Kafka and RabbitMQ |
 | Go | net/http (Go 1.22 patterns), gin, echo, chi, gorilla/mux, fiber, httprouter; WebSockets (gorilla, coder / nhooyr, gobwas/ws, golang.org/x/net/websocket, fiber); gRPC services with their interceptors; middleware groups, binding / validate tags, database/sql, GORM, pgx, MongoDB, go-redis, Kafka and RabbitMQ |
 | C# | ASP.NET Core controllers and minimal APIs (`MapGroup`, `RequireAuthorization`), SignalR hubs, raw WebSockets (`AcceptWebSocketAsync`), gRPC services (`MapGrpcService`), JWT / Entra ID / cookie schemes, DataAnnotations and FluentValidation, HttpClient, EF Core, Dapper, MongoDB, StackExchange.Redis, Kafka, RabbitMQ and MassTransit |
 | Browser apps | React (Vite, Create React App, Next.js), React Native, Vue 2 and 3, Nuxt, Angular (Angular CLI and Nx workspaces), Svelte, SvelteKit, Solid, Preact, and apps with a bundler and no framework, mapped as Frontend services. Calls made with fetch, axios, ky and ofetch (instances and their base URLs), Angular's HttpClient and httpResource, Nuxt's useFetch, SWR, RTK Query, GraphQL clients, jQuery, XMLHttpRequest, WebSocket, RxJS webSocket, socket.io-client and EventSource, also through local wrappers. API routes of Next.js, SvelteKit (`+server.ts`, form actions) and Nuxt (`server/api`, `server/routes`) are endpoints of the app |
@@ -123,9 +123,14 @@ sending an "unauthorized" message and carrying on does not count. A check that r
 follow shows as `Unknown`. Middleware from outside the repository is judged by its name; when it is given a function from
 the repository, such as `grpc_auth.UnaryServerInterceptor(verify)`, that function is judged instead.
 
-**gRPC.** In Go and C#, each method of a registered service is an endpoint (`/package.Service/Method`). Names and request
-fields come from the `.proto` files in the repository. Interceptors count for the kind of call they handle: a unary
-interceptor does not protect a stream.
+**gRPC.** Each method of a service is an endpoint (`/package.Service/Method`), in Go, C#, Python (`grpcio`, also asyncio),
+Node.js (`@grpc/grpc-js`), NestJS (`@GrpcMethod`) and Java (grpc-java, its Spring Boot starters, Quarkus). Names and request
+fields come from the `.proto` files in the repository. Interceptors, NestJS guards and checks inside the method are followed
+for that method: an interceptor that skips it, that lets callers without a token through, or that covers only unary calls when
+the method streams does not protect it. A server that only takes client certificates counts as mTLS. When the server a service
+is added to, or its list of interceptors, cannot be followed, the login shows as `Unknown`. So do Spring Security rules for
+gRPC and, in Java, a check written inside the method. In a NestJS app that serves HTTP and gRPC, global guards do not run for
+gRPC unless `inheritAppConfig` is set, and the endpoint says so.
 
 gRPC client calls are read in Go, C#, Python, Node.js (`@grpc/grpc-js`, NestJS `ClientGrpc`) and Java (including
 `@GrpcClient` with its Spring or Quarkus configuration). The address is followed from the stub to the channel it was made
@@ -139,9 +144,8 @@ Not read yet:
 - Java: WS-Security policies in a WSDL, SOAP handler chains, CXF interceptors added in Java code, Struts validation files
   and outbound SOAP client calls;
 - Python: HTTP routes of aiohttp, Tornado and Sanic, and Starlette's plain `Route` (their WebSocket routes are read);
-  gRPC servers;
-- gRPC: servers in Java, Python and Node.js (calls to them show the service, not the method), and clients made with
-  Connect, gRPC-Web or Kotlin;
+- gRPC: servers in Kotlin and Scala, servers made with Connect or grpclib, and clients made with Connect, gRPC-Web or
+  Kotlin;
 - Node.js: path prefixes computed at run time, and login checks written inside a Fastify handler (these routes show as
   having no login). A check that queries a database or another service may show as `Unknown`, and so may the second of two
   Express routers mounted on the same path;

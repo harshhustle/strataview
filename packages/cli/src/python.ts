@@ -21,14 +21,14 @@
  */
 import path from 'node:path';
 import { declaredFor, nearest, socketAt } from './node.ts';
-import { grpcClients, looseCalls, parseProto, type GrpcClients } from './grpc.ts';
+import { grpcClients, looseCalls, parseProto, servedBy, rpcFields, DENIES, UNREAD, type GrpcClients } from './grpc.ts';
 import { Ctx, underCall, parserFor, read, walkFiles, exists, joinPath, normPath, HTTP_VERBS, type Node } from './common.ts';
 import { Stores, Reacher, emitSteps, constantFacts, unresolvedTopic, authOf, validationOf, engineOf, routePath, newSignals, SQL_RE, AUTH_NAME, type Step, type AuthSignals } from './pack.ts';
 
 const MANIFESTS = /^(requirements[\w.-]*\.txt|pyproject\.toml|Pipfile|setup\.py|setup\.cfg|manage\.py)$/;
 const FRAMEWORKS: [RegExp, string][] = [[/\bfastapi\b/i, 'fastapi'], [/\bdjango\b/i, 'django'], [/\bflask\b/i, 'flask'], [/\bstarlette\b/i, 'starlette']];
 /** Dependencies that make a folder a worker service even without a web framework. */
-const WORKER_DEPS = /\b(celery|kafka-python|confluent-kafka|aiokafka|pika|aio-pika|boto3|apscheduler|schedule|redis|rq|dramatiq|websockets|flask-socketio|python-socketio)\b/i;
+const WORKER_DEPS = /\b(celery|kafka-python|confluent-kafka|aiokafka|pika|aio-pika|boto3|apscheduler|schedule|redis|rq|dramatiq|websockets|flask-socketio|python-socketio|grpcio)\b/i;
 /** Frameworks read for their WebSocket handlers only: a service when it has one. */
 const SOCKET_DEPS = /\b(tornado|sanic|quart|aiohttp)\b/i;
 const HTTP_LIBS = /^(requests|httpx|aiohttp|urllib\.request|urllib3)$/;
@@ -772,7 +772,7 @@ export async function scanPython(ctx: Ctx, taken: Set<string>) {
     const seen = new Set<string>();
     /** `authn`: what the connection proved, for a message sent over it. */
     interface SocketOpts { event: string | null; authn?: any; any?: boolean; handshake?: boolean; proofs?: Proof[]; style?: Style; more?: PyFn[]; payload?: string[]; none?: string }
-    const addEndpoint = (o: { method: string; path: string; fn: Node | null; mod: PyMod; cls?: PyClass | null; cite: any; symbol: string; guards: string[]; anonymous?: boolean; scheme?: string | null; fastapi?: boolean; roles?: string[]; socket?: SocketOpts }) => {
+    const addEndpoint = (o: { method: string; path: string; fn: Node | null; mod: PyMod; cls?: PyClass | null; cite: any; symbol: string; guards: string[]; anonymous?: boolean; scheme?: string | null; fastapi?: boolean; roles?: string[]; socket?: SocketOpts; grpc?: { fields: any[]; proofs: Proof[]; mapped: any; cert: boolean } }) => {
       expected++;
       const full = normPath(routePath(o.path || '/'));
       const at = o.socket?.event ? `${full} ${o.socket.event}` : full;
@@ -788,10 +788,11 @@ export async function scanPython(ctx: Ctx, taken: Set<string>) {
       if (o.fn && o.socket) for (const x of [o.fn, ...(o.socket.more ?? []).map((y) => y.node)]) messageFields(x, o.socket.event, fields, o.socket.payload);
       for (const p of [...full.matchAll(/\{(\w+)\}/g)].map((x) => x[1])) if (!fields.has(`path.${p}`)) fields.set(`path.${p}`, { name: p, location: 'path', required: true });
       const ep: any = {
-        key, service: svc, protocol: o.socket ? 'WebSocket' : 'REST', method: o.method, path: at, ...(o.socket?.any ? { any_path: true } : {}), ...(o.socket?.handshake ? { handshake: true } : {}),
+        key, service: svc, protocol: o.socket ? 'WebSocket' : o.grpc ? 'gRPC' : 'REST', method: o.method, path: at, ...(o.socket?.any ? { any_path: true } : {}), ...(o.socket?.handshake ? { handshake: true } : {}),
         handler: { file: ctx.rel(o.mod.file), symbol: o.fn ? o.symbol : null, ...(o.fn ? { line_start: o.fn.startPosition.row + 1, line_end: o.fn.endPosition.row + 1 } : {}) },
         citations: [o.cite], request_schema: [...fields.values()],
       };
+      if (o.grpc) { ep.request_schema = o.grpc.fields; ep.citations.push(o.grpc.mapped); }
       Object.assign(ep, authOf(o.cite, { route: o.guards, global: [], anonymous: o.anonymous, scheme: o.scheme, signals, roles: o.roles, socket: !!o.socket }));
       ep.input_validation = validationOf(o.cite, signals.validators, ep.request_schema, !!o.socket);
       if (o.socket) {
@@ -804,6 +805,10 @@ export async function scanPython(ctx: Ctx, taken: Set<string>) {
         const roles = own.authz.rules ?? o.roles;
         Object.assign(ep, inherits ? { authn: s.authn, authz: { ...own.authz, model: s.authn.mechanism === 'None' ? 'None' : 'Unknown' } } : own);
         if (roles?.length && ep.authn.mechanism !== 'None') ep.authz = { ...ep.authz, model: 'RBAC', rules: roles };
+      }
+      if (o.grpc) {
+        Object.assign(ep, socketAuth(o.cite, o.grpc.proofs, 'No interceptor or token check found for this method'));
+        if (o.grpc.cert && ep.authn.mechanism === 'None') ep.authn = { ...ep.authn, mechanism: 'mTLS_Client_Cert', notes: 'The server only takes connections with a client certificate' };
       }
       ep.execution_steps = emitSteps(svc, key, steps, stores, out.outbound_calls);
       out.endpoints.push(ep);
@@ -1077,6 +1082,93 @@ export async function scanPython(ctx: Ctx, taken: Set<string>) {
     }
 
 
+    if (/\bgrpc/.test(deps)) grpcServers();
+    /** gRPC: add_QuotesServicer_to_server(Quotes(), server), one endpoint per method, guarded by the server's interceptors. */
+    function grpcServers() {
+      const around = (n: Node): Node => { for (let p = n.parent; p; p = p.parent) if (p.type === 'function_definition') return p; let r = n; while (r.parent) r = r.parent; return r; };
+      const every = [...mods.values()].flatMap((m) => descend(m.root, 'call').map((c) => ({ c, m, f: c.childForFieldName('function')?.text ?? '' })));
+      const servers = every.filter((x) => /^grpc(\.aio)?\.server$/.test(x.f));
+      const valueAt = (n: Node, m: PyMod): Node | null => (n.type !== 'identifier' ? n : localAssign(around(n), n.text, n) ?? (() => { const r = resolveIdent(m, n.text); return r?.kind === 'value' ? r.node : null; })());
+      const vars = (fn: Node, re: RegExp) => descend(fn, 'assignment').filter((a) => re.test(a.childForFieldName('right')?.text ?? '')).map((a) => a.childForFieldName('left')!.text).filter((x) => /^\w+$/.test(x));
+      const RPC = /\.(?:unary|stream)_(?:unary|stream)\b/;
+      /** What the general reading of a handler does not know about gRPC: how it refuses, and what lets a call on. */
+      const lang: FlowLang<PyFn> = {
+        ...flow,
+        hard: (style) => new RegExp(`${flow.hard(style).source}|set_code\\([^)]*(?:UNAUTHENTICATED|PERMISSION_DENIED)\\)[\\s\\S]*\\breturn\\b`, 'i'),
+        through: (style, h) => {
+          if (style !== 'mw') return /(?!)/;
+          // Fetching the handler does not run it: returning it does.
+          if (fnName(h.node) === 'intercept_service') return new RegExp(`\\breturn\\s+(?:await\\s+)?(?:continuation\\(|(?:${['continuation', ...vars(h.node, /\bcontinuation\(/)].join('|')})\\b)`);
+          let top = h.node;
+          for (let p: Node | null = h.node; p; p = p.parent) if (p.type === 'function_definition') top = p;
+          return new RegExp(`${flow.through(style, h).source}|\\.(?:unary|stream)_(?:unary|stream)\\(|\\b(?:${['behaviou?r', ...vars(top, RPC)].join('|')})\\(`);
+        },
+      };
+      const say = (v: Verdict, text: string): Verdict => (!v.by && !v.maybe && (!v.why || /^it reads a credential/.test(v.why)) && DENIES.test(text) ? { ...NO_VERDICT, maybe: UNREAD } : v);
+      const look = (h: PyFn, style: Style, full: string) => judge(lang, h, style, { full });
+      const intercepted = (c: PyClass, kind: string | undefined, full: string): Verdict => {
+        const at = methodOf(c, 'intercept_service') ?? methodOf(c, 'intercept');
+        if (!at) return say(NO_VERDICT, c.node.text);
+        // The method and what it uses of its class: a refusal made in __init__ and never returned refuses nobody.
+        const code = [at.node.text, ...[...new Set([...at.node.text.matchAll(/\bself\.(\w+)/g)].map((x) => x[1]))].map((x) => methodOf(c, x)?.node.text ?? (c.attrs.has(x) ? methodOf(c, '__init__')?.node.text : '') ?? '')].join('\n');
+        const h = { node: at.node, mod: modOf(at.cls), cls: c }, v = look(h, 'mw', full);
+        if (v.by || v.maybe) return v;
+        // The check may sit in the function the interceptor puts around the method.
+        for (const fn of descend(at.node, 'function_definition')) {
+          const w = look({ ...h, node: fn }, 'mw', full);
+          if (!w.by) { if (w.maybe) return w; continue; }
+          const kinds = [...new Set([...fn.text.matchAll(/\.((?:unary|stream)_(?:unary|stream))\b/g)].map((x) => x[1]))];
+          if (kinds.length && kinds.length < 4 && !(kind && kinds.includes(kind))) return { ...NO_VERDICT, ...(kind ? { why: `it only covers ${kinds.join(', ')} methods` } : { maybe: `it only covers ${kinds.join(', ')} methods` }) };
+          for (const x of descend(at.node, 'if_statement')) {
+            const cond = x.childForFieldName('condition')!, out = x.childForFieldName('consequence')!;
+            if (x.startIndex > fn.startIndex || !lang.through('mw', h).test(out.text) || /\bNone\b/.test(cond.text) || RPC.test(cond.text)) continue;
+            const on = pathTest(cond.text, full);
+            if (on === true) return { ...NO_VERDICT, why: 'the check found does not run for this path' };
+            if (on === null) return { ...NO_VERDICT, maybe: `callers are let through first when ${cond.text.replace(/\s+/g, ' ').slice(0, 80)}` };
+          }
+          return w;
+        }
+        return say(v, code);
+      };
+      /** The interceptors of a server, or what could not be followed about them. */
+      const interceptors = (n: Node | null, m: PyMod, depth = 0): { n: Node; m: PyMod }[] | null => {
+        if (!n) return [];
+        if (n.type === 'list' || n.type === 'tuple') return n.namedChildren.filter((x) => x.type !== 'comment').map((x) => ({ n: x, m }));
+        if (n.type === 'identifier' && depth < 3) {
+          const more = descend(around(n), 'call').filter((c) => c.childForFieldName('function')?.text === `${n.text}.append` && c.startIndex < n.startIndex);
+          const v = valueAt(n, m), base = v && v.id !== n.id ? interceptors(v, m, depth + 1) : null;
+          return base && !more.length ? base : null;
+        }
+        return n.type === 'none' ? [] : null;
+      };
+      for (const { c, m, f } of every) {
+        const name = /(?:^|\.)add_(\w+?)Servicer_to_server$/.exec(f)?.[1], a = posArgs(c);
+        const what = a[0] ?? kwArg(c, 'servicer'), on = a[1] ?? kwArg(c, 'server');
+        if (!name || !what) continue;
+        const fn = around(c), v = valueAt(what, m) ?? what;
+        const impl = classOfExpr(v, fn, m, null) ?? instanceClass(v, fn, m, null, 0) ?? classOfExpr(what, fn, m, null) ?? (() => { const l = [...allClasses.values()].flat().filter((x) => x.bases.some((b) => new RegExp(`(^|\\.)${name}Servicer$`).test(b))); return l.length === 1 ? l[0] : null; })();
+        const names = new Map<string, { node: Node; cls: PyClass }>();
+        for (let k = impl, d = 0; k && d < 5; k = k.bases.map((b) => classByName(modOf(k!), b)).find((x) => x && x !== k) ?? null, d++) for (const [n, node] of k.methods) if (!names.has(n)) names.set(n, { node, cls: k });
+        const def = servedBy(ctx, name, [...names.keys()], m.file);
+        const found = [...names].filter(([n, x]) => (def.methods.size ? def.methods.has(n) : /^[A-Z]/.test(n) && paramsOf(x.node).length === 2));
+        // A health check or reflection service from the library is no gap.
+        if (found.length || !/^(Health|ServerReflection)$/.test(name)) expected += def.methods.size ? Math.max(0, def.methods.size - found.length) : found.length ? 0 : 1;
+        const made = on ? valueAt(on, m) : null, srv = servers.find((x) => x.c.id === made?.id) ?? (servers.length === 1 ? servers[0] : null);
+        const list = srv ? interceptors(kwArg(srv.c, 'interceptors'), srv.m) : null;
+        const ports = srv ? every.filter((x) => x.m === srv.m && /\.add_(in)?secure_port$/.test(x.f)) : [];
+        const cert = ports.length > 0 && ports.every((x) => /\.add_secure_port$/.test(x.f)) && every.some((x) => x.m === srv!.m && /(^|\.)ssl_server_credentials$/.test(x.f) && (kwArg(x.c, 'require_client_auth') ?? posArgs(x.c)[2])?.text === 'True');
+        for (const [n, x] of found) {
+          const full = `/${def.full}/${n}`, mod = modOf(x.cls), h = { node: x.node, mod, cls: impl };
+          const proofs = !list ? [{ v: { ...NO_VERDICT, maybe: srv ? 'its interceptors could not be followed' : 'the grpc.server() this service is added to was not found' }, unseen: true, name: 'grpc.server' }]
+            : list.map((i): Proof => {
+              const e = i.n.type === 'identifier' ? valueAt(i.n, i.m) ?? i.n : i.n, k = classOfExpr(e, around(i.n), i.m, null) ?? instanceClass(e, around(i.n), i.m, null, 0), label = (e.type === 'call' ? e.childForFieldName('function')!.text : e.text).slice(0, 80);
+              return { v: k ? intercepted(k, def.methods.get(n)?.kind, full) : e.type === 'call' ? namedGuard(label, e.text) : { ...NO_VERDICT, maybe: 'this interceptor could not be followed' }, unseen: !k && e.type !== 'call', name: k?.name ?? label, note: 'gRPC interceptor' };
+            });
+          proofs.push(...decoProofs(x.node, mod, null, full).map((p) => ({ ...p, note: 'Decorator on the method' })));
+          addEndpoint({ method: 'POST', path: full, fn: x.node, mod, cls: impl, cite: ctx.cite(mod.file, x.node), symbol: `${impl!.name}.${n}`, guards: [], grpc: { fields: rpcFields(def, n), proofs: [...proofs, { v: say(look(h, 'fn', full), x.node.text), note: 'Checked inside the method' } as Proof], mapped: ctx.cite(m.file, c), cert } });
+        }
+      }
+    }
     // Flask / FastAPI decorators
     for (const m of mods.values())
       for (const fn of descend(m.root, 'function_definition'))
@@ -1431,6 +1523,7 @@ export async function scanPython(ctx: Ctx, taken: Set<string>) {
       continue;
     }
     if (info.fw === 'worker' && !WORKER_DEPS.test(info.deps)) service.framework = because;
+    if (info.fw === 'worker' && out.endpoints.some((e) => e.service === svc && e.protocol === 'gRPC')) service.framework = 'gRPC';
     service.coverage = { expected_endpoints: expected, extracted_endpoints: seen.size, estimated: false };
     out.outbound_calls.push(...looseCalls(svc, grpcOut().rest()));
     out.datastores.push(...stores.list());
@@ -1868,7 +1961,7 @@ const CARRIES = /^_?(print\w*|str|string|bool|bytes?|len|int|loads?|dumps?|json\
 /** What a branch that turns the caller away may still call. */
 const QUIET = /^_?(close|send|write|log|print|err|warn|info|debug|abort|json|string|status|text|header|set|response|respond|http|unauthor|forbid|challenge|redirect|url_for|s?printf|format|new|make|\w*exception|\w*error|disconnect|render|end|finish|flash|get_?bytes|encode|dumps|str$|deny|problem|complete|custom)/i;
 const BENIGN = /^\W*(await\s+)?[\w.()]*(IsWebSocketRequest|IsWebSocketUpgrade|is_websocket|can_prepare\([^)]*\)(\.ok)?)[\w()]*\W*$|\[["']type["']\]|\.Method\s*[!=]=|request\.method/i;
-const PATHS = /\b(request\.(rel_url\.|url\.)?path|scope\[["']path["']\]|URL\.Path|Request\.Path(\.Value)?|c\.Path\(\)|FullPath\(\)|info\.FullMethod|context\.Method\b)/;
+const PATHS = /\b(request\.(rel_url\.|url\.)?path|scope\[["']path["']\]|URL\.Path|Request\.Path(\.Value)?|c\.Path\(\)|FullPath\(\)|info\.FullMethod|context\.Method\b|\w*details\.method\b|method_name\b)/;
 /** Whether a condition on the request path holds for `full`; null when it is about something else or cannot be read. */
 export function pathTest(cond: string, full?: string): boolean | null {
   // path == "/a" || path == "/b"
@@ -2150,7 +2243,7 @@ export function judge<H>(L: FlowLang<H>, h: H, style: Style, o: { full?: string;
 }
 
 /** One thing that ran before or while the socket opened. `name`: the middleware, dependency or attribute, when it is not the handler. */
-export interface Proof { v: Verdict; name?: string; note?: string; roles?: string[] }
+export interface Proof { v: Verdict; /** Nothing was found: only that there may be a check. */ unseen?: boolean; name?: string; note?: string; roles?: string[] }
 /** Code outside the repository: its name is all there is to go by. */
 const EXT_GUARD = /auth|jwt|bearer|login|logged|verif|protect|permission|secur|api_?key|token_?required|require|current_?user|current_?active/i;
 export function namedGuard(name: string, call = name): Verdict {
@@ -2172,7 +2265,7 @@ export function socketAuth(cite: any, proofs: Proof[], none: string, userScheme 
   }
   const say = (p: Proof, x: string) => `${p.name ? `${p.name}: ` : 'Connection handler: '}${x}`;
   const maybe = proofs.filter((p) => p.v.maybe);
-  if (maybe.length) return { authn: { mechanism: 'Unknown', notes: `A check was found, but it cannot be relied on from the code alone. ${maybe.map((p) => say(p, p.v.maybe)).join('. ')}.`, ...base }, authz: { model: 'Unknown', source: 'parser' } };
+  if (maybe.length) return { authn: { mechanism: 'Unknown', notes: `${maybe.every((p) => p.unseen) ? 'It could not be told whether a check runs' : 'A check was found, but it cannot be relied on from the code alone'}. ${maybe.map((p) => say(p, p.v.maybe)).join('. ')}.`, ...base }, authz: { model: 'Unknown', source: 'parser' } };
   const why = [...new Set(proofs.filter((p) => p.v.why).map((p) => say(p, p.v.why)))];
   return { authn: { mechanism: 'None', notes: `${none}${why.length ? `. ${why.join('. ')}` : ''}`, ...base }, authz: { model: 'None', ownership_check: 'Unknown', source: 'parser' } };
 }

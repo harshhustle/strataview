@@ -235,7 +235,7 @@ export async function reportSkipped(ctx: Ctx, bundle: any, o: { ignore: string[]
   const epCount = new Map<string, number>();
   for (const e of bundle.endpoints) {
     epCount.set(e.service, (epCount.get(e.service) ?? 0) + 1);
-    for (const f of new Set([e.handler?.file, e.citations?.[0]?.file_path])) if (f) extracted.set(f, `${extracted.get(f) ?? ''} ${e.protocol ?? 'REST'}`);
+    for (const f of new Set([e.handler?.file, ...(e.citations ?? []).slice(0, e.protocol === 'gRPC' ? 2 : 1).map((c: any) => c?.file_path)])) if (f) extracted.set(f, `${extracted.get(f) ?? ''} ${e.protocol ?? 'REST'}`);
   }
   const rows = new Map<string, UnsupportedRow>();
   const languages: Record<string, number> = {};
@@ -338,7 +338,7 @@ export function reportFacts(report: ScanReport, f: NonNullable<ScanReport['facts
 export interface Considered { path: string; service: string | null; framework: string | null; reason: string }
 
 const PKG_HANDLED = /^(express|koa|@koa\/router|koa-router|fastify|restify|hapi|@hapi\/hapi|@nestjs\/core)$/;
-const PKG_WORKER = /^(kafkajs|amqplib|amqp-connection-manager|sqs-consumer|@aws-sdk\/client-sqs|node-cron|node-schedule|cron|bullmq|bull|@nestjs\/(microservices|schedule))$/;
+const PKG_WORKER = /^(kafkajs|amqplib|amqp-connection-manager|sqs-consumer|@aws-sdk\/client-sqs|node-cron|node-schedule|cron|bullmq|bull|@nestjs\/(microservices|schedule)|@grpc\/grpc-js|grpc)$/;
 const BUILD_FILE = /^(package\.json|pom\.xml|build\.gradle(\.kts)?|go\.mod|.+\.csproj|requirements[\w.-]*\.txt|pyproject\.toml|Pipfile|setup\.py|setup\.cfg|manage\.py|Cargo\.toml|composer\.json|Gemfile|build\.sbt|mix\.exs)$/;
 
 /** Why a build file did not make its folder a service. */
@@ -360,7 +360,7 @@ function passedOver(ctx: Ctx, f: string): string {
       return 'package.json is not valid JSON';
     }
     const deps = Object.keys({ ...pkg?.dependencies, ...pkg?.devDependencies });
-    const other = deps.filter((d) => /^(hono|@apollo\/server|apollo-server|@grpc\/grpc-js|@feathersjs\/feathers|@loopback\/rest|@adonisjs\/core)$/.test(d));
+    const other = deps.filter((d) => /^(hono|@apollo\/server|apollo-server|@feathersjs\/feathers|@loopback\/rest|@adonisjs\/core)$/.test(d));
     if (other.length) return `package.json depends on ${other.join(', ')}, which no pack handles`;
     const worker = deps.filter((d) => PKG_WORKER.test(d));
     if (worker.length) return `package.json depends on ${worker.join(', ')}, but no consumer or scheduled job was found`;

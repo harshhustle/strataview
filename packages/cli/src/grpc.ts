@@ -18,7 +18,8 @@ export type GrpcLang = 'go' | 'csharp' | 'python' | 'node' | 'java';
 
 // ---------------------------------------------------------------- service definitions
 
-export interface RpcDef { request: string | null; streams: boolean }
+/** `kind`: what streams, as Python names it: unary_unary, stream_unary, ... Unknown from generated code. */
+export interface RpcDef { request: string | null; streams: boolean; kind?: string }
 export interface ServiceDef { name: string; full: string; file: string; methods: Map<string, RpcDef>; fields: Map<string, string[]> }
 
 /** Comments removed, strings kept: an option may hold a URL. */
@@ -46,7 +47,7 @@ export function parseProto(file: string, source: string): { services: ServiceDef
   for (const b of protoBlocks(t, 'message')) fields.set(b.name, [...b.body.matchAll(/(?:^|[;{}\n])\s*(?:repeated\s+|optional\s+|required\s+)?(?:map\s*<[^>]*>|[\w.]+)\s+(\w+)\s*=\s*\d+/g)].map((x) => x[1]));
   const services = protoBlocks(t, 'service').map((b) => ({
     name: b.name, full: `${pkg ? `${pkg}.` : ''}${b.name}`, file, fields,
-    methods: new Map([...b.body.matchAll(/\brpc\s+(\w+)\s*\(\s*(stream\s+)?([\w.]+)\s*\)\s*returns\s*\(\s*(stream\s+)?/g)].map((r): [string, RpcDef] => [r[1], { request: r[3].split('.').pop()!, streams: !!(r[2] || r[4]) }])),
+    methods: new Map([...b.body.matchAll(/\brpc\s+(\w+)\s*\(\s*(stream\s+)?([\w.]+)\s*\)\s*returns\s*\(\s*(stream\s+)?/g)].map((r): [string, RpcDef] => [r[1], { request: r[3].split('.').pop()!, streams: !!(r[2] || r[4]), kind: `${r[2] ? 'stream' : 'unary'}_${r[4] ? 'stream' : 'unary'}` }])),
   }));
   return { services, fields };
 }
@@ -85,6 +86,22 @@ function definitions(ctx: Ctx): Map<string, ServiceDef[]> {
   indexes.set(ctx, by);
   return by;
 }
+/** The service a server implements: of several with one name, the one with most of its methods, then the nearest file. */
+export function servedBy(ctx: Ctx, name: string, methods: string[], file: string): ServiceDef {
+  const same = (a: string) => a.replace(/_/g, '').toLowerCase(), have = new Set(methods.map(same));
+  const fit = (d: ServiceDef) => [...d.methods.keys()].filter((m) => have.has(same(m))).length;
+  const l = [...(definitions(ctx).get(name) ?? [])].sort((a, b) => fit(b) - fit(a) || Number(b.file.endsWith('.proto')) - Number(a.file.endsWith('.proto')) || shared(b.file, file) - shared(a.file, file));
+  return l[0] ?? { name, full: name === 'Health' ? 'grpc.health.v1.Health' : name, file, methods: new Map(), fields: new Map() };
+}
+/** Whether the repository defines a gRPC service of this name. */
+export const isService = (ctx: Ctx, name: string): boolean => definitions(ctx).has(name);
+/** The name a method has in the .proto file: generated code may spell getQuote what is GetQuote there. */
+export const rpcName = (d: ServiceDef, m: string): string | null => [...d.methods.keys()].find((k) => k === m) ?? [...d.methods.keys()].find((k) => k.replace(/_/g, '').toLowerCase() === m.replace(/_/g, '').toLowerCase()) ?? null;
+export const rpcFields = (d: ServiceDef, m: string) => (d.fields.get(d.methods.get(m)?.request ?? '') ?? []).map((name) => ({ name, location: 'body' }));
+/** Code that answers UNAUTHENTICATED somewhere checks something, even when the check could not be followed. */
+export const DENIES = /\bUNAUTHENTICATED\b|\bPERMISSION_DENIED\b/;
+export const UNREAD = 'it can answer UNAUTHENTICATED or PERMISSION_DENIED, on a condition that could not be followed';
+
 const shared = (a: string, b: string) => { const x = a.split(/[\\/]/), y = b.split(/[\\/]/); let i = 0; while (i < x.length && x[i] === y[i]) i++; return i; };
 
 // ---------------------------------------------------------------- code, by name

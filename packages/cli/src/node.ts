@@ -25,7 +25,7 @@ import { Ctx, callKeys, underCall, conditionField, parserFor, read, walkFiles, e
 import type { Fact } from './infra.ts';
 import type { Reach } from '@strataview/schema';
 import { appKind, browserFiles, holdsBrowserCode } from './frontend-detect.ts';
-import { grpcClients, looseCalls, type GrpcClients } from './grpc.ts';
+import { grpcClients, looseCalls, servedBy, isService, rpcName, rpcFields, DENIES, UNREAD, type GrpcClients } from './grpc.ts';
 
 const FRAMEWORKS = ['express', 'koa', '@koa/router', 'koa-router', 'fastify', 'restify', 'hapi', '@hapi/hapi', '@nestjs/core'];
 const VERBS = new Set(['get', 'post', 'put', 'delete', 'patch', 'del', 'all']);
@@ -34,7 +34,7 @@ const HTTP_LIBS = new Set(['request', 'axios', 'got', 'superagent', 'needle', 'n
 const AUTH_MW = /auth|jwt|token|passport|login|ensure|require(User|Login|Auth)|verify|session|guard|protect|isLogged|checkUser/i;
 const VALID_MW = /valid|celebrate|schema|sanitiz|check\(|body\(/i;
 /** Dependencies that make a package a worker even without a web framework. */
-const WORKER_DEPS = ['socket.io', 'ws', '@nestjs/websockets', 'kafkajs', 'amqplib', 'amqp-connection-manager', 'sqs-consumer', '@aws-sdk/client-sqs', 'node-cron', 'node-schedule', 'cron', 'bullmq', 'bull', '@nestjs/microservices', '@nestjs/schedule'];
+const WORKER_DEPS = ['socket.io', 'ws', '@nestjs/websockets', 'kafkajs', 'amqplib', 'amqp-connection-manager', 'sqs-consumer', '@aws-sdk/client-sqs', 'node-cron', 'node-schedule', 'cron', 'bullmq', 'bull', '@nestjs/microservices', '@nestjs/schedule', '@grpc/grpc-js', 'grpc'];
 const FN_NODE = new Set(['function_declaration', 'function_expression', 'function', 'arrow_function', 'method_definition', 'generator_function_declaration']);
 /** Events socket.io raises itself: handled as part of the connection, not as messages a client can send. */
 const SOCKET_LIFECYCLE = /^(connect|connection|disconnect|disconnecting|error|connect_error|close|open|ping|pong|newListener|removeListener)$/;
@@ -87,9 +87,9 @@ interface Chain { prefix: string; items: Item[]; /** Not traced to an app. */ lo
 interface Verdict { v: 'yes' | 'no' | 'unsure'; name: string; text: string; why: string; cite: Citation | null; /** It writes req.user from something nobody checked. */ forges?: boolean; /** It goes by the req.user an earlier step wrote. */ trusts?: boolean }
 interface Found { r: Reg; full: string; handler: FnRef | null; verdicts: Verdict[]; req: Req }
 interface Deco { name: string; n: Node; env: Env; made: Node | null; outside: boolean }
-interface NestRoute { m: Mod; md: Node; at: Node; method: string; full: string; verdicts: Verdict[]; symbol: string; pipes: boolean; req: Req }
+interface NestRoute { m: Mod; md: Node; at: Node; method: string; full: string; verdicts: Verdict[]; symbol: string; pipes: boolean; req: Req; rpc?: { fields: any[] } }
 /** The request a middleware is judged for. `rel`: the path as its router sees it. `target`: a handler it wraps. */
-interface Req { full: string; rel: string; method: string; mode: 'express' | 'koa' | 'fastify' | 'hapi' | 'nest'; meta?: (key: Node, env: Env) => Val | null; target?: FnRef; user?: boolean;
+interface Req { full: string; rel: string; method: string; mode: 'express' | 'koa' | 'fastify' | 'hapi' | 'nest' | /** A gRPC interceptor (method, call), or a handler (call, callback). */ 'grpc'; meta?: (key: Node, env: Env) => Val | null; target?: FnRef; user?: boolean;
   /** The caller sends a credential, but a made-up one. */ bad?: boolean;
   /** The function is the route's handler: what counts is whether it answers. */ handler?: boolean;
   /** It belongs to the route, so next('route') skips the handler. */ own?: boolean;
@@ -715,20 +715,21 @@ export async function scanNode(ctx: Ctx, javaDirs: Set<string>, next?: { dir: st
       }
     }
     /** One HTTP route, walked into its handler. */
-    const addRest = (m: Mod, at: Node, method: string, full: string, symbol: string, handlerNode: FnRef | null, middleware: string[], before: any = null, more: { verdicts: Verdict[]; schema?: string; md?: Node; req?: Req } | null = null) => {
+    const addRest = (m: Mod, at: Node, method: string, full: string, symbol: string, handlerNode: FnRef | null, middleware: string[], before: any = null, more: { verdicts: Verdict[]; schema?: string; md?: Node; req?: Req; /** A gRPC method: its request fields come from the .proto file, its checks from `verdicts` alone. */ rpc?: { fields: any[]; cites?: Citation[] } } | null = null) => {
       expected++;
       const key = `${svc}|${method}|${full}`;
       if (seen.has(key)) return;
       seen.add(key);
       const cite = ctx.cite(m.file, at);
-      const ep: any = { key, service: svc, protocol: 'REST', method, path: full, handler: { file: ctx.rel(m.file), symbol: more?.md || handlerNode?.mod.functions.size ? symbol : null }, citations: [cite] };
+      const ep: any = { key, service: svc, protocol: more?.rpc ? 'gRPC' : 'REST', method, path: full, handler: { file: ctx.rel(m.file), symbol: more?.md || handlerNode?.mod.functions.size ? symbol : null }, citations: [cite, ...(more?.rpc?.cites ?? [])] };
       if (handlerNode && handlerNode.mod.file === m.file) Object.assign(ep.handler, { line_start: handlerNode.node.startPosition.row + 1, line_end: handlerNode.node.endPosition.row + 1 });
       const fields = new Map<string, any>();
       const signals = { session: false, cookie: false, authHeader: false, jwtVerify: false, validators: new Set<string>() };
       const steps: any[] = [];
       const reqParam = more?.md ? paramNames(more.md)[paramNodes(more.md).findIndex((p) => /@Req(uest)?\(/.test(p.text))] ?? '' : undefined;
       if (handlerNode) walkHandler(handlerNode.node, handlerNode.mod, key, steps, fields, signals, new Set(), 0, reqParam);
-      if (more?.md && nestFields(more.md, m, fields) && more.schema) signals.validators.add(more.schema);
+      if (more?.rpc) { fields.clear(); for (const f of more.rpc.fields) fields.set(f.name, f); }
+      else if (more?.md && nestFields(more.md, m, fields) && more.schema) signals.validators.add(more.schema);
       else if (more?.schema && !more.md) signals.validators.add(more.schema);
       for (const p of [...full.matchAll(/\{(\w+)\}/g)].map((x) => x[1])) if (!fields.has(`path.${p}`)) fields.set(`path.${p}`, { name: p, location: 'path', required: true });
       ep.request_schema = [...fields.values()];
@@ -739,8 +740,8 @@ export async function scanNode(ctx: Ctx, javaDirs: Set<string>, next?: { dir: st
       const mwAuth = uniq(holds.map((x) => x.name));
       const cites = (xs: Verdict[]) => [cite, ...xs.flatMap((x) => (x.cite && x.cite.line_start !== cite.line_start ? [x.cite] : []))].slice(0, 4);
       // A token or session read in the handler counts when the code turns strangers away.
-      const reads = signals.jwtVerify || signals.authHeader || signals.session || signals.cookie;
-      const inside = handlerNode && (reads || /\b(req|request|state|locals)\??\.(user|auth|account)\b/.test(handlerNode.node.text)) ? bodyCheck(handlerNode) : null;
+      const reads = !more?.rpc && (signals.jwtVerify || signals.authHeader || signals.session || signals.cookie);
+      const inside = handlerNode && !more?.rpc && (reads || /\b(req|request|state|locals)\??\.(user|auth|account)\b/.test(handlerNode.node.text)) ? bodyCheck(handlerNode) : null;
       const forged = inside?.by === 'session' && !/\bsession\??\.\w+/.test(inside.text) ? found.find((x) => x.forges) : null;
       if (forged && inside!.ok) { inside!.ok = false; unsure.push({ ...forged, why: `the handler trusts the user that ${forged.name} sets, and nothing was found that checks the credential it comes from` }); }
       else if (inside?.ok && !reads) { inside.ok = false; unsure.push({ v: 'unsure', name: symbol, text: '', why: 'the handler turns callers away by the user an earlier step sets, and whether every anonymous caller is refused could not be read', cite: null }); }
@@ -752,12 +753,12 @@ export async function scanNode(ctx: Ctx, javaDirs: Set<string>, next?: { dir: st
         if (all === 'maybe') unsure.push({ v: 'unsure', name: symbol, text: '', why: 'the handler refuses some callers without credentials, and whether it refuses all of them could not be read', cite: null });
       }
       const names = mwAuth.join(), texts = holds.map((x) => x.text).join('\n');
-      if (holds.length) ep.authn = { mechanism: signals.jwtVerify || /jwt|token|bearer/i.test(names) ? 'JWT_Custom' : /session|login/i.test(names) ? 'Session_Cookie' : /\bjwt|jsonwebtoken|\bjose\b/i.test(texts) ? 'JWT_Custom' : /\bsession\b|isAuthenticated|\bcookies?\b/i.test(texts) ? 'Session_Cookie' : 'Custom_Middleware', issuer_or_verifier: mwAuth.join(', ').slice(0, 300), ...(more?.req?.leaks?.size ? { notes: `Anyone gets through with the path ${[...more.req.leaks].slice(0, 5).join(', ')}: it is let through for every method, and this route takes it as well.` } : {}), source: 'parser', citations: cites(holds) };
+      if (holds.length) ep.authn = { mechanism: more?.rpc && names === 'client certificate' ? 'mTLS_Client_Cert' : signals.jwtVerify || /jwt|token|bearer/i.test(names) ? 'JWT_Custom' : /session|login/i.test(names) ? 'Session_Cookie' : /\bjwt|jsonwebtoken|\bjose\b/i.test(texts) ? 'JWT_Custom' : /\bsession\b|isAuthenticated|\bcookies?\b/i.test(texts) ? 'Session_Cookie' : 'Custom_Middleware', issuer_or_verifier: mwAuth.join(', ').slice(0, 300), ...(more?.req?.leaks?.size ? { notes: `Anyone gets through with the path ${[...more.req.leaks].slice(0, 5).join(', ')}: it is let through for every method, and this route takes it as well.` } : {}), source: 'parser', citations: cites(holds) };
       else if (inside?.ok && (signals.jwtVerify || signals.authHeader)) ep.authn = { mechanism: signals.jwtVerify ? 'JWT_Custom' : 'Bearer_Header_Custom', notes: 'Token read inside the handler (no middleware)', source: 'parser', citations: [cite] };
       else if (inside?.ok) ep.authn = { mechanism: 'Session_Cookie', notes: `Handler reads ${signals.session ? 'req.session' : 'cookies'} for identity; enforcement is not a middleware, check whether anonymous requests are rejected`, source: 'parser', citations: [cite] };
       else if (unsure.length) ep.authn = { mechanism: 'Unknown', notes: `Not known to be protected: ${uniq(unsure.map((x) => x.why)).join('; ')}.`, source: 'parser', citations: cites(unsure) };
       else if (reads) ep.authn = { mechanism: 'Unknown', notes: `The handler reads ${signals.jwtVerify || signals.authHeader ? 'a token' : signals.session ? 'req.session' : 'an identity cookie'}, but no check that turns anonymous callers away was found, in it or in middleware`, source: 'parser', citations: [cite] };
-      else ep.authn = { mechanism: 'None', notes: uniq(found.map((x) => x.why).filter(Boolean)).filter((x, i, all) => !x.endsWith(LOADS) || i === all.findIndex((y) => y.endsWith(LOADS))).map((x) => `${x}.`).join(' ') || 'No auth middleware, session or token handling detected for this route', source: 'parser', citations: cites(found.filter((x) => x.why)) };
+      else ep.authn = { mechanism: 'None', notes: uniq(found.map((x) => x.why).filter(Boolean)).filter((x, i, all) => !x.endsWith(LOADS) || i === all.findIndex((y) => y.endsWith(LOADS))).map((x) => `${x}.`).join(' ') || (more?.rpc ? 'No interceptor, guard or token check found for this method' : 'No auth middleware, session or token handling detected for this route'), source: 'parser', citations: cites(found.filter((x) => x.why)) };
       if (before && ep.authn.mechanism === 'None') ep.authn = before;
       ep.authz = { model: mwAuth.some((x) => /role|admin|permission|scope/i.test(x)) ? 'RBAC' : ep.authn.mechanism === 'None' ? 'None' : 'Unknown', rules: mwAuth.length ? mwAuth : undefined, ownership_check: 'Unknown', source: 'parser' };
       const hasBody = [...fields.values()].some((f) => f.location === 'body');
@@ -797,6 +798,63 @@ export async function scanNode(ctx: Ctx, javaDirs: Set<string>, next?: { dir: st
       const methods = [...new Set([...m.root.text.matchAll(/\.method\s*[!=]==?\s*['"]([A-Z]+)['"]|case\s+['"](GET|POST|PUT|PATCH|DELETE)['"]/g)].map((a) => a[1] ?? a[2]))];
       for (const v of methods.length ? methods : ['ANY']) addRest(m, x.at, v, full, `${v} ${full}`, x.h, x.mw, edge?.(full));
     }
+    const grpcDep = !!graph && ('@grpc/grpc-js' in deps || 'grpc' in deps);
+    /** grpc-js: server.addService(proto.Quotes.service, { getQuote }), one endpoint per method. */
+    function grpcServers(m: Mod) {
+      const g = graph!, news = grpcDep ? [...mods.values()].flatMap((x) => descend(x.root, 'new_expression').filter((n) => /(^|\.)Server$/.test(n.childForFieldName('constructor')?.text ?? '') && (/grpc/i.test(n.childForFieldName('constructor')!.text) || /grpc/.test(x.requires.get('Server') ?? ''))).map((n) => ({ n, m: x }))) : [];
+      for (const call of calls(m.root)) {
+        const fn = call.childForFieldName('function'), a = argsOf(call);
+        if (fn?.type !== 'member_expression' || fn.childForFieldName('property')!.text !== 'addService' || a.length !== 2) continue;
+        const env = g.moduleEnv(m), decl = (n: Node): Node => (n.type === 'identifier' ? lastDecl(m, n.text, n) ?? n : n);
+        // proto.shop.v1.Quotes.service, or the generated QuotesService
+        const of = (/^(.*?)(?:\.service|\[['"]service['"]\])?$/s.exec(decl(a[0]).text)?.[1] ?? '').split('.').pop()!.replace(/\W/g, '');
+        const name = !isService(ctx, of) && /.Service$/.test(of) ? of.slice(0, -7) : of;
+        if (!name) { expected++; continue; }
+        const seenVal = g.peek(a[1], env), impl = seenVal.t === 'expr' && decl(a[1]) !== a[1] ? g.peek(decl(a[1]), env) : seenVal;
+        const own = new Map<string, { val: Val; n: Node; mod: Mod }>();
+        if (impl.t === 'obj') {
+          for (const [k, v] of impl.props) {
+            const at = impl.n && !impl.cls ? impl.n.namedChildren.find((x) => (x.childForFieldName('key') ?? x.childForFieldName('name') ?? x).text.replace(/['"]/g, '') === k) : null;
+            const file = at ? [...mods.values()].find((x) => x.root.id === rootOf(at).id) : null;
+            own.set(k, { val: v, n: at?.childForFieldName('value') ?? at ?? (v.t === 'fn' ? v.ref.node : a[1]), mod: file ?? (v.t === 'fn' ? v.ref.mod : m) });
+          }
+          for (let c: Val | null = impl.cls ?? null, d = 0; c?.t === 'class' && d < 6; c = g.parentOf(c), d++)
+            for (const x of c.node.childForFieldName('body')?.namedChildren ?? []) {
+              const k = x.type === 'method_definition' ? x.childForFieldName('name')!.text : 'constructor', v = own.has(k) ? null : g.get(impl, k);
+              if (k !== 'constructor' && v?.t === 'fn') own.set(k, { val: v, n: x, mod: v.ref.mod });
+            }
+        }
+        const def = servedBy(ctx, name, [...own.keys()], m.file);
+        const found = [...own].flatMap(([k, x]) => { const n = def.methods.size ? rpcName(def, k) : k[0].toUpperCase() + k.slice(1); return n && (def.methods.size || x.val.t === 'fn') ? [{ n, val: x.val, at: x.n, mod: x.mod }] : []; });
+        expected += def.methods.size ? Math.max(0, def.methods.size - found.length) : found.length ? 0 : 1;
+        // The server it is added to, and the interceptors that one was made with.
+        const obj = fn.childForFieldName('object')!, mine = decl(obj), srv = news.find((x) => x.n.id === mine.id) ?? (news.length === 1 ? news[0] : null);
+        const opts = srv?.n.childForFieldName('arguments')?.namedChildren.filter((x) => x.type !== 'comment')[0] ?? null;
+        const o = opts && srv ? g.peek(opts, g.moduleEnv(srv.m)) : null, list = o?.t === 'obj' ? g.get(o, 'interceptors') : null;
+        const lost = (why: string): Verdict => ({ v: 'unsure', name: 'grpc.Server', text: '', why, cite: srv ? ctx.cite(srv.m.file, srv.n) : null });
+        const cert = srv && descend(srv.m.root, 'call_expression').filter((x) => /ServerCredentials\.create/.test(x.childForFieldName('function')!.text));
+        for (const { n, val, at, mod } of found) {
+          const full = `/${def.full}/${n}`, req: Req = { full, rel: full, method: 'POST', mode: 'grpc', given: new Map() }, mw: Mw = { val, n: at, mod };
+          const verdicts: Verdict[] = !srv ? [lost('the grpc.Server this service is added to was not found')] : opts && o?.t !== 'obj' ? [lost('the options of the server could not be followed, and may hold an interceptor')]
+            : list && (list.t !== 'arr' || list.open) ? [lost('the interceptors of the server could not be followed')] : list?.t === 'arr' ? list.items.map((v, i) => judge({ val: v, n: list.ns?.[i] ?? opts!, mod: srv.m }, req)) : [];
+          const h = handlerOf(mw);
+          if (h?.wrapped) verdicts.push(val.t === 'fn' ? judgeFn(mw, val, { ...req, target: h.ref }, at.type === 'call_expression' ? at.childForFieldName('function')!.text : label(mw), (v, why = '', text = '') => ({ v, name: at.type === 'call_expression' ? at.childForFieldName('function')!.text : label(mw), text, why, cite: ctx.cite(mod.file, at) })) : judge(mw, req));
+          if (h) verdicts.push(...ownCheck(h.ref, req, n));
+          if (cert?.length && cert.every((c) => /createSsl$/.test(c.childForFieldName('function')!.text) && argsOf(c)[2]?.text === 'true')) verdicts.push({ v: 'yes', name: 'client certificate', text: 'mtls', why: '', cite: ctx.cite(srv!.m.file, cert[0]) });
+          addRest(mod, h?.ref.mod === mod ? h.ref.node : at, 'POST', full, h ? fnName(h.ref.node) ?? n : n, h?.ref ?? null, [], null, { verdicts, req, rpc: { fields: rpcFields(def, n), cites: [ctx.cite(m.file, call)] } });
+        }
+      }
+    }
+    /** A gRPC method that reads the call's metadata and answers by itself. */
+    function ownCheck(h: FnRef, req: Req, name: string): Verdict[] {
+      const c = bodyCheck(h), text = c.text, say = (v: Verdict['v'], why: string): Verdict[] => [{ v, name, text, why, cite: ctx.cite(h.mod.file, h.node) }];
+      if (!/\bmetadata\b|getAuthContext|getPeer/i.test(text)) return DENIES.test(text) ? say('unsure', UNREAD) : [];
+      const f: FnVal = { t: 'fn', ref: h, env: h.env ?? graph!.moduleEnv(h.mod) }, none = anonymous(f, { ...req, handler: true });
+      const bad = none.end === 'open' ? none : anonymous(f, { ...req, handler: true, bad: true });
+      if ((c.knows || none.proof || bad.proof) && none.end === 'closed' && bad.end === 'closed') return say('yes', '');
+      if (none.end === 'open') return c.knows || DENIES.test(text) ? say('no', 'the method answers callers that send no credential') : [];
+      return c.knows || DENIES.test(text) || /authorization|token|api[-_]?key/i.test(text) ? say(bad.end === 'open' ? 'no' : 'unsure', bad.end === 'open' ? 'the method answers whatever the credential says' : 'the method reads a credential, and whether it refuses every caller without a valid one could not be read') : [];
+    }
     const edge = next ? edgeCheck(dir) : null;
     const plainRoutes = graph ? httpRoutes(graph) : [];
     const nestOnes = graph && ('@nestjs/common' in deps || '@nestjs/core' in deps) ? nestRoutes() : [];
@@ -820,7 +878,8 @@ export async function scanNode(ctx: Ctx, javaDirs: Set<string>, next?: { dir: st
         const own = x.r.mws.map((y) => (FN_NODE.has(y.n.type) ? 'inline middleware' : y.n.text.slice(0, 80)));
         addRest(m, x.r.n, x.r.method, x.full, x.r.label, x.handler, own, null, { verdicts: x.verdicts, schema: x.r.schema ? 'fastify schema' : undefined, req: x.req });
       }
-      for (const x of nestOnes.filter((y) => y.m === m)) addRest(m, x.at, x.method, x.full, x.symbol, { node: x.md, mod: m }, [], null, { verdicts: x.verdicts, md: x.md, req: x.req, schema: x.pipes || nestPipes ? 'class-validator' : undefined });
+      for (const x of nestOnes.filter((y) => y.m === m)) addRest(m, x.at, x.method, x.full, x.symbol, { node: x.md, mod: m }, [], null, { verdicts: x.verdicts, md: x.md, req: x.req, schema: x.pipes || nestPipes ? 'class-validator' : undefined, rpc: x.rpc });
+      if (grpcDep) grpcServers(m);
       triggeredEntries(m);
       socketClients(m);
       if (next) nextRoutes(m);
@@ -832,6 +891,7 @@ export async function scanNode(ctx: Ctx, javaDirs: Set<string>, next?: { dir: st
       out.stats.node_services--;
       continue;
     }
+    if (!known && !decl?.framework && out.endpoints.some((e) => e.service === svc && e.protocol === 'gRPC')) service.framework = 'gRPC';
     service.coverage = { expected_endpoints: expected, extracted_endpoints: seen.size, estimated: false };
     out.outbound_calls.push(...looseCalls(svc, grpcOut().rest()));
     out.datastores.push(...stores.values());
@@ -1076,7 +1136,7 @@ export async function scanNode(ctx: Ctx, javaDirs: Set<string>, next?: { dir: st
         if (n.type === 'string') {
           // headers['x-api-key'], searchParams.get('token'), url.split('token=')
           const call = n.parent?.type === 'arguments' ? n.parent.parent?.childForFieldName('function')?.text ?? '' : '';
-          return CRED.test(n.text) && (n.parent?.type === 'subscript_expression' || /(params|query|headers|cookies)\??\.get$/i.test(call) || /=['"]$/.test(n.text));
+          return CRED.test(n.text) && (n.parent?.type === 'subscript_expression' || /(params|query|headers|cookies|metadata|getContext(<[^>]*>)?\(\))\??\.get$/i.test(call) || /=['"]$/.test(n.text));
         }
         // req.cookies.lang is a cookie, not a credential.
         if (n.type === 'member_expression' && /\bcookies$/.test(n.childForFieldName('object')!.text)) return CRED.test(n.childForFieldName('property')!.text);
@@ -2394,6 +2454,8 @@ export async function scanNode(ctx: Ctx, javaDirs: Set<string>, next?: { dir: st
     let steps = 30000, depth = 0, unsure = false, sent = false, pass = 0 as number, proof = false, remote = false, lost = false, hard = 0, thrown = 0;
     let rets: any[][] = [], status: number | null = 200;
     const wrote = new Map<string, any>(r.given ?? []);
+    let onMeta: any = null, onStart: any = null;
+    const rpc = r.mode === 'grpc';
     /** A credential as this caller sends it. */
     const CREDENTIAL = r.bad ? TOK : ABS, made = (v: any) => v === TOK || v === FORGED;
     const T = (v: any): boolean | null => (v === UNK ? null : v === ABS ? false : typeof v === 'symbol' || typeof v === 'object' ? v !== null : !!v);
@@ -2513,6 +2575,8 @@ export async function scanNode(ctx: Ctx, javaDirs: Set<string>, next?: { dir: st
         if (/^(routerPath|_matchedRoute)$/.test(k)) return pattern();
         if (k === 'baseUrl') return r.full.endsWith(r.rel) ? r.full.slice(0, r.full.length - r.rel.length) : UNK;
         if (k === 'method') return r.method === 'ANY' ? UNK : r.method;
+        if (k === 'metadata' && (rpc || r.mode === 'nest')) return { bag: 'headers' };
+        if (rpc && k === 'request') return { bag: 'body' };
         if (/^(request|req|raw)$/.test(k)) return REQ;
         if (/^(response|res)$/.test(k)) return RES;
         if (k === 'routeOptions' || k === 'route' || (k === 'context' && r.mode === 'fastify')) return { bag: 'route' };
@@ -2606,6 +2670,18 @@ export async function scanNode(ctx: Ctx, javaDirs: Set<string>, next?: { dir: st
         o = val(obj, sc);
         if (o === EXEC || (o === UNK && /^(getRequest|getContext)$/.test(p))) return p === 'getResponse' ? RES : /^(getRequest|getContext)$/.test(p) ? REQ : EXEC;
         if (o === RES || (o === CTX && /^(throw|assert|redirect|unauthorized|forbidden)$/.test(p))) return respond(p, nodes, sc);
+        if (rpc && o === REQ) {
+          if (p === 'getPath') return r.full;
+          if (/^(emit|destroy)$/.test(p) && (p === 'destroy' || strVal(nodes[0]) === 'error')) throw new End('stop');
+          if (/^(write|end|on|once|pipe|sendUnaryData)$/.test(p)) throw through();
+        }
+        // Metadata.get() gives a list; getMap() all of it.
+        if (o?.bag === 'headers' && (rpc || r.mode === 'nest')) {
+          if (p === 'get') { const k = val(nodes[0], sc); return typeof k === 'string' ? prop0(o, k.toLowerCase()) : UNK; }
+          if (p === 'getMap' || p === 'toJSON') return o;
+        }
+        if (rpc && p === 'sendStatus') { sent = true; return ABS; }
+        if (rpc && /^with(OnReceiveMetadata|Start)$/.test(p)) { const g = val(nodes[0], sc); if (p === 'withStart') onStart = g; else onMeta = g; return UNK; }
         if (o === REQ || o === CTX) {
           if (/^(get|header)$/.test(p)) { const k = strVal(nodes[0]) ?? ''; return secret(k) ? prop0({ bag: 'headers' }, k.toLowerCase()) : UNK; }
           if (p === 'isAuthenticated') { proof = true; return false; }
@@ -2622,6 +2698,15 @@ export async function scanNode(ctx: Ctx, javaDirs: Set<string>, next?: { dir: st
         if (isFn(own)) return callFn(own, nodes.map((a) => val(a, sc)));
       } else if (f.type === 'identifier') {
         const g = find(f.text, sc);
+        // callback(error) refuses, callback(null, reply) answers.
+        if (g === ANSWER) { const t = T(nodes[0] ? val(nodes[0], sc) : ABS); if (t === false) throw through(); if (t === null) pass = Math.max(pass, 1); throw new End('stop'); }
+        if (g === LISTEN) {
+          const l = nodes[0] ? val(nodes[0], sc) : ABS, on = l instanceof Map ? l.get('onReceiveMetadata') : onMeta;
+          if (!isFn(on)) { if (l === UNK && !onMeta) unsure = true; throw through(); }
+          callFn(on, [{ bag: 'headers' }, NEXT]);
+          throw new End('stop');
+        }
+        if (g === NEXT && rpc) throw through();
         if (g === NEXT) {
           const a = nodes[0] ? val(nodes[0], sc) : ABS;
           // next('route') goes on to the next route, past this one's handler; next('router') leaves the router and all its routes.
@@ -2739,7 +2824,7 @@ export async function scanNode(ctx: Ctx, javaDirs: Set<string>, next?: { dir: st
         case 'undefined': return ABS;
         case 'regex': return regexOf(n) ?? UNK;
         case 'array': return n.namedChildren.filter((c) => c.type !== 'comment').flatMap((c) => { if (c.type !== 'spread_element') return [val(c, sc)]; const v = val(c.namedChildren[0], sc); return Array.isArray(v) ? v : [UNK]; });
-        case 'object': { const o = new Map<string, any>(); for (const p of n.namedChildren) { if (p.type === 'pair') o.set(p.childForFieldName('key')!.text.replace(/['"]/g, ''), val(p.childForFieldName('value')!, sc)); else if (p.type === 'shorthand_property_identifier') o.set(p.text, find(p.text, sc)); } return o; }
+        case 'object': { const o = new Map<string, any>(); for (const p of n.namedChildren) { if (p.type === 'pair') o.set(p.childForFieldName('key')!.text.replace(/['"]/g, ''), val(p.childForFieldName('value')!, sc)); else if (p.type === 'shorthand_property_identifier') o.set(p.text, find(p.text, sc)); else if (p.type === 'method_definition') o.set(p.childForFieldName('name')!.text, { fn: { node: p, mod: sc.env.mod }, sc }); } return o; }
         case 'identifier': return find(n.text, sc);
         case 'this': return sc.self ?? UNK;
         case 'member_expression': {
@@ -2801,6 +2886,13 @@ export async function scanNode(ctx: Ctx, javaDirs: Set<string>, next?: { dir: st
         case 'new_expression': {
           const ctor = n.childForFieldName('constructor')!.text, a = (n.childForFieldName('arguments')?.namedChildren ?? []).map((x) => val(x, sc));
           if (ctor === 'Set' && Array.isArray(a[0])) return a[0];
+          // An interceptor's answer: what it does with the metadata decides, and without a responder the call goes on.
+          if (rpc && /ServerInterceptingCall$/.test(ctor)) {
+            const start = a[1] instanceof Map ? a[1].get('start') : onStart;
+            if (!isFn(start)) { if (a.length > 1 && !(a[1] instanceof Map)) unsure = true; throw through(); }
+            callFn(start, [LISTEN]);
+            throw new End('stop');
+          }
           if (ctor === 'URL') return typeof a[0] === 'string' ? new Map([['pathname', a[0]]]) : UNK;
           if (ctor === 'Promise' && isFn(a[0])) {
             const st: Settled = { yes: 0, no: 0 };
@@ -2872,16 +2964,17 @@ export async function scanNode(ctx: Ctx, javaDirs: Set<string>, next?: { dir: st
       if (/_statement$/.test(n.type) && n.type !== 'empty_statement') lost = true;
     };
     const n = paramNodes(f.ref.node).length;
-    const given = r.user ? [ABS, ABS, ABS] : r.handler && r.mode === 'nest' ? paramNodes(f.ref.node).map((p) => (/@Req(uest)?\(/.test(p.text) ? REQ : /@Res(ponse)?\(/.test(p.text) ? RES : /@Headers\(\s*['"]authorization/i.test(p.text) ? CREDENTIAL : UNK)) : r.mode === 'nest' ? [EXEC] : r.mode === 'koa' ? [CTX, NEXT] : [REQ, RES, NEXT];
+    const given = r.user ? [ABS, ABS, ABS] : r.handler && r.mode === 'nest' ? paramNodes(f.ref.node).map((p) => (/@Req(uest)?\(/.test(p.text) ? REQ : /@Res(ponse)?\(/.test(p.text) ? RES : /@Headers\(\s*['"]authorization/i.test(p.text) ? CREDENTIAL : UNK)) : r.mode === 'nest' ? [EXEC] : r.mode === 'koa' ? [CTX, NEXT] : rpc ? (r.handler || r.target ? [REQ, ANSWER] : [new Map([['path', r.full]]), UNK]) : [REQ, RES, NEXT];
     const top: Fn = { fn: f.ref, sc: { vars: new Map(), up: null, env: f.env, self: f.self ? { val: f.self } : null } };
     try {
       const v = callFn(top, given);
       if (r.handler) {
         if ((status ?? 0) >= 400) return { end: lost ? 'maybe' : 'closed', proof, remote, wrote };
         // Nothing was seen to answer: something else may.
-        if (r.mode === 'express' || r.mode === 'hapi' || status === null) unsure = true;
+        if (r.mode === 'express' || r.mode === 'hapi' || rpc || status === null) unsure = true;
         through();
       } else
+      if (rpc) { unsure = true; through(); } else
       // An async Fastify hook lets the request in by returning; a Nest guard by returning true.
       if (r.mode === 'fastify' && n < 3) through();
       if (r.user) through();
@@ -3061,6 +3154,23 @@ export async function scanNode(ctx: Ctx, javaDirs: Set<string>, next?: { dir: st
       for (const { md, m } of methods.values()) for (const app of homes(id, m0.file)) {
         const { version } = app, global = app.prefix;
         const mine = decosOf(md, m);
+        // @GrpcMethod('Quotes', 'GetQuote'), or ts-proto's @QuotesControllerMethods() on the class. HTTP middleware does not
+        // see these calls, and neither do global guards when the HTTP app only connects a microservice.
+        const mark = mine.find((x) => /^Grpc(Method|StreamMethod|StreamCall)$/.test(x.name)), whole = mark ? null : own.map((x) => /^(\w+)ControllerMethods$/.exec(x.name)?.[1]).find(Boolean);
+        if (mark || whole) {
+          const mName = md.childForFieldName('name')!.text, text = (v: Val | null) => (v ? g.strOf(v) : ''), first = mark ? text(argVal(mark, 0)) : '';
+          const sName = whole ?? (first || cls.childForFieldName('name')?.text || '');
+          const def = servedBy(ctx, sName, [...methods.keys()], m.file), said = mark && text(argVal(mark, 1)), asked = said || mName[0].toUpperCase() + mName.slice(1), n = rpcName(def, asked) ?? (mark ? asked : null);
+          if (n && !/[{}]/.test(sName + n)) {
+            const full = `/${def.full}/${n}`, decos = [...mine, ...own], text0 = [...mods.values()].map((x) => x.root.text).join('\n');
+            const metas = (key0: Node, env: Env): Val | null => { const key = metaKey(g.peek(key0, env)); for (const x of decos) { if (x.name === 'SetMetadata' && metaKey(argVal(x, 0)) === key) return argVal(x, 1); if (x.made && metaKey({ t: 'expr', n: x.made, env: g.moduleEnv(x.env.mod) }).split(':').pop() === key.split(':').pop()) return argVal(x, 0) ?? { t: 'str', s: 'set' }; } return null; };
+            const req: Req = { full, rel: full, method: 'POST', mode: 'nest', meta: metas, given: new Map() }, found: Verdict[] = [];
+            const hybrid = /\.connectMicroservice\b/.test(text0) && !/inheritAppConfig\s*:\s*true/.test(text0);
+            for (const x of app.guards) { const v = guardVerdict(x.mw, req, decos); found.push(hybrid ? { ...v, v: 'no', why: v.v === 'no' ? '' : `${v.name} is a global guard of the HTTP application, and connectMicroservice() is called without inheritAppConfig, so it does not run for gRPC` } : x.why && v.v !== 'no' ? { ...v, v: x.out ? 'no' : 'unsure', why: `${v.name} ${x.why}` } : v); }
+            for (const x of [...own, ...mine].filter((k) => k.name === 'UseGuards')) for (const a of argsOf(x.n)) found.push(guardVerdict({ val: g.peek(a, x.env), n: a, mod: x.env.mod }, req, []));
+            out.push({ m, md, at: mark ? decoratorsOf(md).find((x) => decoName(x) === mark.name) ?? md : md, method: 'POST', full, verdicts: found, req, symbol: `${cls.childForFieldName('name')?.text ?? 'controller'}.${mName}`, pipes: decos.some((x) => x.name === 'UsePipes' && /ValidationPipe/.test(x.n.text)), rpc: { fields: rpcFields(def, n) } });
+          }
+        }
         for (const d of mine.filter((x) => NEST[x.name] && x.outside)) {
           const method = NEST[d.name], vs = mine.find((x) => x.name === 'Version');
           const picked = vs ? list(argVal(vs, 0)).map(ver) : versions.length ? versions : app.byDefault;
@@ -3535,7 +3645,7 @@ function ownMethod(n: Node, m: Mod): FnRef | null {
 }
 
 /** Values a middleware sees that are not plain data. `ABS`: a credential that was not sent. `UNK`: not known. */
-const UNK = Symbol('unknown'), ABS = Symbol('absent'), YES = Symbol('something'), REQ = Symbol('req'), RES = Symbol('res'), NEXT = Symbol('next'), CTX = Symbol('ctx'), EXEC = Symbol('execution context');
+const UNK = Symbol('unknown'), ABS = Symbol('absent'), YES = Symbol('something'), REQ = Symbol('req'), RES = Symbol('res'), NEXT = Symbol('next'), CTX = Symbol('ctx'), /** gRPC: the callback of a unary call, and what takes an interceptor's listener. */ ANSWER = Symbol('answer'), LISTEN = Symbol('listen'), EXEC = Symbol('execution context');
 /** A made-up credential, and what is read out of one without checking it: whatever its sender likes. */
 const TOK = Symbol('made-up credential'), FORGED = Symbol('forged claims');
 /** Decorators that open a route: @Public(), @SkipAuth(). */
@@ -3591,7 +3701,7 @@ const CHECKS = /verif|authenticat|authori[sz]|introspect|timingSafeEqual|^(check
 const CARRIES = /^(next|cb|done|callback|resolve|reject|set|add|push|join|emit|send|delete|del|fetch|axios|get|post|put|to|in|log|info|warn|error|debug|trace|decode|parse|parseCookie|parseCookies|split|slice|substring|replace|trim|startsWith|endsWith|match|test|toString|toLowerCase|decodeURIComponent|encodeURIComponent|String|Boolean|Number|assign|stringify|from|json|atob|btoa|is(String|Empty|Nil|Undefined|Null|JWT|Blank|NaN))$/;
 /** Calls that look at a credential for another reason: how strong or well-formed it is, or to write it down. */
 const NOT_CHECK = /strong|strength|format|captcha|(^|\.)(audit|track|record)\w*$/i;
-const REFUSES = /\bnext\(\s*[^)\s]|\bdisconnect\(|\.(close|terminate|destroy)\(|\bthrow\b|\breject\(|\b(cb|done|callback|fn)\(\s*(false|null|new Error|err)|\b40[13]\b|\bredirect\(/;
+const REFUSES = /\bnext\(\s*[^)\s]|\bdisconnect\(|\.(close|terminate|destroy)\(|\bthrow\b|\breject\(|\b(cb|done|callback|fn)\(\s*(false|null|new Error|err)|\b40[13]\b|\bredirect\(|\bUNAUTHENTICATED\b|\bPERMISSION_DENIED\b/;
 /** The server's own record of who logged in: a session's fields, or the user a login library put on the request. */
 const IDENTITY = /\bsession\??\.\w+|\b(req|request)\??\.(user|auth|userId|account|currentUser)\b|\b(state|locals)\??\.(user|auth|account)\b|\bisAuthenticated\(/;
 const GUARD_NAME = /auth|jwt|login|verif|guard|protect|ensure|token/i;

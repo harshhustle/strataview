@@ -20,7 +20,8 @@ import path from 'node:path';
 import YAML from 'yaml';
 import { Ctx, underCall, conditionField, parserFor, read, walkFiles, exists, unwrapType, genericArgs, flatten, parseProperties, springPlaceholders, literalOrDefault, joinPath, normPath, type Node, type Citation } from './common.ts';
 import type { Fact } from './infra.ts';
-import { grpcClients, type GrpcClients } from './grpc.ts';
+import { grpcClients, servedBy, isService, rpcName, rpcFields, DENIES, UNREAD, type GrpcClients } from './grpc.ts';
+import { namedGuard, socketAuth, NO_VERDICT, type Proof } from './python.ts';
 import type { Reach } from '@strataview/schema';
 
 interface Ann { name: string; args: Map<string, Node>; node: Node }
@@ -493,6 +494,144 @@ export async function scanJava(ctx: Ctx): Promise<JavaScanResult | null> {
           result.endpoints.push(ep);
         }
       }
+    }
+    grpcServices();
+    /** gRPC: one endpoint per method of a service class, guarded by the interceptors of the server it is added to. */
+    function grpcServices() {
+      const served = entryClasses.filter((c) => !c.isAbstract && servesGrpc(c));
+      if (!served.length) return;
+      const around = [...new Set([...modClasses, ...entryClasses])].filter((c) => !/Grpc\.java$/.test(c.file)), sources = [...new Set(around.map((c) => c.imports))].join('\n');
+      const quarkus = /import\s+io\.quarkus\./.test(sources) || /quarkus-grpc/.test(pom);
+      type Guard = { cls: JClass | null; label: string; text: string; why?: string };
+      const lost = (label: string, why: string): Guard => ({ cls: null, label, text: '', why });
+      const guard = (n: Node, m: JMethod): Guard => {
+        const cls = web.classOf(n, m), label = n.type === 'object_creation_expression' ? baseName(n.childForFieldName('type')!.text) : n.type === 'class_literal' ? n.text.replace(/\.class$/, '') : short(n.text);
+        const type = baseName(typeOf(n, { cls: m.cls, method: m }) ?? '');
+        if (cls && methodsOf(cls, 'interceptCall').some((x) => x.body)) return { cls, label: cls.name, text: '' };
+        if (cls && methodsOf(cls, 'doFilter').some((x) => x.body) && !/^\w+$/.test(cls.fqcn)) return { cls, label: cls.name, text: '' };
+        return n.type === 'object_creation_expression' || n.type === 'class_literal' ? { cls: null, label, text: n.text } : type && !/^(ServerInterceptor|List|Collection|Set|Object)$/.test(type) && !findClass(type, mod) ? { cls: null, label: type, text: type } : lost(label, 'this interceptor could not be followed');
+      };
+      const judged = (g: Guard, full: string): Proof => {
+        const say = (v: Partial<Proof['v']>): Proof => ({ v: { ...NO_VERDICT, ...v }, name: g.label, note: 'gRPC interceptor' });
+        if (g.why) return { ...say({ maybe: g.why }), unseen: true };
+        if (!g.cls) return say(namedGuard(g.label, g.text));
+        const own = methodsOf(g.cls, 'interceptCall').find((x) => x.body), lambda = own ? null : methodsOf(g.cls, 'doFilter').find((x) => x.body)!;
+        // A lambda is read as (call, headers, next).
+        const m: JMethod = own ?? { ...lambda!, name: 'interceptCall', params: lambda!.params.map((x, i) => ({ ...x, type: ['ServerCall', 'Metadata', 'ServerCallHandler'][i] })) };
+        const probe: Probe = { mode: 'grpc', verb: 'POST', paths: [full.slice(1)], params: new Map(), conf: { of: svc, flat: config.flat } }, entry = { ...m, self: g.cls };
+        const v = follow(entry, probe), text = reachText(entry).text, unread = DENIES.test(text) ? { maybe: UNREAD } : {};
+        // A check in the listener runs after the call is let on, and still before the method does.
+        if (v.v === 'open') return say(/\bon(HalfClose|Message|Ready)\b/.test(m.body!.text) && DENIES.test(text) ? unread : { why: `it ${v.why}` });
+        if (v.v === 'maybe') return say(v.cred || DENIES.test(text) ? { maybe: v.notes.map((x) => `it ${x}`).join('; ') || UNREAD } : {});
+        if (!v.cred) return say(unread);
+        // Refusing everybody is no sign-in check.
+        if (!follow(entry, { ...probe, signed: true }).passes) return say({ maybe: 'no call was found that it lets through' });
+        const jwt = /\bJwts\s*\.\s*parser|parseClaimsJws|parseSignedClaims|\bJWT\s*\.\s*require|JWTVerifier|SignedJWT|JwtConsumer|JwtDecoder|verifyIdToken|\bjwt\w*\s*\.\s*(verify|validate|parse|decode)/i.test(text);
+        const p = say({ by: jwt ? 'jwt' : /"Basic\b/i.test(text) ? 'basic' : 'header' });
+        return { ...p, ...(v.notes.length ? { note: `gRPC interceptor; ${v.notes.map((x) => `${g.label} ${x}`).join('; ')}` } : {}) };
+      };
+
+      // ---- servers started in code: ServerBuilder.forPort(..).addService(new Quotes()).intercept(new Auth())
+      interface Added { cls: JClass | null; guards: Guard[]; cert: boolean; m: JMethod; at: Node }
+      const argsOf = (n: Node) => n.childForFieldName('arguments')?.namedChildren.filter((x) => !/comment/.test(x.type)) ?? [], nameOf = (n: Node) => n.childForFieldName('name')!.text;
+      const added: Added[] = [];
+      /** The calls of one fluent chain and what it starts from. */
+      const chain = (n: Node): { calls: Node[]; root: Node } => {
+        let top = n;
+        while (top.parent?.type === 'method_invocation' && top.parent.childForFieldName('object')?.id === top.id) top = top.parent;
+        const calls: Node[] = [];
+        let k: Node = top;
+        for (; k.type === 'method_invocation' && k.childForFieldName('object'); k = k.childForFieldName('object')!) calls.push(k);
+        return { calls, root: k };
+      };
+      for (const c of around) for (const m of c.methods) for (const n of m.body ? descendants(m.body, 'method_invocation') : []) {
+        if (!/^(addService|addServices)$/.test(nameOf(n)) || argsOf(n).length !== 1 || !n.childForFieldName('object')) continue;
+        const { calls: own, root } = chain(n), guards: Guard[] = [];
+        let what = argsOf(n)[0], calls = own;
+        for (let i = 0; i < 4; i++) {
+          const init = what.type === 'identifier' ? findInit(what, m) : null;
+          if (init?.type === 'method_invocation' && /ServerInterceptors$/.test(init.childForFieldName('object')?.text ?? '')) what = init;
+          if (what.type !== 'method_invocation' || !/ServerInterceptors$/.test(what.childForFieldName('object')?.text ?? '')) break;
+          const [s, ...rest] = argsOf(what);
+          guards.push(...rest.map((x) => guard(x, m)));
+          what = s;
+        }
+        if (what.type === 'method_invocation' && nameOf(what) === 'bindService') what = what.childForFieldName('object')!;
+        const holder = root.type === 'identifier' && !/^[A-Z]/.test(root.text) ? root.text : (() => { let p = own[0].parent; while (p && p.type === 'parenthesized_expression') p = p.parent; return p?.type === 'variable_declarator' ? p.childForFieldName('name')!.text : null; })();
+        let made = /Builder|(^|\.)Grpc$/.test(root.text) && /^[A-Z]|\.[A-Z]/.test(root.text);
+        if (holder) {
+          const init = descendants(m.body!, 'variable_declarator').find((x) => x.childForFieldName('name')!.text === holder)?.childForFieldName('value') ?? fieldOf(c, holder)?.value ?? null;
+          const inits = init?.type === 'method_invocation' ? chain(init) : null;
+          made ||= !!inits && /Builder|(^|\.)Grpc$/.test(inits.root.text) && /^[A-Z]|\.[A-Z]/.test(inits.root.text);
+          const field = !descendants(m.body!, 'variable_declarator').some((x) => x.childForFieldName('name')!.text === holder);
+          const more = (field ? c.methods : [m]).flatMap((x) => (x.body ? descendants(x.body, 'method_invocation').map((k) => ({ k, x })) : [])).filter(({ k }) => k.childForFieldName('object')?.text === holder);
+          calls = [...new Map([...own, ...(inits?.calls ?? []), ...more.flatMap(({ k }) => chain(k).calls)].map((k) => [k.id, k])).values()];
+          if (new RegExp(`\\b${holder}\\s*::\\s*intercept\\b`).test(m.body!.text)) guards.push(lost('ServerBuilder', 'it is given a list of interceptors that could not be followed'));
+        }
+        if (!made) guards.push(lost(short(root.text), 'where this server is built could not be followed, and it may have an interceptor'));
+        for (const k of calls) if (nameOf(k) === 'intercept') guards.push(...argsOf(k).map((x) => guard(x, m)));
+        const cert = /\bClientAuth\.REQUIRE\b/.test(c.node.text) && (calls.some((k) => nameOf(k) === 'sslContext') || calls.some((k) => /^newServerBuilderForPort$/.test(nameOf(k)) && !/Insecure/.test(k.text)));
+        const k = web.classOf(what, m);
+        added.push({ cls: k && servesGrpc(k) ? k : null, guards, cert, m, at: n });
+      }
+
+      // ---- servers a framework starts: every interceptor marked as global runs
+      const GLOBAL = ['GrpcGlobalServerInterceptor', 'GlobalServerInterceptor', 'GRpcGlobalInterceptor', 'GlobalInterceptor'], everywhere: Guard[] = [];
+      for (const c of around) {
+        if (hasAnn(c.annotations, ...GLOBAL) && methodsOf(c, 'interceptCall').length) everywhere.push({ cls: c, label: c.name, text: '' });
+        // Micronaut runs every interceptor that is a bean.
+        else if (/\bio\.micronaut\b/.test(sources + pom) && hasAnn(c.annotations, 'Singleton') && methodsOf(c, 'interceptCall').length) everywhere.push({ cls: c, label: c.name, text: '' });
+        for (const m of c.methods) if (hasAnn(m.annotations, ...GLOBAL) && m.body) { const r = web.returned(m); everywhere.push(r ? guard(r, m) : lost(m.name, 'this interceptor could not be followed')); }
+        if (/\b(GlobalServerInterceptorConfigurer|GrpcServerConfigurer|GRpcServerBuilderConfigurer|ServerBuilderCustomizer)\b/.test(`${c.interfaces.join()} ${c.superclass ?? ''} ${c.methods.map((m) => m.returnType).join()}`)) everywhere.push(lost(c.name, 'it changes how the gRPC server is set up, which could not be followed'));
+        if (/\b(GrpcSecurityMetadataSource|GrpcAuthenticationReader|GrpcSecurityConfigurerAdapter|GrpcSecurity|AuthenticationProcessInterceptor)\b/.test(c.methods.map((m) => m.returnType + m.params.map((x) => x.type).join()).join() + (c.superclass ?? ''))) everywhere.push(lost(c.name, 'it sets Spring Security rules for gRPC, which are not read'));
+      }
+      const flat = (k: string) => literalOrDefault(config.flat[k]).value ?? '', cert = /^REQUIRE$/i.test(flat('grpc.server.security.clientAuth') || flat('grpc.server.security.client-auth')) && /^true$/i.test(flat('grpc.server.security.enabled'));
+
+      /** @RolesAllowed, @Authenticated, @PreAuthorize: on the method, or else on the class. */
+      const annotated = (m: JMethod, c: JClass): Proof[] => {
+        const NAMES = ['RolesAllowed', 'Authenticated', 'PreAuthorize', 'Secured', 'PermitAll', 'DenyAll'], a = hasAnn(m.annotations, ...NAMES) ?? hasAnn(c.annotations, ...NAMES);
+        if (!a || a.name === 'PermitAll') return [];
+        const text = a.node.text.replace(/\s+/g, ' '), say = (v: Partial<Proof['v']>, roles: string[] = []): Proof => ({ v: { ...NO_VERDICT, ...v }, name: `@${a.name}`, note: `${text} on the ${m.annotations.includes(a) ? 'method' : 'class'}`, roles });
+        if (/permitAll|isAnonymous/.test(text)) return [say({ why: 'it lets everybody in' })];
+        const roles = a.name === 'Authenticated' ? [] : [...text.matchAll(/["']([\w:.-]+)["']/g)].map((x) => x[1]).filter((x) => x !== '**');
+        if (quarkus) return [say({ by: 'user' }, roles)];
+        const on = around.flatMap((x) => x.annotations).find((x) => x.name === 'EnableMethodSecurity' || (x.name === 'EnableGlobalMethodSecurity' && /prePostEnabled\s*=\s*true/.test(x.node.text)));
+        return [a.name === 'PreAuthorize' && on && !/prePostEnabled\s*=\s*false/.test(on.node.text) ? say({ by: 'user' }, roles) : say({ maybe: 'nothing in this source turns the annotation on' })];
+      };
+
+      for (const c of served) {
+        const name = servesGrpc(c)!, all = lineage(c).flatMap((k) => k.methods), def = servedBy(ctx, name, all.map((m) => m.name), c.file);
+        const mark = hasAnn(c.annotations, 'GrpcService', 'GRpcService', 'SpringGrpcService'), byHand = added.filter((a) => a.cls === c), open = added.filter((a) => !a.cls);
+        const contained = mark || (!byHand.length && !open.length && hasAnn(c.annotations, 'Service', 'Component', 'Singleton', 'ApplicationScoped'));
+        const listed = [...[mark, hasAnn(c.annotations, 'RegisterInterceptor', 'RegisterInterceptors')].flatMap((a) => (a ? descendants(a.node, 'class_literal') : []))].map((x) => guard(x, { name: '', cls: c, node: c.node, annotations: [], params: [], returnType: '', body: null }));
+        if (mark && /\binterceptor(Bean)?Names\s*=/.test(mark.node.text)) listed.push(lost(`@${mark.name}`, 'it names interceptors by bean name, which are not followed'));
+        const ways: { guards: Guard[]; cert: boolean; at?: Added }[] = byHand.length ? byHand.map((a) => ({ guards: a.guards, cert: a.cert, at: a })) : contained ? [{ guards: [...everywhere, ...listed], cert }]
+          : open.length ? open.map((a) => ({ guards: a.guards.length ? a.guards : [], cert: a.cert, at: a })) : [{ guards: [lost('server', 'the gRPC server this service is added to was not found')], cert: false }];
+        for (const m of all) {
+          const rpc = def.methods.size ? rpcName(def, m.name) : m.name[0].toUpperCase() + m.name.slice(1);
+          const shaped = m.params.some((x) => /\bStreamObserver\b/.test(x.type)) || /^(?:[\w.]+\.)?(Uni|Multi|Mono|Flux|Single|Flowable)\b/.test(m.returnType);
+          if (!rpc || !shaped || !m.body) continue;
+          const full = `/${def.full}/${rpc}`, key = `${svc}|POST|${full}`;
+          if (seenKeys.has(key)) continue;
+          expected++;
+          seenKeys.add(key);
+          const at: JMethod = { ...m, self: c }, node = m.node.childForFieldName('name') ?? m.node, cite = ctx.cite(m.cls.file, node), code = reachText(at).text;
+          const inside: Proof[] = DENIES.test(code) ? [{ v: { ...NO_VERDICT, maybe: UNREAD }, name: m.name }] : [];
+          // Added to more than one server: the way in that asks least counts.
+          const auths = ways.map((w) => {
+            const r = socketAuth(cite, [...w.guards.map((g) => judged(g, full)), ...annotated(m, c), ...inside], 'No interceptor or token check found for this method', 'Custom_Filter');
+            if (r.authn.mechanism === 'Custom_Middleware' && w.guards.some((g) => g.label === r.authn.issuer_or_verifier && /["'](x-)?api[-_]?key["']/i.test(g.cls?.node.text ?? ''))) r.authn.mechanism = 'API_Key';
+            if (w.cert && r.authn.mechanism === 'None') r.authn = { ...r.authn, mechanism: 'mTLS_Client_Cert', notes: 'The server only takes connections with a client certificate' };
+            return { ...r, w };
+          });
+          const { w, ...auth } = auths.find((x) => x.authn.mechanism === 'None') ?? auths.find((x) => x.authn.mechanism === 'Unknown') ?? auths[0];
+          const ep = buildEndpoint(ctxt, m.cls, at, key, 'POST', full, null, { name: 'rpc', args: new Map(), node }, { request: rpcFields(def, rpc), hasBody: true, validated: [], auth, unvalidated: 'Manual checks in code not analyzed', citations: [cite, ...(w.at ? [ctx.cite(w.at.m.cls.file, w.at.at.childForFieldName('arguments')!)] : [])] });
+          ep.protocol = 'gRPC';
+          ep.handler.symbol = `${c.name}.${m.name}`;
+          result.endpoints.push(ep);
+        }
+      }
+      if (!boot && seenKeys.size && !result.endpoints.some((e: any) => e.service === svc && e.protocol !== 'gRPC')) service.framework = quarkus ? 'Quarkus' : 'gRPC';
     }
     // Scheduled jobs: @Scheduled methods and Quartz jobs.
     for (const cls of entryClasses) {
@@ -1367,6 +1506,18 @@ export async function scanJava(ctx: Ctx): Promise<JavaScanResult | null> {
    * A plain jar module with web resource classes is a service only when no other service in the repo depends on it:
    * otherwise its resources belong to that service, which is how multi-module wars package them.
    */
+  /** The gRPC service a class implements: QuotesGrpc.QuotesImplBase (plain, Reactor or Mutiny), or a generated interface. */
+  function servesGrpc(c: JClass): string | null {
+    if (c.kind !== 'class' || /Grpc\.java$/.test(c.file)) return null;
+    const marked = hasAnn(c.annotations, 'GrpcService', 'GRpcService');
+    for (const k of lineage(c)) {
+      const base = /^(\w+?)(?:Vertx)?ImplBase$/.exec(baseName(k.superclass ?? ''))?.[1];
+      if (base && (isService(ctx, base) || /grpc/i.test(k.superclass! + k.imports))) return base;
+      const face = k.interfaces.map((i) => /(\w+)Grpc\.AsyncService$/.exec(i)?.[1] ?? (marked && isService(ctx, baseName(i)) ? baseName(i) : null)).find(Boolean);
+      if (face) return face;
+    }
+    return null;
+  }
   function planServices(): Unit[] {
     const out = new Map<string, Unit>();
     const add = (mod: string, detectedBy: string, citation: Citation | null, boot = false, name: string | null = null) => {
@@ -1385,7 +1536,7 @@ export async function scanJava(ctx: Ctx): Promise<JavaScanResult | null> {
     const weak = new Map<string, { why: string; cite: Citation }>();
     for (const c of classes) {
       if (out.has(c.module) || weak.has(c.module) || c.isAbstract || c.kind !== 'class') continue;
-      const why = jaxPath(c) ? 'JAX-RS resource class' : isJaxApp(c) ? 'JAX-RS Application class' : hasAnn(c.annotations, 'RestController', 'Controller') ? 'Spring MVC controller' : isServlet(c) ? 'servlet class' : hasAnn(c.annotations, 'ServerEndpoint') ? 'WebSocket endpoint class' : hasAnn(c.annotations, 'WebService', 'WebServiceProvider') && !hasAnn(c.annotations, 'WebServiceClient') ? 'JAX-WS service class' : null;
+      const why = jaxPath(c) ? 'JAX-RS resource class' : isJaxApp(c) ? 'JAX-RS Application class' : hasAnn(c.annotations, 'RestController', 'Controller') ? 'Spring MVC controller' : isServlet(c) ? 'servlet class' : hasAnn(c.annotations, 'ServerEndpoint') ? 'WebSocket endpoint class' : hasAnn(c.annotations, 'WebService', 'WebServiceProvider') && !hasAnn(c.annotations, 'WebServiceClient') ? 'JAX-WS service class' : servesGrpc(c) ? 'gRPC service class' : null;
       if (why) weak.set(c.module, { why: `${why} ${c.name}`, cite: ctx.cite(c.file, c.node.childForFieldName('name') ?? c.node, false) });
     }
 
@@ -1773,6 +1924,8 @@ export async function scanJava(ctx: Ctx): Promise<JavaScanResult | null> {
           return [next(st, (far && fieldVal(far.f.name, far.c)) ?? { ...some, text: n.text })];
         }
         case 'field_access': {
+          const known = p.mode === 'grpc' ? generated(n.text) : null;
+          if (known) return [next(st, { k: 'str', s: known })];
           if (n.text.endsWith('AnyRequestMatcher.INSTANCE')) return [next(st, matcher('AnyRequestMatcher', [], []))];
           const o = kid('object').text, c = o === 'this' ? fr.m.self ?? fr.m.cls : classIn(o, fr.m.cls);
           return [next(st, (c && fieldVal(kid('field').text, c)) ?? { ...some, text: n.text })];
@@ -1839,13 +1992,38 @@ export async function scanJava(ctx: Ctx): Promise<JavaScanResult | null> {
       return rs.map((r) => ({ kind: r.kind === 'throw' ? 'throw' : 'next', v: r.kind === 'return' ? r.v : some, st: { ...r.st, env: st.env }, type: r.type }));
     };
 
+    /** The text of a Metadata.Key, a constant or made in place; null when it cannot be read. */
+    const metaKey = (n: Node | undefined, fr: Frame): string | null => {
+      const c = fr.m.self ?? fr.m.cls, far = n?.type === 'field_access' ? classIn(n.childForFieldName('object')!.text, fr.m.cls) : null;
+      const at = n?.type === 'identifier' ? findInit(n, fr.m) ?? fieldOf(c, n.text)?.value ?? constantOf(n.text, fr.m.cls)?.f.value : n?.type === 'field_access' ? fieldOf(n.childForFieldName('object')!.text === 'this' ? c : far, n.childForFieldName('field')!.text)?.value : n;
+      const of = at && [...(at.type === 'method_invocation' ? [at] : []), ...descendants(at, 'method_invocation')].find((x) => /Key\s*\.\s*of\s*\(/.test(x.text) && x.childForFieldName('name')!.text === 'of');
+      const text = of ? evalStr(of.childForFieldName('arguments')!.namedChildren[0], { cls: far ?? fr.m.cls, method: fr.m }) : '';
+      return text && !/[{}]/.test(text) ? text : null;
+    };
+    /** The full name of a method or service, from the constants of generated code. */
+    const generated = (text: string): string | null => {
+      const m = /^(?:[\w.]+\.)?(\w+)Grpc\s*\.\s*(?:(SERVICE_NAME)|get(\w+)Method\(\)\s*\.\s*getFullMethodName\(\))$/.exec(text);
+      if (!m) return null;
+      const def = servedBy(ctx, m[1], [], self.file);
+      return m[2] ? def.full : `${def.full}/${rpcName(def, m[3]) ?? m[3]}`;
+    };
     const call = (n: Node, fr: Frame, st0: Walk): Step[] => {
+      const known = p.mode === 'grpc' ? generated(n.text) : null;
+      if (known) return [next(st0, { k: 'str', s: known })];
       const name = n.childForFieldName('name')!.text, obj = n.childForFieldName('object'), argNodes = n.childForFieldName('arguments')?.namedChildren ?? [];
       const own = !obj || /^(this|super)$/.test(obj.text);
       return then(own ? [next(st0)] : ev(obj!, fr, st0), (recv0, s0) => evs(argNodes, fr, s0, (args0, st) => {
         let recv = recv0, args = args0;
         if (name === 'doFilter' && obj && args.length === 2) return [next({ ...st, passed: true })];
         if (p.mode === 'intercept' && /^(invoke|invokeActionOnly)$/.test(name) && obj && !args.length) return [next({ ...st, passed: true })];
+        if (p.mode === 'grpc') {
+          if (name === 'startCall' || (name === 'interceptCall' && /(^|\.)Contexts$/.test(obj?.text ?? ''))) return [next({ ...st, passed: true })];
+          if (name === 'close' && args.length === 2 && obj) {
+            const what = `${argNodes[0].text} ${argNodes[0].type === 'identifier' ? findInit(argNodes[0], fr.m)?.text ?? '' : ''}`;
+            const out = /UNAUTHENTICATED/.test(what) ? '401' : /PERMISSION_DENIED/.test(what) ? '403' : /UNAVAILABLE|RESOURCE_EXHAUSTED|INTERNAL|DEADLINE/.test(what) ? 'busy' : 'other';
+            return [next(st.out ? st : { ...st, out })];
+          }
+        }
         const targets = fr.depth < 8 ? calleesOf(n, fr.m).filter((t) => t.body && !fr.stack.includes(t.node.id)) : [];
         if (targets.length === 1) return run(targets[0], args, fr, st);
         if (targets.length) return fork(st, 'other', n.text, targets.map((t) => (s) => run(t, args, fr, s)));
@@ -1855,6 +2033,7 @@ export async function scanJava(ctx: Ctx): Promise<JavaScanResult | null> {
           const v = fieldVal(prop ? prop[0].toLowerCase() + prop.slice(1) : name, held);
           if (v) return [next(st, v)];
         }
+        if (p.mode === 'grpc' && name === 'interceptCall' && obj) return [next({ ...st, passed: true })];
         if (obj?.text === 'super' && /^(service|doFilter|doFilterInternal|intercept|doIntercept)$/.test(name)) return [next({ ...st, passed: true })];
 
         const first = argNodes[0], key = args[0]?.k === 'str' ? args[0].s! : first?.text ?? '';
@@ -1869,6 +2048,21 @@ export async function scanJava(ctx: Ctx): Promise<JavaScanResult | null> {
         const type = () => baseName(typeOf(obj, { cls: fr.m.cls, method: fr.m }) ?? '');
         const header = CRED_HEADER.test(key) && !/csrf|xsrf/i.test(key);
         const val = ((): Val | null => {
+          if (p.mode === 'grpc') {
+            const [svc, rpc] = p.paths[0].split('/'), open: Val = { ...some, req: true, text: n.text };
+            if (/^(get|getAll|containsKey)$/.test(name) && args.length === 1) {
+              if (/SSL_SESSION/.test(first.text)) return secret();
+              if (type() === 'Metadata') {
+                const k = metaKey(first, fr);
+                return !CRED_HEADER.test(k ?? first.text) ? open : name === 'containsKey' ? { ...bool(!!p.signed), cred: true } : secret();
+              }
+            }
+            if (name === 'getFullMethodName' && !args.length) return /Grpc\b/.test(obj?.text ?? '') ? open : { k: 'path' };
+            if (name === 'getBareMethodName' || name === 'extractBareMethodName') return { k: 'str', s: rpc };
+            if (name === 'getServiceName' || name === 'extractFullServiceName') return { k: 'str', s: svc };
+            // Part of the name, or the name in another spelling: what is left of it is not followed.
+            if ((recv.k === 'path' || args.some((a) => a.k === 'path')) && /^(substring\w*|split|to(Lower|Upper)Case|replace\w*|remove\w*|strip\w+)$/.test(name)) return open;
+          }
           if (p.mode === 'intercept' && p.action) {
             if (name === 'getAction' && !args.length) return { k: 'obj', nn: true, act: true, req: true, text: n.text };
             const s = name === 'getActionName' ? p.action.name : name === 'getNamespace' ? p.action.ns : name === 'getMethod' && /proxy/i.test(obj?.text ?? '') ? p.action.method : null;
@@ -1956,7 +2150,7 @@ export async function scanJava(ctx: Ctx): Promise<JavaScanResult | null> {
         if (recv.k === 'null') return [next(st, /^has(Next|MoreElements)$/.test(name) ? bool(false, recv) : recv)];
         // Library code handed an absent credential: verification fails, anything else in a try block may.
         const seen = { ...some, ...tags(recv, ...args), text: n.text };
-        const fails = !p.signed && args.some((a) => a.cred && a.k !== 'bool') && (/verif|valid|parse|decod|require|authenti|check|introspect|decrypt/i.test(name) || (fr.inTry && !/^(put|set\w*|add\w*|info|debug|warn|error|trace|log|append|print\w*)$/.test(name)));
+        const fails = !p.signed && args.some((a) => a.cred && a.k !== 'bool') && (/verif|valid|parse|decod|require|authenti|check|introspect|decrypt/i.test(name) || (fr.inTry && !/^(put|set\w*|add\w*|withValue|info|debug|warn|error|trace|log|append|print\w*)$/.test(name)));
         return fails ? fork({ ...st, cred: true }, 'cred', n.text, [(s) => [{ kind: 'throw', v: some, st: s, type: null }], (s) => [next(s, seen)]]) : [next(st, seen)];
       }));
     };
@@ -2047,7 +2241,7 @@ export async function scanJava(ctx: Ctx): Promise<JavaScanResult | null> {
     const start: Walk = { env: new Map(), passed: false, out: null, cred: false, role: false, picks: [], hits: [] };
     const passes = (r: Step) => {
       const { passed, out } = r.st;
-      if (p.mode === 'filter' || p.mode === 'gate' || p.mode === 'intercept') return passed || out === 'busy' || (out === 'away' && !r.st.cred);
+      if (p.mode === 'filter' || p.mode === 'gate' || p.mode === 'intercept' || p.mode === 'grpc') return passed || out === 'busy' || (out === 'away' && !r.st.cred);
       if (r.kind === 'throw') return p.mode === 'handler' && !/Forbidden|NotAuthorized|Unauthori[sz]ed|AccessDenied|AuthenticationException|SecurityException/.test(r.type ?? '');
       return !out || out === 'busy' || (p.mode === 'handler' && !/^(401|403|login)$/.test(out));
     };
@@ -3367,7 +3561,7 @@ export async function scanJava(ctx: Ctx): Promise<JavaScanResult | null> {
 
     return {
       framework: unit.framework ?? (strutsMaps.length ? 'Struts 2' : servlets.some(isStruts1) ? 'Struts 1' : rootsAll.length ? (usesJersey ? 'Jersey' : jaxImports.some((c) => /resteasy/.test(c.imports)) || servlets.some((s) => /resteasy/.test(s.type)) ? 'RESTEasy' : 'JAX-RS') : webClasses.some((c) => hasAnn(c.annotations, 'RestController', 'Controller')) ? 'Spring MVC' : webClasses.some(isServlet) || xml.length ? 'Java Servlet' : 'Java'),
-      authFilters, filterClasses: [...filters.map((f) => f.facts.cls), ...deploys.flatMap((d) => filtersOf(d).map((f) => f.facts.cls))].filter((c): c is JClass => !!c),
+      classOf: classOfExpr, returned, authFilters, filterClasses: [...filters.map((f) => f.facts.cls), ...deploys.flatMap((d) => filtersOf(d).map((f) => f.facts.cls))].filter((c): c is JClass => !!c),
       notes: summary.length ? summary.join(', ') : unit.boot ? null : 'No auth filter, security constraint or container login found',
       contextPath, mvcPrefix, security, secrets: xmlSec.secrets,
 
@@ -4726,7 +4920,7 @@ interface Pick { kind: 'cred' | 'req' | 'part' | 'verb' | 'switch' | 'other'; n:
 interface Walk { env: Map<string, Val>; passed: boolean; out: string | null; cred: boolean; role: boolean; picks: Pick[]; hits: { s: string; b: boolean }[] }
 interface Step { kind: 'next' | 'return' | 'throw' | 'break' | 'continue'; v: Val; st: Walk; type?: string | null }
 /** The request a filter or handler is followed for. gate: a servlet's service() that may call super.service(). */
-interface Probe { mode: 'filter' | 'jax' | 'gate' | 'handler' | 'intercept'; /** The Struts 2 action an interceptor runs in front of. */ action?: { cls: JClass | null; name: string; ns: string; method: string }; verb: string; paths: string[]; anns?: { method: Set<string>; cls: Set<string> }; params: Map<string, string>; signed?: boolean; role?: boolean;
+interface Probe { mode: 'filter' | 'jax' | 'gate' | 'handler' | 'intercept' | /** A gRPC interceptor; paths holds the full method name. */ 'grpc'; /** The Struts 2 action an interceptor runs in front of. */ action?: { cls: JClass | null; name: string; ns: string; method: string }; verb: string; paths: string[]; anns?: { method: Set<string>; cls: Set<string> }; params: Map<string, string>; signed?: boolean; role?: boolean;
   /** paths are what getServletPath() gives. full: with the context path (base) in front, as in getRequestURI(); app: below the JAX-RS application. */
   full?: string[]; app?: string[]; base?: string;
   /** The service's configuration, and which service that is. */

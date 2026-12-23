@@ -105,7 +105,11 @@ Angular, Svelte, SvelteKit). Everything else, and anything it only half understo
   `/package.Service/Method`. Message consumers and scheduled jobs keep `method: "N/A"` and the topic or job name as the path. Never key one by file and line.
 - **gRPC client calls** are read. One with a placeholder host (`{Quotes address}`) is linked by method name when a single
   service implements it. If it stays unresolved, set `url_template: "grpc://<host>/package.Service/Method"` (`grpcs` for
-  TLS) and keep `path` as the full method name. gRPC servers in Java, Python and Node.js are not read: add their methods as endpoints.
+  TLS) and keep `path` as the full method name.
+- **gRPC servers** in Go, C#, Python, Node.js, NestJS and Java are read. Not read: Kotlin and Scala, Connect, grpclib. Add
+  their methods as endpoints. An `Unknown` login on a gRPC endpoint means its server or interceptors could not be followed:
+  open the file in the notes, and check that the interceptor is on this server, refuses callers without a valid credential
+  with `UNAUTHENTICATED`, and does not skip this method.
 - **Auth the parser could not follow** shows as `Unknown` with a note that says why (a filter whose exemptions it could not
   read, a setting with no value in the source, a check that asks a database or another service). Spring Security XML,
   filters registered in code, middleware order and router scope are read: do not redo them. Read what the note names, then set `authn` / `authz` per endpoint with citations. A filter that lets some paths through is the usual gap: check
