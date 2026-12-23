@@ -2,13 +2,21 @@
  * Deterministic linker: outbound call -> target service -> target endpoint.
  *
  * Resolution strategies (each leaves a trace in `resolution`):
- *  1. env vars:      ${env:NAME[:default]} looked up in env_var facts (scope = calling service, then global), then default
+ *  1. env vars:      ${env:NAME[:default]} looked up in env_var facts (calling service, then facts of no service: those
+ *                    of the caller's own scan folder first, then any), then default
  *  2. config keys:   ${cfg:key} looked up in config facts of the calling service
  *  3. hostnames:     service names, service aliases, compose_service facts, app_name facts
  *  4. topics:        publish topic == consumer endpoint topic, both resolved through env/config, shared constants
  *                    (constant facts, e.g. a Topics class in a library repo) and queue URLs / ARNs cut to their name
  *  5. manual:        manual facts map a hostname (or url prefix) to a service
- * Paths are compared segment by segment; {placeholders} match any segment.
+ *  6. path only:     a browser or mobile app's call whose host says nothing (a same-origin path such as "/api/users",
+ *                    localhost, a base URL that could not be resolved) is matched on method and path against every
+ *                    service's endpoints; it links only when one service matches
+ *  7. sockets:       a WebSocket or socket.io client call is matched on server path (or namespace) and event name, only
+ *                    against WebSocket endpoints; a push to connected clients goes to the browser apps in the map that
+ *                    hold that socket open and listen for the event
+ * Paths are compared segment by segment; {placeholders} match any segment. An endpoint path ending in "/**" (servlet
+ * mapping "/x/*") takes everything below it, and one ending in "/*.do" every path with that extension.
  *
  * A host that matches no service is `unmapped` when it looks internal (bare name, cluster DNS, private IP, a
  * compose/app fact, a private-looking suffix or one of the taxonomy's `internal_domains`): the service exists but
@@ -55,6 +63,7 @@ export function normalizeHost(h: string): string {
     .toLowerCase()
     .replace(/\{[^}]*\}/g, '')
     .replace(/:\d+$/, '')
+    .replace(/\.$/, '') // "api.example.com." is the same host
     .replace(/\.svc(\.cluster\.local)?$/, '')
     .replace(/\.(default|[a-z0-9-]+)\.svc$/, '')
     .trim();
@@ -70,7 +79,8 @@ const PRIVATE_IP = /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/;
  * 'external' for a public host, or 'unknown' for a placeholder or the caller itself (localhost).
  */
 export function classifyHost(raw: string, internalDomains: string[], knownInternal: Set<string>): { kind: 'unmapped' | 'external' | 'unknown'; name: string; why: string } {
-  const host = raw.toLowerCase().replace(/:\d+$/, '');
+  const host = raw.toLowerCase().replace(/:\d+$/, '').replace(/\.$/, '');
+  if (/^\[?::1\]?(:\d+)?$/.test(raw.trim())) return { kind: 'unknown', name: '::1', why: 'host "::1" is the caller itself' };
   const h = normalizeHost(raw);
   if (!h || host.includes('{')) return { kind: 'unknown', name: h, why: `host is a placeholder in "${raw}"` };
   if (h === 'localhost' || /^127\./.test(h) || h === '0.0.0.0') return { kind: 'unknown', name: h, why: `host "${h}" is the caller itself` };
@@ -101,10 +111,22 @@ export function splitUrl(u: string): { scheme: string | null; host: string | nul
 export function segs(p: string): string[] {
   return p.split('?')[0].split('/').filter(Boolean);
 }
-/** Score how well a call path matches an endpoint path; -1 = no match. */
+/** Score how well a call path matches an endpoint path; -1 = no match. A wildcard scores just below the same match spelled out. */
 export function pathScore(callPath: string, epPath: string): number {
   const a = segs(callPath);
   const b = segs(epPath);
+  const last = b.at(-1);
+  if (last && a.at(-1) !== last) {
+    const under = (n: number) => pathScore(a.slice(0, n).join('/'), b.slice(0, -1).join('/'));
+    if (last === '**') {
+      const s = a.length < b.length - 1 ? -1 : under(b.length - 1);
+      return s < 0 ? -1 : Math.max(0, s - 0.25);
+    }
+    if (/^\*\.\w+$/.test(last)) {
+      const s = a.length >= b.length && a.at(-1)!.toLowerCase().endsWith(last.slice(1).toLowerCase()) ? under(b.length - 1) : -1;
+      return s < 0 ? -1 : s + 2.5;
+    }
+  }
   if (a.length !== b.length) return -1;
   let score = 0;
   for (let i = 0; i < a.length; i++) {
@@ -120,24 +142,111 @@ export function pathScore(callPath: string, epPath: string): number {
   return score;
 }
 
+/** A browser or mobile app (runtime platform set by the React pack): its calls leave from the user's device. */
+export const clientApp = (s: { data: any } | undefined) => /^(Browser|Mobile)$/.test(String(s?.data?.runtime?.platform ?? ''));
+
+/** Request-like, two-way traffic over one connection. Its paths are "<server path or namespace>[ <event>]". */
+export const isSocket = (protocol: string | null | undefined): boolean => protocol === 'WebSocket';
+/** A message from the server to clients that are already connected, over a socket they opened. */
+export const isSocketPush = (protocol: string | null | undefined): boolean => protocol === 'WebSocket_Publish';
+/** `server` tells two servers on one path apart: "/ (port 8082)". */
+export function socketParts(p: string | null | undefined): { path: string; event: string | null; server: string | null } {
+  const [, at, server] = /^(.*?)(?: \(((?:port|server) \w+)\))?$/s.exec(p ?? '')!;
+  const i = at.indexOf(' ');
+  return i < 0 ? { path: at || '/', event: null, server: server ?? null } : { path: at.slice(0, i) || '/', event: at.slice(i + 1), server: server ?? null };
+}
+/** External name of an edge to clients the map does not hold. */
+export const SOCKET_CLIENTS = 'WebSocket clients';
+
+type Match = { key: string; service: string; how: string; exact: boolean; ties: number } | { tied: string[] } | null;
+/**
+ * WebSocket endpoint for a client's connection or message. Event names must be equal. Best first: the same path; a
+ * server with no path set (accepts any); the end of a path when the base URL is unknown; for a plain connection, a
+ * GET route on the same path, since a handshake is a GET request and not every framework's sockets are recognised.
+ */
+export function matchSocket(m: Model, c: any, callPath: string, service: string | null, baseKnown: boolean, host: string | null = null): Match {
+  const want = socketParts(callPath);
+  const port = /:(\d+)$/.exec(host ?? '')?.[1];
+  const hits: { key: string; service: string; rank: number; score: number; how: string }[] = [];
+  for (const ep of m.endpoints.values()) {
+    if (service ? ep.service !== service : ep.service === c.service || clientApp(m.services.get(ep.service))) continue;
+    const d = ep.data;
+    if (!isSocket(d.protocol)) {
+      const score = !want.event && segs(want.path).length && (d.method === 'GET' || d.method === 'ANY') ? pathScore(want.path, d.path) : -1;
+      if (score >= 3) hits.push({ key: ep.key, service: ep.service, rank: 4, score, how: `matched ${d.method} ${d.path} (a WebSocket handshake is a GET request)` });
+      continue;
+    }
+    const have = socketParts(d.path);
+    if (have.event !== want.event && !(have.event === '*' && want.event)) continue;
+    // A named port settles which of two servers on one path is meant.
+    const onPort = port && have.server?.startsWith('port ') ? have.server === `port ${port}` : null;
+    if (onPort === false) continue;
+    const any = (have.event === '*' ? -1 : 0) + (onPort ? 1 : 0);
+    const score = pathScore(want.path, have.path);
+    const tail = segs(want.path);
+    if (score >= 0) hits.push({ key: ep.key, service: ep.service, rank: 0, score: score + any, how: `matched ${d.path}` });
+    else if (d.any_path) hits.push({ key: ep.key, service: ep.service, rank: 2, score: any, how: `matched ${d.path} (the server sets no path, so it accepts any)` });
+    else if (!baseKnown && tail.length && segs(have.path).length > tail.length && pathScore(tail.join('/'), segs(have.path).slice(-tail.length).join('/')) >= 3) hits.push({ key: ep.key, service: ep.service, rank: 1, score: any, how: `matched the end of ${d.path} (base URL unknown)` });
+  }
+  if (!hits.length) return null;
+  hits.sort((x, y) => x.rank - y.rank || y.score - x.score);
+  const top = hits.filter((h) => h.rank === hits[0].rank && h.score === hits[0].score);
+  const services = [...new Set(top.map((h) => h.service))];
+  if (services.length > 1) return { tied: services };
+  return { key: top[0].key, service: top[0].service, how: top[0].how, exact: top[0].rank === 0, ties: top.length - 1 };
+}
+
+/**
+ * Endpoint for a client app's call from its method and path alone. Tried in order: the whole path; when the base URL
+ * is unknown (it may hold a prefix), the end of an endpoint's path; the path without a leading "/api" (a proxy that
+ * strips it). At least one literal segment must match. Several services matching equally well is no answer. A call to
+ * the app's own origin goes to its own API routes first (Next.js).
+ */
+export function matchByPath(m: Model, c: any, callPath: string, baseKnown: boolean, sameOrigin = false): Match {
+  const want = segs(callPath);
+  if (!want.length) return null;
+  const hits: { key: string; service: string; rank: number; score: number; how: string }[] = [];
+  for (const ep of m.endpoints.values()) {
+    const method = ep.data.method;
+    const own = ep.service === c.service;
+    if (method === 'N/A' || (own ? !sameOrigin : clientApp(m.services.get(ep.service)))) continue;
+    if (c.method && method && c.method !== method && method !== 'ANY') continue;
+    const have = segs(ep.data.path);
+    const tries: [number, string[], string[], string][] = [[own ? -1 : 0, want, have, `matched ${ep.data.path}`]];
+    if (own) tries.length = 1;
+    else if (!baseKnown && have.length > want.length) tries.push([1, want, have.slice(-want.length), `matched the end of ${ep.data.path} (base URL unknown)`]);
+    if (!own && want.length > 1 && /^api$/i.test(want[0])) tries.push([2, want.slice(1), have, `matched ${ep.data.path} without the /${want[0]} prefix`]);
+    for (const [rank, a, b, how] of tries) {
+      const score = pathScore(a.join('/'), b.join('/'));
+      if (score < 2.5) continue; // one literal segment, or a wildcard's literal part
+      hits.push({ key: ep.key, service: ep.service, rank, score, how });
+      break;
+    }
+  }
+  if (!hits.length) return null;
+  hits.sort((x, y) => x.rank - y.rank || y.score - x.score);
+  const top = hits.filter((h) => h.rank === hits[0].rank && h.score === hits[0].score);
+  const services = [...new Set(top.map((h) => h.service))];
+  if (services.length > 1) return { tied: services };
+  return { key: top[0].key, service: top[0].service, how: top[0].how, exact: top[0].rank <= 0, ties: top.length - 1 };
+}
+
 export function link(m: Model): Edge[] {
   const hostIdx = new Map<string, { svc: string; how: string }>();
-  for (const s of m.services.values()) {
-    hostIdx.set(s.name.toLowerCase(), { svc: s.name, how: 'service name' });
-    for (const a of s.data.aliases ?? []) hostIdx.set(normalizeHost(a), { svc: s.name, how: 'service alias' });
-  }
-  const env = new Map<string, string>(); // "scope|NAME" -> value
-  const cfg = new Map<string, string>();
+  for (const s of m.services.values()) hostIdx.set(s.name.toLowerCase(), { svc: s.name, how: 'service name' });
+  // A service's own name beats another's alias.
+  for (const s of m.services.values())
+    for (const a of s.data.aliases ?? []) if (!hostIdx.has(normalizeHost(a))) hostIdx.set(normalizeHost(a), { svc: s.name, how: 'service alias' });
+  const { env, cfg } = factValues(m);
   for (const f of m.facts) {
-    if (f.kind === 'env_var' && f.value != null) env.set(`${f.scope ?? ''}|${f.name}`, f.value);
-    else if (f.kind === 'config' && f.value != null) cfg.set(`${f.scope ?? ''}|${f.name}`, f.value);
-    else if ((f.kind === 'compose_service' || f.kind === 'app_name' || f.kind === 'manual') && f.value && m.services.has(f.value))
+    if ((f.kind === 'compose_service' || f.kind === 'app_name' || f.kind === 'manual') && f.value && m.services.has(f.value))
       hostIdx.set(normalizeHost(f.name), { svc: f.value, how: `${f.kind} fact` });
   }
-  const consts = new Map<string, Set<string>>(); // constant name (qualified and bare) -> values
+  const consts = new Map<string, Set<string>>(); // constant name (qualified and bare), and "service|name" for one in a service's folder -> values
   for (const f of m.facts)
     if (f.kind === 'constant' && f.value != null)
-      for (const n of new Set([f.name, String(f.name).split('.').pop()])) (consts.get(n) ?? consts.set(n, new Set()).get(n)!).add(String(f.value));
+      for (const n of new Set<string>([f.name, String(f.name).split('.').pop()!]))
+        for (const k of f.scope ? [n, `${f.scope}|${n}`] : [n]) (consts.get(k) ?? consts.set(k, new Set()).get(k)!).add(String(f.value));
   const topicOf = (raw: string, scope: string, trace: string[]) => resolveTopic(raw, scope, env, cfg, consts, trace);
   // Hosts named by deployment facts whose service was not uploaded: still internal.
   const knownInternal = new Set<string>();
@@ -153,6 +262,8 @@ export function link(m: Model): Edge[] {
     }
 
   const edges: Edge[] = [];
+  /** Pushes wait until every connection is linked: the connections say who is listening. */
+  const pushes: ((status: Edge['status'], extra: Partial<Edge>) => Edge)[] = [];
   for (const c of m.calls.values()) {
     const from = m.services.get(c.service)!;
     const base = (status: Edge['status'], extra: Partial<Edge>): Edge => {
@@ -185,6 +296,10 @@ export function link(m: Model): Edge[] {
       };
     };
 
+    if (isSocketPush(c.protocol)) {
+      pushes.push((status, extra) => base(status, { path: c.topic ?? c.path ?? null, ...extra }));
+      continue;
+    }
     // Topics
     if (PUBLISH.test(c.protocol)) {
       const trace: string[] = [];
@@ -206,16 +321,33 @@ export function link(m: Model): Edge[] {
     let url = c.url_template ?? '';
     if (!url && c.host?.value) url = (c.host.kind === 'env' ? `\${env:${c.host.value}${c.host.default ? ':' + c.host.default : ''}}` : c.host.value) + (c.path ?? '');
     url = resolveStr(url, c.service, env, cfg, trace);
-    const { scheme, host, path } = splitUrl(url);
-    const tls = c.tls ?? (scheme === 'https' || scheme === 'grpcs' ? true : scheme === 'http' ? false : null);
+    const { scheme, host: rawHost, path } = splitUrl(url);
+    // user:password@host: the credentials are not part of the host, and must not reach target names or traces.
+    const host = scheme && rawHost ? rawHost.replace(/^.*@/, '') : rawHost;
+    const tls = c.tls ?? (scheme === 'https' || scheme === 'grpcs' || scheme === 'wss' ? true : scheme === 'http' || scheme === 'ws' ? false : null);
+    /** Strategy 6. Returns true when it settled the call (linked, or tied between services). */
+    const pathOnly = (why: string, baseKnown: boolean): boolean => {
+      if (!clientApp(from)) return false;
+      const r = isSocket(c.protocol) ? matchSocket(m, c, path, null, baseKnown, host) : matchByPath(m, c, path, baseKnown, !host);
+      if (!r) return false;
+      if ('tied' in r) {
+        edges.push(base('unresolved', { path, resolution: [...trace, why, `${c.method ?? ''} ${path} matches endpoints of ${r.tied.join(', ')} equally well; a manual fact or the app's base URL would settle it`] }));
+        return true;
+      }
+      trace.push(why, `${c.method ?? ''} ${path} ${r.how} of ${r.service}${r.ties ? ` (${r.ties} other equal matches)` : ''}`);
+      edges.push(base('linked', { tls: (scheme === 'https' || scheme === 'wss') && host && classifyHost(host, [], new Set()).kind !== 'unknown' ? true : null, path, to_service: r.service, to_endpoint: r.key, confidence: r.exact && !r.ties ? 'Medium' : 'Low', resolution: trace }));
+      return true;
+    };
     if (!host || host.includes('${')) {
-      edges.push(base('unresolved', { tls, resolution: [...trace, `host could not be resolved from "${c.url_template ?? ''}"`] }));
+      if (pathOnly(host ? `base URL could not be resolved from "${c.url_template ?? ''}"` : `"${path}" has no host: a same-origin call from ${from.data.runtime?.platform === 'Mobile' ? 'a mobile' : 'a browser'} app`, !host)) continue;
+      edges.push(base('unresolved', { tls, resolution: [...trace, clientApp(from) && !host ? `no endpoint in the map matches ${c.method ?? ''} ${path}` : `host could not be resolved from "${c.url_template ?? ''}"`] }));
       continue;
     }
     const h = normalizeHost(host);
     const hit = hostIdx.get(h) ?? hostIdx.get(h.split('.')[0]);
     if (!hit) {
       const t = classifyHost(host, internalDomains, knownInternal);
+      if (t.kind === 'unknown' && pathOnly(t.why, !host.includes('{'))) continue;
       if (t.kind === 'external') edges.push(base('external', { tls, path, external_name: t.name, target_host: t.name, confidence: 'Medium', resolution: [...trace, t.why] }));
       else if (t.kind === 'unmapped') edges.push(base('unmapped', { tls, path, target_host: t.name, confidence: 'Medium', resolution: [...trace, t.why] }));
       else edges.push(base('unresolved', { tls, resolution: [...trace, t.why] }));
@@ -223,6 +355,12 @@ export function link(m: Model): Edge[] {
     }
     trace.push(`host "${h}" -> ${hit.svc} (${hit.how})`);
     const target = m.services.get(hit.svc)!;
+    if (isSocket(c.protocol)) {
+      const r = matchSocket(m, c, path, hit.svc, true, host);
+      if (r && 'key' in r) edges.push(base('linked', { tls, path, to_service: hit.svc, to_endpoint: r.key, confidence: r.exact && !r.ties ? 'High' : 'Medium', resolution: [...trace, `${path} ${r.how}`] }));
+      else edges.push(base('service_only', { tls, path, to_service: hit.svc, confidence: 'Medium', resolution: [...trace, `no WebSocket endpoint of ${hit.svc} matches ${path}`] }));
+      continue;
+    }
     let best: { k: string; s: number } | null = null;
     let ties = 0;
     for (const k of target.endpoint_keys) {
@@ -243,17 +381,33 @@ export function link(m: Model): Edge[] {
       edges.push(base('service_only', { tls, path, to_service: hit.svc, confidence: 'Medium', resolution: trace }));
     }
   }
+  const open = edges.filter((e) => isSocket(e.protocol) && e.to_service && Array.isArray(m.calls.get(e.call_key)?.listens));
+  for (const make of pushes) {
+    const probe = make('external', { external_name: SOCKET_CLIENTS, target_host: SOCKET_CLIENTS, confidence: 'Medium' });
+    const want = socketParts(probe.path);
+    const apps = new Map<string, Edge>();
+    for (const e of open) {
+      const at = socketParts(e.to_endpoint ? m.endpoints.get(e.to_endpoint)!.data.path : e.path);
+      const heard = m.calls.get(e.call_key).listens as string[];
+      if (e.to_service === probe.from_service && !apps.has(e.from_service) && pathScore(at.path, want.path) >= 0 && (!want.event || heard.includes(want.event) || heard.includes('*'))) apps.set(e.from_service, e);
+    }
+    if (!apps.size) edges.push({ ...probe, resolution: [`sent to clients connected to ${want.path}; no app in the map ${want.event ? `listens for "${want.event}" there` : 'opens that socket'}`] });
+    // The app has no endpoint of its own to link to: it receives this over the connection it opened.
+    for (const [app, e] of apps) edges.push(make('service_only', { to_service: app, tls: e.tls, confidence: e.confidence, resolution: [`${app} is connected to ${want.path}${want.event ? ` and listens for "${want.event}"` : ''}`] }));
+  }
   return edges;
 }
 
 /**
  * A topic or queue name as both ends know it: config placeholders substituted, a bare {CONSTANT} looked up in
- * constant facts (only when the name has one value), and SQS queue URLs / SNS-SQS ARNs cut to the queue or topic name.
+ * constant facts (the caller's own constant first, else the name must have one value), and SQS queue URLs / SNS-SQS ARNs cut to the queue or topic name.
  */
 export function resolveTopic(raw: string, scope: string, env: Map<string, string>, cfg: Map<string, string>, consts: Map<string, Set<string>>, trace: string[]): string {
   let t = resolveStr(raw.trim(), scope, env, cfg, trace);
   t = t.replace(/^\{([\w.]+)\}$/, (all, n: string) => {
-    const vs = consts.get(n) ?? consts.get(n.split('.').pop()!);
+    const bare = n.split('.').pop()!;
+    const own = [consts.get(`${scope}|${n}`), consts.get(`${scope}|${bare}`)].find((x) => x?.size === 1);
+    const vs = own ?? consts.get(n) ?? consts.get(bare);
     if (vs?.size !== 1) return all;
     const v = [...vs][0];
     trace.push(`constant ${n} = ${v}`);
@@ -283,6 +437,34 @@ export function globRe(g: string): RegExp {
     else r += c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   }
   return new RegExp(`^${r}$`);
+}
+
+/**
+ * Env and config values as "service|NAME", or "|NAME" for facts of no service. Two scan folders can set the same
+ * variable differently outside every service: each service then gets the value of its own folder.
+ */
+export function factValues(m: Model): { env: Map<string, string>; cfg: Map<string, string> } {
+  const env = new Map<string, string>();
+  const cfg = new Map<string, string>();
+  const at = (d: any) => `${d.repo}\u0000${d.path_prefix ?? ''}`;
+  const folders = new Map<string, { to: Map<string, string>; name: string; value: string }[]>();
+  for (const f of m.facts) {
+    const to = f.value == null ? null : f.kind === 'env_var' ? env : f.kind === 'config' ? cfg : null;
+    if (!to) continue;
+    to.set(`${f.scope ?? ''}|${f.name}`, f.value);
+    if (!f.scope && f.repo) (folders.get(at(f)) ?? folders.set(at(f), []).get(at(f))!).push({ to, name: f.name, value: f.value });
+  }
+  if (folders.size > 1)
+    for (const s of m.services.values()) {
+      const own = new Set<string>(); // set here, so a later file of the folder wins as it does globally
+      for (const { to, name, value } of folders.get(at(s.data)) ?? []) {
+        const k = `${s.name}|${name}`;
+        if (to.has(k) && !own.has(k)) continue;
+        to.set(k, value);
+        own.add(k);
+      }
+    }
+  return { env, cfg };
 }
 
 /** Substitutes ${env:NAME[:default]} and ${cfg:key[:default]} placeholders. */

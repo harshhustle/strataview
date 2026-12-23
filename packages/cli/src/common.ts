@@ -60,7 +60,10 @@ export interface Citation {
   line_end?: number;
   snippet?: string | null;
 }
+/** A service a person declared in .strataview.yml: language packs treat its folder as a service root with that name. */
+export interface Declared { name: string; dir: string; framework?: string; tier?: string; language?: string }
 export class Ctx {
+  declared: Declared[] = [];
   constructor(public root: string, public repo: string | null, public sha: string | null) {}
   rel(f: string) {
     return path.relative(this.root, f).split(path.sep).join('/');

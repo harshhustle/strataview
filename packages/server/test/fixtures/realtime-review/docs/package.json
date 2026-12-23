@@ -1,0 +1,1 @@
+{ "name": "docs", "dependencies": { "express":"^4","socket.io":"^4","express-session":"^1","passport":"^0.7","jsonwebtoken":"^9","rate-limiter-flexible":"^5" } }

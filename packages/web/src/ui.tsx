@@ -5,7 +5,7 @@ export const cx = (...c: (string | false | null | undefined)[]) => c.filter(Bool
 /** Model values are identifiers (JWT_Custom); people read words. Anything not listed only loses its underscores. */
 const WORDS: Record<string, string> = {
   Public_Internet: 'Internet', Partner_External: 'Partner', Internal_Mesh: 'Internal', JWT_Custom: 'Custom JWT', OAuth2_Bearer_JWT: 'OAuth2 JWT', Session_Cookie: 'Session cookie',
-  HTTP_Basic: 'HTTP Basic', API_Key: 'API key', Custom_Middleware: 'Custom middleware', Authenticated_Only: 'Any signed-in user', RBAC: 'Role-based', ABAC: 'Attribute-based',
+  HTTP_Basic: 'HTTP Basic', HTTP_Digest: 'HTTP Digest', mTLS_Client_Cert: 'Client certificate', Custom_Filter: 'Custom filter', WebSocket_Publish: 'WebSocket push', SSE: 'Server-sent events', API_Key: 'API key', Custom_Middleware: 'Custom middleware', Authenticated_Only: 'Any signed-in user', RBAC: 'Role-based', ABAC: 'Attribute-based',
   Deny_All: 'Denied to all', Bean_Validation: 'Bean Validation', Accepted_Risk: 'Accepted risk', False_Positive: 'False positive', DB_Query: 'Database', none: 'None', Internal_Core: 'Internal core',
   forwarded_user_token: 'User token forwarded', service_credential: 'Service credential', Internal_Service: 'Internal service',
 };
@@ -128,7 +128,7 @@ export function tone(kind: 'authn' | 'authz' | 'validation' | 'transport' | 'ide
   if (/^(N\/A|—|Not in map|Third party)$/.test(s)) return 'na';
   if (/Unknown/.test(s)) return 'warn';
   switch (kind) {
-    case 'authn': return s === 'None' ? 'bad' : /HTTP_Basic|Custom|Session/.test(s) ? 'warn' : 'good';
+    case 'authn': return s === 'None' ? 'bad' : /HTTP_Basic|HTTP_Digest|Custom|Session/.test(s) ? 'warn' : 'good';
     case 'authz': return s === 'None' ? 'bad' : /Authenticated_Only/.test(s) ? 'warn' : 'good';
     case 'validation': return s === 'None' ? 'bad' : 'good';
     case 'transport': return /Plain|HTTP\b|tls off/i.test(s) && !/HTTPS|TLS on/i.test(s) ? 'warn' : 'good';

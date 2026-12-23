@@ -10,17 +10,21 @@
  *    calls, database/sql / sqlx / GORM, MongoDB collections, go-redis, Kafka, AMQP, SQS, SNS and Redis pub/sub publishes
  *  - consumers (kafka-go readers, sarama consumer groups, confluent-kafka, amqp Consume, SQS receive loops, go-redis
  *    Subscribe / PSubscribe) and scheduled jobs (robfig/cron, gocron) walked into their handlers like routes
+ *  - WebSocket endpoints: a route whose handler upgrades the connection (gorilla/websocket, coder or nhooyr websocket,
+ *    gobwas/ws, fiber's websocket.New); what it writes to the connection is WebSocket_Publish
  *  - request fields: Param / Query / PostForm / Bind targets (struct json tags), r.URL.Query(), chi.URLParam, mux.Vars
  *  - auth: middleware names, Authorization headers and JWT parsing in the handler
  *  - validation: binding / validate struct tags, validator.Struct
  */
 import path from 'node:path';
 import { Ctx, underCall, parserFor, read, walkFiles, exists, joinPath, normPath, type Node } from './common.ts';
+import { declaredFor, nearest, socketAt } from './node.ts';
 import { Stores, Reacher, emitSteps, constantFacts, unresolvedTopic, authOf, validationOf, engineOf, routePath, newSignals, SQL_RE, AUTH_NAME, type Step, type AuthSignals } from './pack.ts';
 
 const ROUTER_LIBS: [RegExp, string][] = [[/github\.com\/gin-gonic\/gin/, 'gin'], [/github\.com\/labstack\/echo/, 'echo'], [/github\.com\/go-chi\/chi/, 'chi'], [/github\.com\/gorilla\/mux/, 'gorilla/mux'], [/github\.com\/gofiber\/fiber/, 'fiber'], [/github\.com\/julienschmidt\/httprouter/, 'httprouter']];
 /** go.mod entries that make a module a worker service even when it serves no HTTP. */
 const WORKER_LIBS = /segmentio\/kafka-go|(IBM|Shopify)\/sarama|confluent-kafka-go|amqp091-go|streadway\/amqp|aws-sdk-go(-v2)?\/service\/sqs|aws-sdk-go\b|redis\/go-redis|go-redis\/redis|robfig\/cron|go-co-op\/gocron/;
+const WS_LIBS = /gorilla\/websocket|(nhooyr\.io|coder)\/websocket|gobwas\/ws|gofiber\/(contrib\/|websocket)/;
 const VERB_NAMES: Record<string, string> = { get: 'GET', post: 'POST', put: 'PUT', delete: 'DELETE', patch: 'PATCH', head: 'HEAD', options: 'OPTIONS', any: 'ANY', all: 'ANY' };
 const MONGO_OPS = /^(Find|FindOne|InsertOne|InsertMany|UpdateOne|UpdateMany|UpdateByID|DeleteOne|DeleteMany|ReplaceOne|Aggregate|CountDocuments|FindOneAndUpdate|FindOneAndDelete|FindOneAndReplace|BulkWrite|Distinct)$/;
 const REDIS_OPS = /^(Get|Set|SetEX|SetNX|HGet|HSet|HGetAll|HDel|Del|Expire|Incr|Decr|LPush|RPush|LPop|RPop|SAdd|SRem|SMembers|ZAdd|ZRange|Exists|MGet|MSet)$/;
@@ -71,7 +75,10 @@ const snakePlural = (s: string) => {
 };
 
 export async function scanGo(ctx: Ctx, taken: Set<string>) {
-  const mods = walkFiles(ctx.root, (f) => path.basename(f) === 'go.mod').map((f) => path.dirname(f)).filter((d) => !taken.has(d));
+  const modDirs = walkFiles(ctx.root, (f) => path.basename(f) === 'go.mod').map((f) => path.dirname(f)).filter((d) => !taken.has(d));
+  // A declared folder inside a module (cmd/worker): its own service, with the module packages it imports.
+  const declared = declaredFor(ctx, new Set([...taken, ...modDirs]), 'go', /^go/i).filter((d) => nearest(ctx, d.dir, 'go.mod'));
+  const mods = [...modDirs, ...declared.map((d) => d.dir)];
   if (!mods.length) return null;
   const parser = await parserFor('go');
   const out = { services: [] as any[], endpoints: [] as any[], outbound_calls: [] as any[], datastores: [] as any[], routing_facts: [] as any[], stats: { go_services: 0, go_files: 0 } as Record<string, number>, reach: null as any };
@@ -79,10 +86,21 @@ export async function scanGo(ctx: Ctx, taken: Set<string>) {
   const reacher = new Reacher();
 
   for (const dir of mods) {
-    const gomod = read(path.join(dir, 'go.mod'));
+    const decl = declared.find((d) => d.dir === dir);
+    const modDir = decl ? path.dirname(nearest(ctx, dir, 'go.mod')!) : dir;
+    const gomod = read(path.join(modDir, 'go.mod'));
     const modulePath = /^module\s+(\S+)/m.exec(gomod)?.[1] ?? '';
     const nested = mods.filter((d) => d !== dir && d.startsWith(dir + path.sep));
     const files = walkFiles(dir, (f) => f.endsWith('.go') && !f.endsWith('_test.go'), (d) => nested.includes(d) || /[\\/](testdata|vendor|mocks?|docs)$/.test(d));
+    if (decl) {
+      const has = new Set(files);
+      for (const f of files)
+        for (const x of read(f).matchAll(/"([^"\s]+)"/g)) {
+          if (!modulePath || !x[1].startsWith(`${modulePath}/`)) continue;
+          const pkgDir = path.join(modDir, x[1].slice(modulePath.length));
+          if (exists(pkgDir)) for (const g of walkFiles(pkgDir, (y) => y.endsWith('.go') && !y.endsWith('_test.go') && path.dirname(y) === pkgDir)) if (!has.has(g)) { has.add(g); files.push(g); }
+        }
+    }
     // ---- index packages
     const pkgs = new Map<string, GoPkg>();
     let servesHttp = false;
@@ -135,19 +153,19 @@ export async function scanGo(ctx: Ctx, taken: Set<string>) {
       }
     }
     out.stats.go_files += files.length;
-    const fw = ROUTER_LIBS.find(([re]) => re.test(gomod))?.[1] ?? (servesHttp ? 'net/http' : WORKER_LIBS.test(gomod) ? 'Go worker' : null);
+    const fw = ROUTER_LIBS.find(([re]) => re.test(gomod))?.[1] ?? (servesHttp ? 'net/http' : WORKER_LIBS.test(gomod) || decl ? 'Go worker' : null);
     if (!fw) continue;
-    const svc = path.basename(dir);
+    const svc = decl?.name ?? ctx.declared.find((d) => d.dir === dir)?.name ?? path.basename(dir);
     const service: any = {
-      name: svc, repo: ctx.repo, repo_path: ctx.rel(dir) || '.', language: 'Go', framework: fw, aliases: [svc, modulePath.split('/').pop()].filter((v, i, a) => v && a.indexOf(v) === i),
-      runtime: { platform: exists(path.join(dir, 'Dockerfile')) ? 'Docker' : null, port: null }, secret_management: [], citations: [ctx.citeLine(path.join(dir, 'go.mod'), 1)],
+      name: svc, repo: ctx.repo, repo_path: ctx.rel(dir) || '.', language: 'Go', framework: decl?.framework ?? fw, detected_by: decl ? 'declared in .strataview.yml' : fw === 'net/http' ? 'go.mod, and the code serves net/http' : `go.mod requires ${fw === 'Go worker' ? WORKER_LIBS.exec(gomod)![0] : fw}`, aliases: decl ? [svc] : [svc, modulePath.split('/').pop()].filter((v, i, a) => v && a.indexOf(v) === i),
+      runtime: { platform: exists(path.join(dir, 'Dockerfile')) ? 'Docker' : null, port: null }, secret_management: [], citations: [ctx.citeLine(path.join(modDir, 'go.mod'), 1)],
     };
     if (/front-?end|gateway|bff|web|ui/i.test(svc)) service.consumer_type = /bff/i.test(svc) ? 'BFF' : 'Gateway';
     out.services.push(service);
     out.stats.go_services++;
     const stores = new Stores(svc);
     const sqlEngine = engineOf(gomod.match(/github\.com\/(lib\/pq|jackc\/pgx|go-sql-driver\/mysql|mattn\/go-sqlite3|denisenkom\/go-mssqldb|microsoft\/go-mssqldb)|gorm\.io\/driver\/(postgres|mysql|sqlite|sqlserver)/)?.[0] ?? '') ?? 'SQL';
-    const pkgOfImport = (ip: string): GoPkg | null => (modulePath && (ip === modulePath || ip.startsWith(modulePath + '/')) ? pkgs.get(path.join(dir, ip.slice(modulePath.length))) ?? null : null);
+    const pkgOfImport = (ip: string): GoPkg | null => (modulePath && (ip === modulePath || ip.startsWith(modulePath + '/')) ? pkgs.get(path.join(modDir, ip.slice(modulePath.length))) ?? null : null);
     const allMethods = (name: string) => [...pkgs.values()].flatMap((p) => (p.methods.get(name) ?? []).map((x) => ({ ...x, pkg: p })));
     const findStruct = (t: string, near: GoPkg) => near.structs.get(t) ?? [...pkgs.values()].map((p) => p.structs.get(t)).find(Boolean) ?? null;
     const isIface = (t: string) => [...pkgs.values()].some((p) => p.ifaces.has(t));
@@ -369,31 +387,56 @@ export async function scanGo(ctx: Ctx, taken: Set<string>) {
       }
       addRoute(call, gf, env, method, raw, a.slice(1));
     }
+    /** go.mod also lists what other modules need; only code that imports a WebSocket library can upgrade. */
+    const wsImported = [...pkgs.values()].some((p) => p.files.some((gf) => [...gf.imports.values()].some((ip) => WS_LIBS.test(ip))));
     function addRoute(call: Node, gf: GoFile, env: RouterEnv, method: string, raw: string, rest: Node[]) {
       expected++;
       const full = normPath(routePath(joinPath(env.prefix, raw)));
-      const key = `${svc}|${method}|${full}`;
-      if (seen.has(key)) return;
-      seen.add(key);
       // gin / chi / fiber: middleware..., handler last; echo: handler first, middleware after
       const handlerArg = fw === 'echo' ? rest[0] : rest.filter(isHandlerArg).at(-1) ?? rest.at(-1);
       const mws = [...env.mws, ...rest.filter((x) => x !== handlerArg).map(mwName)];
       const cite = ctx.cite(gf.file, call);
       const h = handlerArg ? resolveHandler(handlerArg, gf) : null;
+      const socket = /^(ANY|GET)$/.test(method) && wsImported && (/^websocket\.New\(/.test(handlerArg?.text ?? '') || (!!h && upgrades(h)));
+      if (socket) method = 'WS';
+      const key = `${svc}|${method}|${full}`;
+      if (seen.has(key)) return;
+      seen.add(key);
       const fields = new Map<string, any>();
       const signals = newSignals();
       const steps: Step[] = [];
       if (h) walk(h.node, h.file, key, steps, fields, signals, new Set(), 0);
       for (const p of [...full.matchAll(/\{(\w+)\}/g)].map((x) => x[1])) if (!fields.has(`path.${p}`)) fields.set(`path.${p}`, { name: p, location: 'path', required: true });
       const ep: any = {
-        key, service: svc, protocol: 'REST', method, path: full,
+        key, service: svc, protocol: socket ? 'WebSocket' : 'REST', method, path: full,
         handler: { file: ctx.rel(h?.file.file ?? gf.file), symbol: handlerArg?.type === 'func_literal' ? 'func literal' : handlerArg?.text.slice(0, 80) ?? null, ...(h ? { line_start: h.node.startPosition.row + 1, line_end: h.node.endPosition.row + 1 } : {}) },
         citations: [cite], request_schema: [...fields.values()],
       };
       Object.assign(ep, authOf(cite, { route: mws.filter((x) => AUTH_NAME.test(x)), global: [], signals }));
-      ep.input_validation = validationOf(cite, signals.validators, ep.request_schema);
+      ep.input_validation = validationOf(cite, signals.validators, ep.request_schema, socket);
+      if (socket && ep.authn.mechanism === 'None') ep.authn.notes = 'No check found before the connection is upgraded: no auth middleware, session or token handling';
       ep.execution_steps = emitSteps(svc, key, steps, stores, out.outbound_calls);
       out.endpoints.push(ep);
+    }
+    /** The handler, or a function it hands the request to, turns the connection into a WebSocket. */
+    function upgrades(h: { node: Node; file: GoFile }, depth = 0): boolean {
+      const body = h.node.childForFieldName('body');
+      if (!body) return false;
+      if (/\bwebsocket\.Accept\(|\bws\.UpgradeHTTP\(/.test(body.text)) return true;
+      const recv = h.node.type === 'method_declaration' ? baseType(h.node.childForFieldName('receiver')?.namedChildren[0]?.childForFieldName('type')?.text ?? '') : null;
+      const params = h.node.childForFieldName('parameters')?.text ?? '';
+      // upgrader.Upgrade(w, r, header): billing.Upgrade(plan) and the service's own methods are something else.
+      const upgrade = (c: Node) => {
+        const f = c.childForFieldName('function')!;
+        if (f.type !== 'selector_expression' || f.childForFieldName('field')!.text !== 'Upgrade') return false;
+        const a = argsOf(c);
+        return a.length >= 3 && (/(^|\.)Request(\(\))?$/.test(a[1].text) || new RegExp(`\\b${a[1].text.replace(/\W/g, '')}\\s+\\*http\\.Request\\b`).test(params)) && !resolveCallee(c, h.file, h.node, recv);
+      };
+      if (descend(body, 'call_expression').some(upgrade)) return true;
+      return depth < 2 && descend(body, 'call_expression').some((c) => {
+        const t = resolveCallee(c, h.file, h.node, recv);
+        return !!t && /http\.ResponseWriter|gin\.Context|echo\.Context/.test(t.node.childForFieldName('parameters')?.text ?? '') && upgrades(t, depth + 1);
+      });
     }
     function resolveHandler(n: Node, gf: GoFile): { node: Node; file: GoFile } | null {
       const pkg = pkgs.get(gf.pkgDir)!;
@@ -600,8 +643,9 @@ export async function scanGo(ctx: Ctx, taken: Set<string>) {
             addTriggered(gf, call, 'Scheduled', h ? symOf(h) : when, h, { schedule: when });
           }
         }
-    if (fw === 'Go worker' && !seen.size) {
-      // Worker libraries but no consumer or job: a library module, not a service.
+    if (!decl && !seen.size && (fw === 'Go worker' || declared.some((d) => d.dir.startsWith(dir + path.sep)))) {
+      // Worker libraries but no consumer or job: a library module, not a service. Likewise a module whose code all
+      // belongs to services declared inside it.
       out.services.pop();
       out.stats.go_services--;
       continue;
@@ -659,6 +703,23 @@ export async function scanGo(ctx: Ctx, taken: Set<string>) {
             if (fdef.validated) signals.validators.add(fw === 'gin' && /Bind/.test(meth) ? 'gin binding (validator)' : 'go-playground/validator');
           }
           if (meth === 'Decode' && !/Body/.test(op?.text ?? '')) fields.delete(`${loc}.`);
+        }
+        const sock = socketAt(epKey);
+        if (sock != null) {
+          // Messages from and to the client: conn.ReadJSON(&m), json.Unmarshal(raw, &m), wsjson.Read(ctx, conn, &m); conn.WriteJSON(v)
+          if (/^(ReadJSON|Unmarshal)$/.test(meth) || ft === 'wsjson.Read') {
+            const last = a.at(-1);
+            const t = last?.type === 'unary_expression' ? typeOfExpr(last.childForFieldName('operand')!, gf, fn, recvType) : null;
+            for (const x of structFields(t, gf)) { fields.set(`message.${x.name}`, { name: x.name, location: 'message' }); if (x.validated && /validate\.Struct\(|\.Validate\(\)/.test(text)) signals.validators.add('go-playground/validator'); }
+            continue;
+          }
+          if (/^(WriteJSON|WriteMessage|WriteServerMessage|WriteServerText)$/.test(meth) || ft === 'wsjson.Write' || (meth === 'Write' && /conn|ws|sock/i.test(op?.text ?? '') && /websocket\.Message/.test(call.text))) {
+            if (/CloseMessage|PingMessage|PongMessage/.test(call.text)) continue;
+            const v = meth === 'WriteJSON' ? a[0] : ft === 'wsjson.Write' ? a[2] : null;
+            const t = v ? typeOfExpr(v.type === 'unary_expression' ? v.childForFieldName('operand')! : v, gf, fn, recvType) : null;
+            steps.push({ kind: 'publish', protocol: 'WebSocket_Publish', topic: sock, summary: `Push ${sock} to connected clients`, citation: cite, fields: structFields(t, gf).map((x) => ({ name: x.name })) });
+            continue;
+          }
         }
         // HTTP clients
         if (/^http\.(Get|Post|PostForm|Head)$/.test(ft) || (op && /client|http|cli/i.test(op.text) && /^(Get|Post|PostForm|Head)$/.test(meth) && !/router|mux|group|^r$|^e$|app/i.test(op.text))) {

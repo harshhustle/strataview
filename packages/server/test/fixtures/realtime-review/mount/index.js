@@ -1,0 +1,10 @@
+import express from 'express'; import expressWs from 'express-ws'; import session from 'express-session';
+import live from './live.js'; import { requireAuth } from './auth.js'; import open from './open.js';
+const app = express(); expressWs(app);
+app.use(session({ secret: 'x' }));
+app.ws('/early', (ws) => { ws.on('message', (m) => ws.send(m)); });
+app.use('/live', requireAuth, live);
+app.use('/open', open);
+app.use('/api', requireAuth);
+app.ws('/api/x', (ws) => { ws.on('message', (m) => ws.send(m)); });
+app.ws('/other', (ws, req) => { const lang = req.cookies.lang; ws.on('message', (m) => ws.send(m)); });

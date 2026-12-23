@@ -1,0 +1,1 @@
+{ "name": "talk-web", "dependencies": { "react": "^18.0.0", "react-dom": "^18.0.0", "socket.io-client": "^4.7.0" }, "devDependencies": { "vite": "^5.0.0" } }

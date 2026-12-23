@@ -12,34 +12,49 @@ import { trackedBranch } from './store.ts';
 /**
  * What an agent must check out to read the code the model describes: the repo's remote, the branch that feeds the
  * live model and the exact commit of its latest full scan. Citation file paths are relative to path_prefix inside
- * the git repo. null when nothing is known about the repo.
+ * the git repo. null when nothing is known about the repo. `prefix` picks one scan folder of a repo that is scanned
+ * folder by folder (a service's own path_prefix); without it, the folder scanned last.
  */
-export function checkout(m: Model, repo: string | null | undefined) {
+export function checkout(m: Model, repo: string | null | undefined, prefix?: string | null) {
   if (!repo) return null;
   const r = m.repos.get(repo);
   if (!r) return { repo, note: 'no scan with git details yet; rescan with the current CLI to record remote, branch and commit' };
   const tracked = trackedBranch(r);
+  const scan = prefix === undefined ? undefined : m.scans.find((s) => s.repo === repo && (s.path_prefix ?? null) === prefix);
+  // The repo row describes the latest scan, of whichever folder.
+  const latest = !scan || (r.path_prefix ?? null) === prefix;
+  const branch = scan?.branch ?? r.last_branch;
   const notes: string[] = [];
-  if (r.last_branch && tracked && r.last_branch !== tracked) notes.push(`latest scan came from "${r.last_branch}", not the tracked branch "${tracked}"`);
-  if (r.last_dirty) notes.push('latest scan had uncommitted changes; some cited lines may not exist at this commit');
+  if (branch && tracked && branch !== tracked) notes.push(`latest scan came from "${branch}", not the tracked branch "${tracked}"`);
+  if (latest && r.last_dirty) notes.push('latest scan had uncommitted changes; some cited lines may not exist at this commit');
   return {
     repo,
     remote_url: r.remote_url,
     tracked_branch: tracked,
-    model_commit: r.last_commit,
-    model_branch: r.last_branch,
-    path_prefix: r.path_prefix,
-    scanned_at: r.scanned_at,
+    model_commit: scan?.commit_sha ?? r.last_commit,
+    model_branch: branch,
+    path_prefix: prefix === undefined ? r.path_prefix : prefix,
+    scanned_at: scan?.scanned_at ?? r.scanned_at,
     ...(notes.length ? { note: notes.join('; ') } : {}),
   };
 }
-/** Checkout details for each repo the given services live in. */
+/**
+ * Checkout details for each repo the given services live in, by repo name. When they come from several scan folders of
+ * one repo, there is one entry per folder ("repo (folder)") that lists its services.
+ */
 export function checkouts(m: Model, services: Iterable<string>) {
-  const out: Record<string, any> = {};
-  for (const sv of services) {
-    const repo = m.services.get(sv)?.data.repo;
-    if (repo && !(repo in out)) out[repo] = checkout(m, repo);
+  const byRepo = new Map<string, Map<string | null | undefined, string[]>>();
+  for (const sv of new Set(services)) {
+    const d = m.services.get(sv)?.data;
+    if (!d?.repo) continue;
+    const folders = byRepo.get(d.repo) ?? byRepo.set(d.repo, new Map()).get(d.repo)!;
+    folders.set(d.path_prefix, [...(folders.get(d.path_prefix) ?? []), sv]);
   }
+  const out: Record<string, any> = {};
+  for (const [repo, folders] of byRepo)
+    for (const [prefix, names] of folders)
+      if (folders.size === 1) out[repo] = checkout(m, repo, prefix);
+      else out[`${repo} (${prefix ?? 'repo root'})`] = { ...checkout(m, repo, prefix), services: names };
   return out;
 }
 
@@ -160,7 +175,7 @@ export function endpointContext(m: Model, key: string) {
     key,
     service: ep.service,
     repo: svc?.data.repo ?? null,
-    checkout: checkout(m, svc?.data.repo),
+    checkout: checkout(m, svc?.data.repo, svc?.data.path_prefix),
     method: d.method,
     path: d.path,
     protocol: d.protocol ?? 'REST',

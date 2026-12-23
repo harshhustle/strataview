@@ -1,0 +1,22 @@
+<web-app xmlns="http://java.sun.com/xml/ns/javaee" version="2.5">
+  <filter>
+    <filter-name>session</filter-name>
+    <filter-class>com.acme.legacy.LoginFilter</filter-class>
+  </filter>
+  <filter-mapping>
+    <filter-name>session</filter-name>
+    <servlet-name>jersey</servlet-name>
+  </filter-mapping>
+  <servlet>
+    <servlet-name>jersey</servlet-name>
+    <servlet-class>com.sun.jersey.spi.container.servlet.ServletContainer</servlet-class>
+    <init-param>
+      <param-name>javax.ws.rs.Application</param-name>
+      <param-value>com.acme.legacy.LegacyApp</param-value>
+    </init-param>
+  </servlet>
+  <servlet-mapping>
+    <servlet-name>jersey</servlet-name>
+    <url-pattern>/services/*</url-pattern>
+  </servlet-mapping>
+</web-app>

@@ -6,6 +6,8 @@
  *    reference are indexed with them, for call chains and crypto attribution (library_dirs)
  *  - endpoints: controllers ([Route] with [controller] / [action] tokens, [HttpGet] etc.) and minimal APIs (MapGet /
  *    MapPost / MapGroup, extension methods that map onto a group)
+ *  - WebSocket endpoints: SignalR hubs mapped with MapHub<T>("/path"), one per public hub method ("/path Method"), and
+ *    Clients.X.SendAsync(...) or typed client calls as WebSocket_Publish
  *  - auth: [Authorize] (Roles, Policy), [AllowAnonymous], RequireAuthorization / AllowAnonymous, global AuthorizeFilter,
  *    MapControllers().RequireAuthorization() and FallbackPolicy; scheme from AddJwtBearer / AddMicrosoftIdentityWebApi /
  *    AddCookie / AddIdentity
@@ -23,6 +25,7 @@
  */
 import path from 'node:path';
 import { Ctx, underCall, parserFor, read, walkFiles, exists, joinPath, normPath, type Node } from './common.ts';
+import { socketAt } from './node.ts';
 import { Stores, Reacher, emitSteps, constantFacts, unresolvedTopic, authOf, validationOf, engineOf, routePath, newSignals, SQL_RE, type Step, type AuthSignals } from './pack.ts';
 
 const VERB_ATTR: Record<string, string> = { HttpGet: 'GET', HttpPost: 'POST', HttpPut: 'PUT', HttpDelete: 'DELETE', HttpPatch: 'PATCH', HttpHead: 'HEAD', HttpOptions: 'OPTIONS' };
@@ -101,7 +104,8 @@ export async function scanCSharp(ctx: Ctx, taken: Set<string>) {
     const xml = read(proj);
     const isWeb = /Sdk="Microsoft\.NET\.Sdk\.Web"|Microsoft\.AspNetCore\.App|Microsoft\.AspNetCore\.(Mvc|OpenApi|Authentication)/.test(xml);
     const isWorker = !isWeb && /Sdk="Microsoft\.NET\.Sdk\.Worker"|Microsoft\.Extensions\.Hosting|Confluent\.Kafka|Azure\.Messaging\.ServiceBus|MassTransit|RabbitMQ\.Client|Hangfire|Quartz|AWSSDK\.(SQS|SimpleNotificationService)|StackExchange\.Redis/.test(xml);
-    if (!(isWeb || isWorker) || /\b(xunit|nunit|MSTest|Microsoft\.NET\.Test\.Sdk)\b/i.test(xml)) continue;
+    const decl = ctx.declared.find((d) => d.dir === dir);
+    if (!(isWeb || isWorker || decl) || /\b(xunit|nunit|MSTest|Microsoft\.NET\.Test\.Sdk)\b/i.test(xml)) continue;
     const svc = path.basename(proj, '.csproj');
     // referenced class libraries, transitively
     const libs: string[] = [];
@@ -120,7 +124,8 @@ export async function scanCSharp(ctx: Ctx, taken: Set<string>) {
     const files = [dir, ...libs].flatMap(filesOf).map(parse).filter((x): x is CsFile => !!x);
     out.stats.csharp_files += files.length;
     const service: any = {
-      name: svc, repo: ctx.repo, repo_path: ctx.rel(dir) || '.', language: 'C#', framework: isWeb ? 'ASP.NET Core' : '.NET worker', aliases: [svc, path.basename(dir)].filter((v, i, a) => a.indexOf(v) === i),
+      name: svc, repo: ctx.repo, repo_path: ctx.rel(dir) || '.', language: 'C#', framework: isWeb ? 'ASP.NET Core' : '.NET worker',
+      detected_by: `${path.basename(proj)} ${isWeb ? (/Sdk="Microsoft\.NET\.Sdk\.Web"/.test(xml) ? 'uses Microsoft.NET.Sdk.Web' : 'references ASP.NET Core') : isWorker ? 'references a hosting or messaging package' : 'is declared in .strataview.yml'}`, aliases: [svc, path.basename(dir)].filter((v, i, a) => a.indexOf(v) === i),
       runtime: { platform: exists(path.join(dir, 'Dockerfile')) ? 'Docker' : null, port: null }, secret_management: [], citations: [ctx.citeLine(proj, 1)],
     };
     if (/gateway|bff|web|ui|frontend/i.test(svc)) service.consumer_type = /bff/i.test(svc) ? 'BFF' : 'Gateway';
@@ -406,10 +411,13 @@ export async function scanCSharp(ctx: Ctx, taken: Set<string>) {
     let expected = 0;
     const seen = new Set<string>();
     const bodyTypes = new Set<string>();
-    function addEndpoint(o: { method: string; path: string; handler: Node | null; handlerCls: CsClass | null; cite: any; symbol: string; guards: string[]; global: string[]; anonymous: boolean; roles: string[]; params: Node[]; apiController: boolean }) {
+    /** File of the lambda being walked: a minimal API handler belongs to no class. */
+    let lambdaFile = '';
+    function addEndpoint(o: { method: string; path: string; handler: Node | null; handlerCls: CsClass | null; cite: any; symbol: string; guards: string[]; global: string[]; anonymous: boolean; roles: string[]; params: Node[]; apiController: boolean; socket?: { event: string | null } }) {
       expected++;
       const full = normPath(routePath(o.path.replace(/^~/, '')));
-      const key = `${svc}|${o.method}|${full}`;
+      const at = o.socket?.event ? `${full} ${o.socket.event}` : full;
+      const key = `${svc}|${o.method}|${at}`;
       if (seen.has(key)) return;
       seen.add(key);
       const fields = new Map<string, any>();
@@ -434,18 +442,22 @@ export async function scanCSharp(ctx: Ctx, taken: Set<string>) {
           if (validatorsFor.has(baseType(pt)) && (fluentAuto || (o.handler && /\.Validate(Async|AndThrowAsync)?\(/.test(o.handler.text)))) signals.validators.add('FluentValidation');
         }
       }
+      lambdaFile = path.join(ctx.root, o.cite.file_path);
       if (o.handler) walk(o.handler, o.handlerCls, key, steps, fields, signals, new Set(), 0);
       for (const p of routeParams) if (![...fields.values()].some((f: any) => f.location === 'path' && f.name.toLowerCase() === p)) {
         const orig = [...full.matchAll(/\{(\w+)\}/g)].map((m) => m[1]).find((x) => x.toLowerCase() === p)!;
         fields.set(`path.${orig}`, { name: orig, location: 'path', required: true });
       }
       const ep: any = {
-        key, service: svc, protocol: 'REST', method: o.method, path: full,
-        handler: { file: ctx.rel(o.handlerCls?.file.file ?? o.cite.file_path), symbol: o.symbol, ...(o.handler ? { line_start: o.handler.startPosition.row + 1, line_end: o.handler.endPosition.row + 1 } : {}) },
+        key, service: svc, protocol: o.socket ? 'WebSocket' : 'REST', method: o.method, path: at, ...(o.socket && !o.socket.event ? { handshake: true } : {}),
+        handler: { file: ctx.rel(o.handlerCls?.file.file ?? lambdaFile), symbol: o.symbol, ...(o.handler ? { line_start: o.handler.startPosition.row + 1, line_end: o.handler.endPosition.row + 1 } : {}) },
         citations: [o.cite], request_schema: [...fields.values()],
       };
       Object.assign(ep, authOf(o.cite, { route: o.guards, global: o.global, anonymous: o.anonymous, scheme, signals, roles: o.roles.length ? o.roles : undefined }));
-      ep.input_validation = validationOf(o.cite, signals.validators, ep.request_schema);
+      // Hub method arguments come from one message; model validation does not run for hubs unless the code calls it.
+      if (o.socket) for (const f of ep.request_schema) if (f.location !== 'path') f.location = 'message';
+      ep.input_validation = validationOf(o.cite, signals.validators, ep.request_schema, !!o.socket);
+      if (o.socket && ep.authn.mechanism === 'None' && !o.anonymous) ep.authn.notes = 'No [Authorize] on the hub or its method and no RequireAuthorization() where it is mapped';
       ep.execution_steps = emitSteps(svc, key, steps, stores, out.outbound_calls);
       out.endpoints.push(ep);
     }
@@ -467,6 +479,20 @@ export async function scanCSharp(ctx: Ctx, taken: Set<string>) {
       }
       return { guards, roles, anonymous };
     };
+
+    /** A route path: a literal, or a constant such as Routes.Ops. Null when it is only known at run time. */
+    function constPath(n: Node | null | undefined): string | null {
+      const v = n ? csLit(n) ?? (/^(member_access_expression|identifier|binary_expression|interpolated_string_expression)$/.test(n.type) ? csStr(n) : null) : null;
+      return v == null || (n!.type !== 'string_literal' && csLit(n) == null && /\$\{|(^|[^/])\{/.test(v)) ? null : v;
+    }
+    /** Hub class -> the path it is mapped to, for pushes made outside the hub. */
+    const hubPaths = new Map<string, string>();
+    for (const cf of files) for (const inv of descend(cf.root, 'invocation_expression')) {
+      const f = inv.childForFieldName('function')!;
+      const hub = memberName(f) === 'MapHub' && f.type === 'member_access_expression' ? genericArg(f.childForFieldName('name')!.text) : null;
+      const at = hub ? constPath(argsOf(inv)[0]) : null;
+      if (hub && at != null) hubPaths.set(baseType(hub), normPath(at));
+    }
 
     // controllers
     for (const cls of [...classes.values()].flat()) {
@@ -565,15 +591,21 @@ export async function scanCSharp(ctx: Ctx, taken: Set<string>) {
         let methods: string[] = [];
         let tplNode = a[0];
         let handlerNode = a[1];
-        if (MAP_VERB[name]) methods = [MAP_VERB[name]];
+        const hub = name === 'MapHub' ? clsByName(genericArg(f.childForFieldName('name')!.text)) : null;
+        if (hub) methods = ['WS'];
+        else if (MAP_VERB[name]) methods = [MAP_VERB[name]];
         else if (name === 'MapMethods') {
           methods = descend(a[1] ?? inv, 'string_literal').map((s) => csLit(s)!.toUpperCase());
           handlerNode = a[2];
         } else if (name === 'Map' && csLit(a[0]) != null && a[1] && /lambda|identifier|member_access/.test(a[1].type) && !/Controller/.test(a[1].text)) methods = ['ANY'];
         else continue;
-        const tpl = csLit(tplNode);
-        if (tpl == null) continue;
         const recv = f.childForFieldName('expression')!;
+        const tpl = constPath(tplNode);
+        if (tpl == null) {
+          // A hub whose path is not in the code is still a way in: counted, so the coverage shows it is missing.
+          if (hub) expected++;
+          continue;
+        }
         const g = groupOf(recv) ?? (builderish.test(recv.text) ? { prefix: '', guards: [], roles: [], anonymous: false } : null);
         if (!g) continue;
         // route-level conventions: .RequireAuthorization(...).AllowAnonymous()
@@ -587,6 +619,10 @@ export async function scanCSharp(ctx: Ctx, taken: Set<string>) {
             roles.push(...argsOf(p.parent.parent).map(csLit).filter(Boolean).map((x) => `policy:${x}`));
           }
           if (nm === 'AllowAnonymous') anonymous = true;
+        }
+        if (hub) {
+          mapHub(cf, inv, hub, joinPath(g.prefix, tpl), { guards, roles, anonymous });
+          continue;
         }
         let handler: Node | null = null;
         let hcls: CsClass | null = classOf(inv);
@@ -615,6 +651,25 @@ export async function scanCSharp(ctx: Ctx, taken: Set<string>) {
       }
 
 
+    // SignalR: app.MapHub<ChatHub>("/chat")
+    function mapHub(cf: CsFile, inv: Node, hub: CsClass, full: string, g: { guards: string[]; roles: string[]; anonymous: boolean }) {
+      const chain: CsClass[] = [hub];
+      for (let b = clsByName(hub.bases[0] ?? null); b && chain.length < 5; b = clsByName(b.bases[0] ?? null)) chain.push(b);
+      const own = authFrom(chain.flatMap((c) => c.attrs));
+      const base = { path: full, handlerCls: hub, global: fallback, apiController: false, method: 'WS' };
+      const conn = hub.methods.get('OnConnectedAsync')?.[0] ?? null;
+      const guards = [...g.guards, ...own.guards], roles = [...g.roles, ...own.roles];
+      addEndpoint({ ...base, handler: conn, cite: ctx.cite(cf.file, inv), symbol: conn ? `${hub.name}.OnConnectedAsync` : hub.name, guards, roles, anonymous: g.anonymous || own.anonymous, params: [], socket: { event: null } });
+      for (const c of chain) for (const [name, ms] of c.methods) {
+        const mods = ms[0].namedChildren.filter((x) => x.type === 'modifier').map((x) => x.text);
+        if (name === '.ctor' || !mods.includes('public') || mods.includes('override') || mods.includes('static')) continue;
+        const attrs = attrsOf(ms[0]);
+        const auth = authFrom(attrs);
+        const event = csLit(attrPos(attrs.find((x) => attrName(x) === 'HubMethodName') ?? ms[0], 0)) ?? name;
+        addEndpoint({ ...base, handlerCls: c, handler: ms[0], cite: ctx.cite(c.file.file, ms[0]), symbol: `${hub.name}.${name}`, guards: [...guards, ...auth.guards], roles: [...roles, ...auth.roles], anonymous: auth.anonymous || (!auth.guards.length && (g.anonymous || own.anonymous)), params: ms[0].childForFieldName('parameters')?.namedChildren.filter((x) => x.type === 'parameter' && !/CancellationToken/.test(x.text)) ?? [], socket: { event } });
+      }
+    }
+
     // ---------------------------------------------------------------- handler walk
     function walk(fn: Node, cls: CsClass | null, epKey: string, steps: Step[], fields: Map<string, any>, signals: AuthSignals, visiting: Set<string>, depth: number) {
       const sig = `${cls?.file.file ?? ''}:${fn.startIndex}`;
@@ -632,7 +687,7 @@ export async function scanCSharp(ctx: Ctx, taken: Set<string>) {
         for (const m of text.matchAll(new RegExp(`Request\\.${k}\\[\\s*"([^"]+)"`, 'g'))) fields.set(`${k === 'Form' ? 'body' : k === 'Query' ? 'query' : 'path'}.${m[1]}`, { name: m[1], location: k === 'Form' ? 'body' : k === 'Query' ? 'query' : 'path' });
       const nodes = descend(fn, ['invocation_expression', 'object_creation_expression']);
       for (const inv of nodes) {
-        const cite = ctx.cite(cls?.file.file ?? '', inv);
+        const cite = ctx.cite(cls?.file.file ?? lambdaFile, inv);
         if (inv.type === 'object_creation_expression') {
           const t = baseType(inv.childForFieldName('type')?.text ?? '');
           const a = inv.childForFieldName('arguments')?.namedChildren.map((x) => x.namedChildren.at(-1)!) ?? [];
@@ -648,6 +703,19 @@ export async function scanCSharp(ctx: Ctx, taken: Set<string>) {
         const a = argsOf(inv);
         const recv = f.type === 'member_access_expression' ? f.childForFieldName('expression')! : null;
         const recvText = recv?.text ?? '';
+        // SignalR: Clients.Group(x).SendAsync("Event", ...) in a hub, _hub.Clients.All.SendAsync(...) through IHubContext<T>,
+        // or a typed client method: Clients.All.ReceiveMessage(...)
+        const clients = recv ? /^(?:(\w+)\.)?Clients\.(All|Caller|Others|\w+\()/.exec(recvText) : null;
+        if (clients) {
+          const ctxType = clients[1] ? (/IHubContext<\s*(\w+)/.exec(cls?.fields.get(clients[1]) ?? '') ?? new RegExp(`IHubContext<\\s*(\\w+)[^()]*?>\\s+${clients[1]}\\b`).exec(fn.text))?.[1] ?? null : null;
+          const at = ctxType ? hubPaths.get(ctxType) ?? null : clients[1] ? null : socketAt(epKey);
+          const event = /^Send(Core)?Async$/.test(name) ? csLit(a[0]) : name;
+          if (at && event) {
+            const dto = clsByName(typeOf(a.at(-1)!) ?? '');
+            steps.push({ kind: 'publish', protocol: 'WebSocket_Publish', topic: `${at} ${event}`, summary: `Push ${at} ${event} to connected clients`, citation: cite, fields: (dto?.props ?? []).map((p) => ({ name: p.name })) });
+            continue;
+          }
+        }
         // HttpClient
         const hm = /^(Get|Post|Put|Delete|Patch)(Async|AsJsonAsync|FromJsonAsync|StringAsync|ByteArrayAsync|StreamAsync)$/.exec(name);
         if (hm && recv && (/http|client|_api|api$/i.test(recvText) || /HttpClient/.test(typeOf(recv) ?? '')) && a[0]) {
@@ -921,7 +989,7 @@ export async function scanCSharp(ctx: Ctx, taken: Set<string>) {
       }
     }
     service.coverage = { expected_endpoints: expected, extracted_endpoints: seen.size, estimated: false };
-    if (isWorker && !seen.size) {
+    if (isWorker && !decl && !seen.size) {
       // Hosting or messaging packages but no consumer or job: a library, not a service.
       out.services.pop();
       out.stats.csharp_services--;

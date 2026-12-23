@@ -1,0 +1,4 @@
+<web-app>
+  <servlet><servlet-name>report</servlet-name><servlet-class>com.acme.reports.ReportServlet</servlet-class></servlet>
+  <servlet-mapping><servlet-name>report</servlet-name><url-pattern>/report</url-pattern></servlet-mapping>
+</web-app>

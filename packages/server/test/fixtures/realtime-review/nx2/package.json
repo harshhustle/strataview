@@ -1,0 +1,1 @@
+{ "name": "nx2", "dependencies": { "next": "^14", "react": "^18", "react-dom": "^18", "next-auth": "^4", "pg": "^8" } }

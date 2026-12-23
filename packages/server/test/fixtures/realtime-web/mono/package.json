@@ -1,0 +1,1 @@
+{ "name": "board", "dependencies": { "express": "^4.19.0", "react": "^18.0.0", "react-dom": "^18.0.0", "pg": "^8.11.0" } }

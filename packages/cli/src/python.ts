@@ -11,19 +11,22 @@
  *    SQL, SQLAlchemy and Django ORM models, pymongo collections, Redis, Kafka, AMQP, SQS, SNS, Redis pub/sub and Celery publishes
  *  - message consumers (kafka-python / confluent / aiokafka, pika, boto3 receive loops, Redis pub/sub, Celery tasks) and
  *    scheduled jobs (Celery beat, periodic_task, APScheduler, schedule) walked into their handlers like routes
+ *  - WebSocket endpoints: FastAPI / Starlette / Flask-Sock routes, Flask-SocketIO and python-socketio events (path
+ *    "<namespace> <event>"), and websockets.serve; what they push to clients is WebSocket_Publish
  *  - request fields: request.json / form / args, Django request.POST / GET / data, FastAPI parameters and Pydantic bodies
  *  - auth: decorators (login_required, jwt_required, permission_classes ...), FastAPI Depends / Security and router
  *    dependencies, before_request hooks, DRF default permission classes, tokens and sessions read in the handler
  *  - validation: Pydantic, marshmallow, DRF serializers, Django forms, WTForms, jsonschema
  */
 import path from 'node:path';
+import { declaredFor, nearest, socketAt } from './node.ts';
 import { Ctx, underCall, parserFor, read, walkFiles, exists, joinPath, normPath, HTTP_VERBS, type Node } from './common.ts';
 import { Stores, Reacher, emitSteps, constantFacts, unresolvedTopic, authOf, validationOf, engineOf, routePath, newSignals, SQL_RE, AUTH_NAME, type Step, type AuthSignals } from './pack.ts';
 
 const MANIFESTS = /^(requirements[\w.-]*\.txt|pyproject\.toml|Pipfile|setup\.py|setup\.cfg|manage\.py)$/;
 const FRAMEWORKS: [RegExp, string][] = [[/\bfastapi\b/i, 'fastapi'], [/\bdjango\b/i, 'django'], [/\bflask\b/i, 'flask'], [/\bstarlette\b/i, 'starlette']];
 /** Dependencies that make a folder a worker service even without a web framework. */
-const WORKER_DEPS = /\b(celery|kafka-python|confluent-kafka|aiokafka|pika|aio-pika|boto3|apscheduler|schedule|redis|rq|dramatiq)\b/i;
+const WORKER_DEPS = /\b(celery|kafka-python|confluent-kafka|aiokafka|pika|aio-pika|boto3|apscheduler|schedule|redis|rq|dramatiq|websockets|flask-socketio|python-socketio)\b/i;
 const HTTP_LIBS = /^(requests|httpx|aiohttp|urllib\.request|urllib3)$/;
 const HTTP_METHODS = new Set(['get', 'post', 'put', 'delete', 'patch', 'head', 'request', 'urlopen', 'fetch', 'options']);
 const MONGO_OPS = new Set(['find', 'find_one', 'insert_one', 'insert_many', 'update_one', 'update_many', 'delete_one', 'delete_many', 'aggregate', 'count_documents', 'replace_one', 'find_one_and_update', 'find_one_and_delete', 'bulk_write', 'distinct']);
@@ -77,7 +80,7 @@ const decoExpr = (d: Node) => d.namedChildren[0];
 
 export async function scanPython(ctx: Ctx, taken: Set<string>) {
   const manifestFiles = walkFiles(ctx.root, (f) => MANIFESTS.test(path.basename(f)), (d) => /[\\/](venv|env|__pycache__|site-packages|node_modules)$/.test(d));
-  const byDir = new Map<string, { fw: string; deps: string; manifest: string }>();
+  const byDir = new Map<string, { fw: string; deps: string; manifest: string; name?: string }>();
   for (const f of manifestFiles) {
     const dir = path.dirname(f);
     if (taken.has(dir)) continue;
@@ -92,6 +95,14 @@ export async function scanPython(ctx: Ctx, taken: Set<string>) {
     const fw = FRAMEWORKS.find(([re]) => re.test(deps))?.[1] ?? (WORKER_DEPS.test(deps) ? 'worker' : undefined);
     if (fw) byDir.set(dir, { fw, deps, manifest: cur?.manifest ?? f });
   }
+  for (const d of declaredFor(ctx, new Set([...taken, ...byDir.keys()]), 'py', /^py/i)) {
+    const near = ['requirements.txt', 'pyproject.toml', 'Pipfile', 'setup.py'].map((n) => nearest(ctx, d.dir, n)).filter((x): x is string => !!x).sort((a, b) => b.length - a.length)[0];
+    const deps = near ? read(near) : '';
+    const files = walkFiles(d.dir, (f) => f.endsWith('.py'));
+    // The manifest may be shared with the rest of the repo: a framework counts only if this folder imports it.
+    const uses = (fw: string) => (near && path.dirname(near) === d.dir) || files.some((f) => new RegExp(`^\\s*(from|import)\\s+${fw.split(/\W/)[0]}`, 'mi').test(read(f)));
+    byDir.set(d.dir, { fw: d.framework ?? FRAMEWORKS.find(([re, fw]) => re.test(deps) && uses(fw))?.[1] ?? 'python', deps, manifest: near ?? files[0], name: d.name });
+  }
   const consts = constantFacts(ctx, walkFiles(ctx.root, (f) => f.endsWith('.py'), (d) => /[\\/](tests?|venv|\.?env|__pycache__|site-packages|node_modules|\.git)$/.test(d)), 'python', read);
   if (!byDir.size && !consts.length) return null;
   const parser = await parserFor('python');
@@ -104,7 +115,8 @@ export async function scanPython(ctx: Ctx, taken: Set<string>) {
     const nested = dirs.filter((d) => d !== dir && d.startsWith(dir + path.sep));
     const files = walkFiles(dir, (f) => f.endsWith('.py') && !/(^|[\\/])(test_[^\\/]*|[^\\/]*_test|conftest)\.py$/.test(f), (d) => nested.includes(d) || /[\\/](tests?|venv|env|__pycache__|site-packages|migrations|docs)$/.test(d));
     out.stats.py_files += files.length;
-    const svc = path.basename(dir === ctx.root ? ctx.root : dir);
+    const svc = info.name ?? ctx.declared.find((d) => d.dir === dir)?.name ?? path.basename(dir === ctx.root ? ctx.root : dir);
+    const because = info.fw === 'worker' ? WORKER_DEPS.exec(info.deps)?.[0].toLowerCase() : info.fw;
     const deps = info.deps.toLowerCase();
     // ---- index modules
     const mods = new Map<string, PyMod>(); // file -> module
@@ -133,6 +145,7 @@ export async function scanPython(ctx: Ctx, taken: Set<string>) {
 
     const service: any = {
       name: svc, repo: ctx.repo, repo_path: ctx.rel(dir) || '.', language: 'Python', framework: info.fw === 'django' && /djangorestframework/.test(deps) ? 'django-rest-framework' : info.fw,
+      detected_by: info.name ? 'declared in .strataview.yml' : path.basename(info.manifest) === 'manage.py' ? 'manage.py (Django)' : `${path.basename(info.manifest)} depends on ${because}`,
       aliases: [svc], runtime: { platform: exists(path.join(dir, 'Dockerfile')) ? 'Docker' : null, port: null }, secret_management: [], citations: [ctx.citeLine(info.manifest, 1)],
     };
     if (/front-?end|gateway|bff|web|ui/i.test(svc)) service.consumer_type = /bff/i.test(svc) ? 'BFF' : 'Gateway';
@@ -475,25 +488,30 @@ export async function scanPython(ctx: Ctx, taken: Set<string>) {
     // ---- endpoints
     let expected = 0;
     const seen = new Set<string>();
-    const addEndpoint = (o: { method: string; path: string; fn: Node; mod: PyMod; cls?: PyClass | null; cite: any; symbol: string; guards: string[]; anonymous?: boolean; scheme?: string | null; fastapi?: boolean; roles?: string[] }) => {
+    /** `authn`: what the connection proved, for a message sent over it. */
+    interface SocketOpts { event: string | null; authn?: any; any?: boolean; handshake?: boolean }
+    const addEndpoint = (o: { method: string; path: string; fn: Node | null; mod: PyMod; cls?: PyClass | null; cite: any; symbol: string; guards: string[]; anonymous?: boolean; scheme?: string | null; fastapi?: boolean; roles?: string[]; socket?: SocketOpts }) => {
       expected++;
       const full = normPath(routePath(o.path || '/'));
-      const key = `${svc}|${o.method}|${full}`;
+      const at = o.socket?.event ? `${full} ${o.socket.event}` : full;
+      const key = `${svc}|${o.method}|${at}`;
       if (seen.has(key)) return;
       seen.add(key);
       const fields = new Map<string, any>();
       const signals = newSignals();
       const steps: Step[] = [];
-      if (o.fastapi) fastapiParams(o.fn, o.mod, full, fields, signals, o.guards);
-      walk(o.fn, o.mod, o.cls ?? null, key, steps, fields, signals, new Set(), 0);
+      if (o.fn && o.fastapi) fastapiParams(o.fn, o.mod, full, fields, signals, o.guards);
+      if (o.fn) walk(o.fn, o.mod, o.cls ?? null, key, steps, fields, signals, new Set(), 0);
+      if (o.fn && o.socket) messageFields(o.fn, o.socket.event, fields);
       for (const p of [...full.matchAll(/\{(\w+)\}/g)].map((x) => x[1])) if (!fields.has(`path.${p}`)) fields.set(`path.${p}`, { name: p, location: 'path', required: true });
       const ep: any = {
-        key, service: svc, protocol: 'REST', method: o.method, path: full,
-        handler: { file: ctx.rel(o.mod.file), symbol: o.symbol, line_start: o.fn.startPosition.row + 1, line_end: o.fn.endPosition.row + 1 },
+        key, service: svc, protocol: o.socket ? 'WebSocket' : 'REST', method: o.method, path: at, ...(o.socket?.any ? { any_path: true } : {}), ...(o.socket?.handshake ? { handshake: true } : {}),
+        handler: { file: ctx.rel(o.mod.file), symbol: o.fn ? o.symbol : null, ...(o.fn ? { line_start: o.fn.startPosition.row + 1, line_end: o.fn.endPosition.row + 1 } : {}) },
         citations: [o.cite], request_schema: [...fields.values()],
       };
-      Object.assign(ep, authOf(o.cite, { route: o.guards, global: [], anonymous: o.anonymous, scheme: o.scheme, signals, roles: o.roles }));
-      ep.input_validation = validationOf(o.cite, signals.validators, ep.request_schema);
+      Object.assign(ep, authOf(o.cite, { route: o.guards, global: [], anonymous: o.anonymous, scheme: o.scheme, signals, roles: o.roles, socket: !!o.socket }));
+      ep.input_validation = validationOf(o.cite, signals.validators, ep.request_schema, !!o.socket);
+      if (o.socket) asSocket(ep, o.socket.authn);
       ep.execution_steps = emitSteps(svc, key, steps, stores, out.outbound_calls);
       out.endpoints.push(ep);
     };
@@ -523,6 +541,26 @@ export async function scanPython(ctx: Ctx, taken: Set<string>) {
       return { guards, roles, anonymous, deps: deps.filter((d) => AUTH_NAME.test(d)) };
     };
 
+    /** Message fields of a socket handler: an event's payload argument, or what receive_json / json.loads returned. */
+    const messageFields = (fn: Node, event: string | null, fields: Map<string, any>) => {
+      const text = fn.childForFieldName('body')?.text ?? '';
+      const read_ = (v: string) => [...text.matchAll(new RegExp(`\\b${v}\\s*(?:\\[\\s*['"](\\w+)['"]\\s*\\]|\\.get\\(\\s*['"](\\w+)['"])`, 'g'))].map((x) => x[1] ?? x[2]);
+      const add = (name: string) => fields.set(`message.${name}`, { name, location: 'message' });
+      if (event)
+        for (const p of fn.childForFieldName('parameters')?.namedChildren ?? []) {
+          const name = (p.type === 'identifier' ? p : p.childForFieldName('name') ?? p.namedChildren[0])?.text ?? '';
+          if (!name || /^(self|sid|environ|args|kwargs)$/.test(name)) continue;
+          const used = read_(name);
+          (used.length ? used : [name]).forEach(add);
+        }
+      else for (const x of text.matchAll(/(\w+)\s*=\s*(?:await\s+[\w.]+\.receive_json\(|json\.loads\()/g)) read_(x[1]).forEach(add);
+    };
+    /** A message is sent over a connection that was checked (or not) when it opened. */
+    const asSocket = (ep: any, conn?: any) => {
+      if (ep.authn.mechanism === 'None') ep.authn = conn ?? { ...ep.authn, notes: 'No check found when the socket connects: no guard, session or token handling' };
+      if (ep.authn.mechanism !== 'None' && ep.authz.model === 'None') ep.authz = { ...ep.authz, model: 'Unknown' };
+    };
+
     // Flask / FastAPI decorators
     for (const m of mods.values())
       for (const fn of descend(m.root, 'function_definition'))
@@ -532,10 +570,11 @@ export async function scanPython(ctx: Ctx, taken: Set<string>) {
           const f = e.childForFieldName('function');
           if (f?.type !== 'attribute') continue;
           const verb = f.childForFieldName('attribute')!.text;
-          if (!/^(route|get|post|put|delete|patch|api_route|head|options)$/.test(verb)) continue;
+          const ws = /^(websocket|websocket_route)$/.test(verb) || (verb === 'route' && /(^|\.)Sock\(/.test((resolve(m, f.childForFieldName('object')) as any)?.node?.text ?? ''));
+          if (!ws && !/^(route|get|post|put|delete|patch|api_route|head|options)$/.test(verb)) continue;
           const rk = routerKey(m, f.childForFieldName('object'));
           const r = rk ? routers.get(rk) : null;
-          if (!r && !/^(app|bp|blueprint|router|api|\w+_(bp|router|blueprint))$/.test(f.childForFieldName('object')!.text)) continue;
+          if (!r && !ws && !/^(app|bp|blueprint|router|api|\w+_(bp|router|blueprint))$/.test(f.childForFieldName('object')!.text)) continue;
           const raw = pyLit(posArgs(e)[0] ?? kwArg(e, 'path') ?? kwArg(e, 'rule'));
           if (raw == null) continue;
           const methods = verb === 'route' || verb === 'api_route' ? strList(kwArg(e, 'methods')).map((x) => x.toUpperCase()) : [verb.toUpperCase()];
@@ -543,8 +582,9 @@ export async function scanPython(ctx: Ctx, taken: Set<string>) {
           const prefix = rk ? fullPrefix(rk) : '';
           const guards = [...g.guards, ...g.deps, ...(rk ? routerGuards(rk) : [])];
           const cls = enclosingClass(fn);
-          for (const method of methods.length ? methods : ['GET']) addEndpoint({ method, path: joinPath(prefix, raw), fn, mod: m, cls, cite: ctx.cite(m.file, d), symbol: `${m.dotted}.${fnName(fn)}`, guards, roles: g.roles, anonymous: g.anonymous, fastapi: r?.kind === 'fastapi' || /fastapi/.test(info.fw) });
+          for (const method of ws ? ['WS'] : methods.length ? methods : ['GET']) addEndpoint({ ...(ws ? { socket: { event: null } } : {}), method, path: joinPath(prefix, raw), fn, mod: m, cls, cite: ctx.cite(m.file, d), symbol: `${m.dotted}.${fnName(fn)}`, guards, roles: g.roles, anonymous: g.anonymous, fastapi: r?.kind === 'fastapi' || /fastapi/.test(info.fw) });
         }
+    socketEvents();
     // add_url_rule / add_resource
     const classMethods = (c: PyClass) => HTTP_VERBS.filter((v) => methodOf(c, v.toLowerCase())).map((v) => ({ method: v, fn: methodOf(c, v.toLowerCase())! }));
     const classGuards = (c: PyClass) => {
@@ -589,6 +629,58 @@ export async function scanPython(ctx: Ctx, taken: Set<string>) {
             for (const { method, fn } of classMethods(vr.cls)) addEndpoint({ method, path: p, fn: fn.node, mod: modOf(fn.cls), cls: vr.cls, cite: ctx.cite(m.file, call), symbol: `${vr.cls.name}.${method.toLowerCase()}`, guards: [...cg.guards, ...decoGuards(fn.node).guards] });
         }
       }
+
+    /** True for a Flask-SocketIO or python-socketio server object. */
+    function isSocketServer(m: PyMod, n: Node | null | undefined): boolean {
+      const r = n ? resolve(m, n) : null;
+      return r?.kind === 'value' && r.node.type === 'call' && /(^|\.)SocketIO$|^socketio\.(Async)?Server$/.test(qualName(r.mod, r.node.childForFieldName('function')));
+    }
+    /** @socketio.on('event', namespace='/x'), @sio.event, on_event(), Namespace classes, and websockets.serve(). */
+    function socketEvents() {
+      type Reg = { event: string; fn: Node; mod: PyMod; cls: PyClass | null; at: Node };
+      const byNs = new Map<string, Reg[]>();
+      const add = (ns: string, r: Reg) => (byNs.get(ns) ?? byNs.set(ns, []).get(ns)!).push(r);
+      if (/socketio/.test(deps)) for (const m of mods.values()) {
+        for (const fn of descend(m.root, 'function_definition'))
+          for (const d of decoratorsOf(fn)) {
+            const e = decoExpr(d);
+            const f = e?.type === 'call' ? e.childForFieldName('function') : e;
+            const attr = f?.type === 'attribute' ? f.childForFieldName('attribute')!.text : '';
+            if (!/^(on|event)$/.test(attr) || !isSocketServer(m, f!.childForFieldName('object'))) continue;
+            const event = attr === 'event' ? fnName(fn) : pyStr(posArgs(e!)[0], m);
+            add((e!.type === 'call' && kwArg(e!, 'namespace') ? pyStr(kwArg(e!, 'namespace'), m) : null) ?? '/', { event, fn, mod: m, cls: null, at: d });
+          }
+        for (const call of descend(m.root, 'call')) {
+          const f = call.childForFieldName('function');
+          const attr = f?.type === 'attribute' ? f.childForFieldName('attribute')!.text : '';
+          if (!/^(on_event|on_namespace|register_namespace)$/.test(attr) || !isSocketServer(m, f!.childForFieldName('object'))) continue;
+          const [a0, a1] = posArgs(call);
+          if (attr === 'on_event') {
+            const h = resolve(m, a1);
+            if (h?.kind === 'func') add(kwArg(call, 'namespace') ? pyStr(kwArg(call, 'namespace'), m) : '/', { event: pyStr(a0, m), fn: h.node, mod: h.mod, cls: null, at: call });
+          } else if (a0?.type === 'call') {
+            const c = resolve(m, a0.childForFieldName('function'));
+            if (c?.kind === 'class') for (const [name, fn] of c.cls.methods) if (name.startsWith('on_')) add(posArgs(a0)[0] ? pyStr(posArgs(a0)[0], m) : '/', { event: name.slice(3), fn, mod: modOf(c.cls), cls: c.cls, at: fn });
+          }
+        }
+      }
+      for (const [ns, regs] of byNs) {
+        const conn = regs.find((r) => r.event === 'connect');
+        const at = conn ?? regs[0];
+        const sym = (r: Reg) => `${r.cls ? r.cls.name : r.mod.dotted}.${fnName(r.fn)}`;
+        addEndpoint({ method: 'WS', path: ns, fn: conn?.fn ?? null, mod: at.mod, cls: at.cls, cite: ctx.cite(at.mod.file, at.at), symbol: sym(at), guards: conn ? decoGuards(conn.fn).guards : [], socket: { event: null, handshake: true } });
+        const authn = out.endpoints.find((e) => e.key === `${svc}|WS|${normPath(routePath(ns))}`)?.authn;
+        for (const r of regs) if (!/^(connect|disconnect|connect_error)$/.test(r.event)) {
+          const g = decoGuards(r.fn);
+          addEndpoint({ method: 'WS', path: ns, fn: r.fn, mod: r.mod, cls: r.cls, cite: ctx.cite(r.mod.file, r.at), symbol: sym(r), guards: g.guards, roles: g.roles.length ? g.roles : undefined, socket: { event: r.event, authn } });
+        }
+      }
+      if (/\bwebsockets\b/.test(deps)) for (const m of mods.values()) for (const call of descend(m.root, 'call')) {
+        if (!/^websockets(\.\w+)*\.serve$/.test(qualName(m, call.childForFieldName('function')))) continue;
+        const h = resolve(m, posArgs(call)[0]);
+        if (h?.kind === 'func') addEndpoint({ method: 'WS', path: '/', fn: h.node, mod: h.mod, cls: h.cls ?? null, cite: ctx.cite(m.file, call), symbol: `${h.mod.dotted}.${fnName(h.node)}`, guards: [], socket: { event: null, any: true } });
+      }
+    }
 
     // Django urlpatterns
     const urlMods = [...mods.values()].filter((m) => m.assigns.has('urlpatterns'));
@@ -804,8 +896,9 @@ export async function scanPython(ctx: Ctx, taken: Set<string>) {
         }
       }
     }
-    if (info.fw === 'worker' && !seen.size) {
-      // Worker dependencies but no consumer or job: a library or script folder, not a service.
+    if (!seen.size && !info.name && (info.fw === 'worker' || dirs.some((d) => byDir.get(d)!.name && d.startsWith(dir + path.sep)))) {
+      // Worker dependencies but no consumer or job: a library or script folder, not a service. Likewise a folder whose
+      // code all belongs to services declared inside it.
       out.services.pop();
       out.dirs.pop();
       out.stats.python_services--;
@@ -968,6 +1061,28 @@ export async function scanPython(ctx: Ctx, taken: Set<string>) {
       return null;
     }
 
+    /** The connection handler compares or looks up a credential and can refuse the caller. Reading one, or a nickname, is no check. */
+    function checksCaller(fn: Node, m: PyMod, cls: PyClass | null): boolean {
+      const body = fn.childForFieldName('body');
+      if (!body || !/\breturn False\b|\braise\b|\bdisconnect\(|\.close\(|\babort\(/.test(body.text)) return false;
+      const CRED = /token|jwt|passw|secret|api[-_]?key|authorization|^sid$|session_?id|signature|credential|ticket|cookie/i;
+      const held = new Set<string>();
+      const cred = (n: Node): boolean => {
+        if (/^os\.(environ|getenv)/.test(n.text) || n.type === 'lambda') return false;
+        // auth['token'], headers.get('Authorization')
+        if (n.type === 'string') return CRED.test(n.text) && (n.parent?.type === 'subscript' || (n.parent?.type === 'argument_list' && /\b(auth|headers|query_params|cookies|args|data)\.get$/.test(n.parent.parent?.childForFieldName('function')?.text ?? '')));
+        if (n.type === 'identifier') return held.has(n.text) || (CRED.test(n.text) && !/bucket|limit|count/i.test(n.text));
+        return n.namedChildren.some(cred);
+      };
+      for (const a of descend(body, 'assignment')) { const l = a.childForFieldName('left'), v = a.childForFieldName('right'); if (l?.type === 'identifier' && v && cred(v)) held.add(l.text); }
+      const constant = (n: Node) => /^(string|integer|none|true|false)$/.test(n.type);
+      if (descend(body, 'comparison_operator').some((c) => /==|!=|\bin\b/.test(c.text) && c.namedChildren.some(cred) && !c.namedChildren.some(constant))) return true;
+      return descend(body, 'call').some((c) => {
+        const f = c.childForFieldName('function')!;
+        const name = f.type === 'attribute' ? f.childForFieldName('attribute')!.text : f.text;
+        return !/^(get|print|str|bool|len|int|loads|dumps|split|strip|replace|startswith|lower|emit|send|send_\w+|debug|info|warning|error|exception|append|add|set|join_room|ConnectionRefusedError|\w*(Error|Exception))$/.test(name) && !/origin/i.test(name) && posArgs(c).some(cred);
+      });
+    }
     function walk(fn: Node, m: PyMod, cls: PyClass | null, epKey: string, steps: Step[], fields: Map<string, any>, signals: AuthSignals, visiting: Set<string>, depth: number) {
       const sig = `${m.file}:${fn.startIndex}`;
       if (visiting.has(sig) || depth > 4) return;
@@ -989,8 +1104,11 @@ export async function scanPython(ctx: Ctx, taken: Set<string>) {
       }
       if (/request\.(headers|META)[\s\S]{0,12}(Authorization|HTTP_AUTHORIZATION)/i.test(text)) signals.authHeader = true;
       if (/\bjwt\.decode\s*\(|verify_jwt_in_request|decode_token|get_jwt_identity/.test(text)) signals.jwt = true;
-      if (/\bsession\s*\[|\bsession\.get\(|request\.session|current_user|request\.user\.is_authenticated/.test(text)) signals.session = true;
+      const sock = socketAt(epKey);
+      // On a socket, session['room'] is state kept for the connection, not proof of a login.
+      if (sock != null ? /\bsession(\[|\.get\()\s*['"]_?\w*(user|uid|account|auth|login|email)\w*['"]\]?(?!\s*=[^=])|current_user|request\.user\.is_authenticated/i.test(text) : /\bsession\s*\[|\bsession\.get\(|request\.session|current_user|request\.user\.is_authenticated/.test(text)) signals.session = true;
       if (/request\.(cookies|COOKIES)/.test(text)) signals.cookie = true;
+      if (sock != null && !depth && checksCaller(fn, m, cls)) signals.authHeader = true;
       if (/\.is_valid\s*\(/.test(text)) signals.validators.add(/serializer/i.test(text) ? 'DRF serializer' : 'Django forms');
       if (/validate_on_submit\s*\(/.test(text)) signals.validators.add('WTForms');
       if (/\bSchema\(\)?[\s\S]{0,40}\.(load|validate)\s*\(|schema\.load\s*\(/i.test(text)) signals.validators.add('marshmallow');
@@ -1004,6 +1122,16 @@ export async function scanPython(ctx: Ctx, taken: Set<string>) {
         const attr = f.type === 'attribute' ? f.childForFieldName('attribute')!.text : '';
         const recv = f.type === 'attribute' ? f.childForFieldName('object')! : null;
         const q = qualName(m, f);
+        // Pushes to connected clients: emit() / socketio.emit(), websocket.send_json(), websockets' ws.send()
+        const server = attr === 'emit' && isSocketServer(m, recv);
+        if (a[0] && (server || /^flask_socketio\.(emit|send)$/.test(q) || (sock != null && cls && recv?.text === 'self' && attr === 'emit') || (sock != null && (/^(send_text|send_json|send_bytes)$/.test(attr) || (attr === 'send' && /^(ws|websocket|sock|socket|conn|connection|client)$/i.test(recv!.text)))))) {
+          const named = attr === 'emit' || /\.(emit|send)$/.test(q) && !recv;
+          const ns = kwArg(call, 'namespace') ? pyStr(kwArg(call, 'namespace'), m, 0, fn) : server ? '/' : sock ?? '/';
+          const topic = named ? `${ns} ${q.endsWith('flask_socketio.send') ? 'message' : pyStr(a[0], m, 0, fn)}` : ns;
+          const sent = (named ? a[1] : a[0])?.type === 'call' ? posArgs((named ? a[1] : a[0])!)[0] : named ? a[1] : a[0];
+          steps.push({ kind: 'publish', protocol: 'WebSocket_Publish', topic, summary: `Push ${topic} to connected clients`, citation: cite, fields: sent?.type === 'dictionary' ? sent.namedChildren.filter((p) => p.type === 'pair').map((p) => ({ name: pyLit(p.childForFieldName('key')) ?? p.childForFieldName('key')!.text })) : [] });
+          continue;
+        }
         // HTTP clients
         const recvLib = recv ? qualName(m, recv) : '';
         const recvVal = recv?.type === 'identifier' ? localAssign(fn, recv.text, call) ?? (resolveIdent(m, recv.text) as any)?.node ?? null : null;

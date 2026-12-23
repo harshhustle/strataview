@@ -115,10 +115,12 @@ function assetComponent(m: Model, a: any) {
 
   // Occurrences: the path from the git root (scan path prefix + citation path) and line. Snippets are never exported:
   // they can hold key material.
-  const svcRepo = m.services.get(a.service)?.data.repo;
+  const svcData = m.services.get(a.service)?.data;
+  const svcRepo = svcData?.repo;
   const occurrences = (a.citations ?? []).map((c: any) => {
     const repo = c.repo ?? svcRepo;
-    const prefix = repo ? m.repos.get(repo)?.path_prefix : null;
+    // A repo scanned folder by folder has one prefix per service.
+    const prefix = repo === svcRepo && svcData?.path_prefix !== undefined ? svcData.path_prefix : repo ? m.repos.get(repo)?.path_prefix : null;
     const o: any = { location: prefix ? `${prefix}/${c.file_path}` : c.file_path };
     if (Number.isInteger(c.line_start)) o.line = c.line_start;
     return o;

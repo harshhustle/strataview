@@ -9,7 +9,8 @@
  *  - An incoming empty array does not erase a non-empty one.
  *  - An entity with a top-level `source` (crypto_asset) is judged as a whole: an incoming entity of lower
  *    precedence only fills fields that are empty or "Unknown".
- *  - mode "full": entities of the bundle's services that are absent from the bundle are marked removed.
+ *  - mode "full": entities of the bundle's services that are absent from the bundle are marked removed. Services the
+ *    bundle does not list stay, so folders of one repo pushed one by one (each with its own source.path_prefix) add up.
  */
 import { TypeCompiler } from '@sinclair/typebox/compiler';
 import { IngestBundle, DEFAULT_TAXONOMY, type Taxonomy } from '@strataview/schema';
@@ -68,6 +69,8 @@ export interface RepoRow {
   last_run: number | null;
   scanned_at: string | null;
 }
+/** The latest full scan of one folder of a repo: a monorepo scanned folder by folder has one per path_prefix. */
+export interface RepoScan { repo: string; path_prefix: string | null; commit_sha: string | null; branch: string | null; run: number; scanned_at: string; report: any }
 /** The branch that feeds the live model: a person's choice, else the remote's default, else the first one scanned. */
 export const trackedBranch = (r: Pick<RepoRow, 'tracked_branch' | 'default_branch' | 'last_branch'> | undefined) =>
   r ? r.tracked_branch ?? r.default_branch ?? r.last_branch : null;
@@ -98,6 +101,10 @@ function serviceOf(kind: Kind, d: any): string | null {
 export const canon = (v: any): string =>
   JSON.stringify(v, (_k, x) => (x && typeof x === 'object' && !Array.isArray(x) ? Object.fromEntries(Object.keys(x).sort().map((k) => [k, x[k]])) : x));
 const sameSha = (a: string, b: string) => a === b || a.startsWith(b) || b.startsWith(a);
+/** Whether an entity's data was pushed from the bundle's scan folder. Data from before path_prefix was recorded counts as such. */
+const samePrefix = (data: any, src: any) => data?.path_prefix === undefined || src?.path_prefix === undefined || (data.path_prefix ?? null) === (src.path_prefix ?? null);
+/** Path of a service's folder from the git root. */
+const gitPath = (prefix: string | null | undefined, repoPath: string | null | undefined) => [prefix, repoPath].filter((p) => p && p !== '.').join('/');
 const getPtr = (o: any, ptr: string) => ptr.split('/').filter(Boolean).reduce((a, k) => (a == null ? a : a[k]), o);
 function setPtr(o: any, ptr: string, v: any) {
   const parts = ptr.split('/').filter(Boolean);
@@ -194,6 +201,16 @@ export class Store {
       [org],
     );
   }
+  /** Latest full scan of every (repo, path_prefix), with what that scan could not read. */
+  async listScans(org: string): Promise<RepoScan[]> {
+    return this.db.query<RepoScan>(
+      `SELECT DISTINCT ON (repo, COALESCE(summary->'scan'->>'path_prefix', ''))
+         repo, summary->'scan'->>'path_prefix' AS path_prefix, commit_sha, summary->'scan'->>'branch' AS branch, id AS run, created_at AS scanned_at, summary->'scan'->'report' AS report
+       FROM runs WHERE org_id=$1 AND mode='full' AND repo IS NOT NULL AND summary->'scan' IS NOT NULL
+       ORDER BY repo, COALESCE(summary->'scan'->>'path_prefix', ''), id DESC`,
+      [org],
+    );
+  }
   /** Human settings for a repo: the branch that feeds the live model (null = automatic) and whether off-commit citations are rejected. */
   async setRepoSettings(org: string, repo: string, b: { tracked_branch?: string | null; strict_commits?: boolean }) {
     await this.ensureOrg(org);
@@ -226,25 +243,29 @@ export class Store {
     if (s.dirty) warnings.push(`repo "${s.repo ?? '?'}" was scanned with uncommitted changes; cited lines may not match commit ${String(s.commit_sha ?? '?').slice(0, 7)}`);
     if (bundle.mode !== 'full') {
       const svcRepo = new Map(existingRows.filter((r) => r.kind === 'service').map((r) => [r.key, r.data?.repo as string | undefined]));
+      const svcPrefix = new Map(existingRows.filter((r) => r.kind === 'service').map((r) => [r.key, r.data?.path_prefix as string | null | undefined]));
+      const scans = new Map((await this.listScans(org)).map((x) => [`${x.repo}\u0000${x.path_prefix ?? ''}`, x.commit_sha]));
+      /** Commit the model of a service is at: that of its own folder's last scan, else the repo's. */
+      const commitOf = (repo: string, svc: string | null) => scans.get(`${repo}\u0000${svcPrefix.get(svc ?? '') ?? ''}`) ?? repos.get(repo)?.last_commit;
       for (const s2 of bundle.services ?? []) if (s2.repo) svcRepo.set(s2.name, s2.repo);
-      const off = new Map<string, Map<string, number>>(); // repo -> cited commit -> count
+      const off = new Map<string, { repo: string; at: string; shas: Map<string, number> }>(); // per repo and model commit: cited commit -> count
       for (const kind of KINDS)
         for (const item of (bundle[BUNDLE_FIELD[kind]] ?? []) as any[]) {
           const entityRepo = svcRepo.get(serviceOf(kind, item) ?? '') ?? s.repo;
           for (const c of citationsIn(item)) {
             const repo = c.repo ?? entityRepo;
-            const at = repos.get(repo)?.last_commit;
+            const at = repo ? commitOf(repo, serviceOf(kind, item)) : null;
             if (!repo || !at || !c.commit_sha || c.commit_sha === at || at.startsWith(c.commit_sha) || c.commit_sha.startsWith(at)) continue;
-            const m = off.get(repo) ?? new Map<string, number>();
-            m.set(c.commit_sha, (m.get(c.commit_sha) ?? 0) + 1);
-            off.set(repo, m);
+            const id = `${repo}\u0000${at}`;
+            const m = off.get(id) ?? off.set(id, { repo, at, shas: new Map() }).get(id)!;
+            m.shas.set(c.commit_sha, (m.shas.get(c.commit_sha) ?? 0) + 1);
           }
         }
-      for (const [repo, shas] of off) {
+      for (const { repo, at, shas } of off.values()) {
         const r = repos.get(repo)!;
-        const msg = `repo "${repo}": the model is at ${r.last_commit!.slice(0, 7)} (branch ${r.last_branch ?? '?'}), but ${[...shas]
+        const msg = `repo "${repo}": the model is at ${at.slice(0, 7)} (branch ${r.last_branch ?? '?'}), but ${[...shas]
           .map(([sha, n]) => `${n} citation${n > 1 ? 's use' : ' uses'} ${sha.slice(0, 7)}`)
-          .join(', ')}. Check out ${r.last_commit!.slice(0, 7)} and re-read, or rescan the tracked branch first.`;
+          .join(', ')}. Check out ${at.slice(0, 7)} and re-read, or rescan the tracked branch first.`;
         (r.strict_commits ? errors : warnings).push(msg);
       }
     }
@@ -262,6 +283,8 @@ export class Store {
        WHERE org_id=$1 AND repo=$2`,
       [org, s.repo, s.remote_url ?? null, s.default_branch ?? null, s.path_prefix ?? null, bundle.mode === 'full' ? s.branch ?? null : null],
     );
+    // COALESCE keeps the prefix for bundles that do not name one; a scan of the repo root says null and means it.
+    if (bundle.mode === 'full' && s.path_prefix === null) await this.db.query(`UPDATE repos SET path_prefix=NULL WHERE org_id=$1 AND repo=$2`, [org, s.repo]);
     if (bundle.mode === 'full' && s.commit_sha)
       await this.db.query(
         `UPDATE repos SET last_branch=$3, last_commit=$4, last_dirty=$5, last_run=$6, scanned_at=now() WHERE org_id=$1 AND repo=$2`,
@@ -291,13 +314,17 @@ export class Store {
     let stale: StaleFact[] = [];
     const src = bundle.source ?? {};
     if (bundle.changes && src.repo) {
-      const repoRow = (await this.listRepos(org)).find((r) => r.repo === src.repo);
-      if (repoRow?.last_commit && !sameSha(repoRow.last_commit, bundle.changes.base_commit))
+      const scanned = (await this.listScans(org)).find((r) => r.repo === src.repo && (r.path_prefix ?? null) === (src.path_prefix ?? null));
+      const at = scanned?.commit_sha ?? (await this.listRepos(org)).find((r) => r.repo === src.repo)?.last_commit;
+      if (at && !sameSha(at, bundle.changes.base_commit))
         (result.warnings ??= []).push(
-          `changes start at ${bundle.changes.base_commit.slice(0, 7)} but the model of "${src.repo}" is at ${repoRow.last_commit.slice(0, 7)}; citations made at ${repoRow.last_commit.slice(0, 7)} were not checked. Use scan --since model.`,
+          `changes start at ${bundle.changes.base_commit.slice(0, 7)} but the model of "${src.repo}" is at ${at.slice(0, 7)}; citations made at ${at.slice(0, 7)} were not checked. Use scan --since model.`,
         );
       const svcRepo = new Map(existingRows.filter((r) => r.kind === 'service').map((r) => [r.key, r.data?.repo as string | undefined]));
-      const r = applyChanges(existingRows, bundle.changes, src.repo, svcRepo);
+      // File paths are relative to the scan folder: the same path under another prefix is another file.
+      const svcData = new Map(existingRows.filter((x) => x.kind === 'service').map((x) => [x.key, x.data]));
+      const mine = existingRows.filter((x) => samePrefix(x.service ? svcData.get(x.service) : x.data, src));
+      const r = applyChanges(mine, bundle.changes, src.repo, svcRepo);
       stale = r.stale;
       for (const [id, data] of r.updated) {
         const row = existing.get(id)!;
@@ -305,6 +332,35 @@ export class Store {
         row.data = data;
       }
       result.stale_added = stale.length;
+    }
+
+    // Services this bundle names without having read their code (declared in .strataview.yml, or in a framework no pack
+    // understands): what agents and people entered there is all there is, so a full push must not clear it. What an
+    // earlier scan extracted itself does go: that code is no longer there.
+    const filled = new Set<string>(
+      (bundle.services ?? []).filter((s: any) => s.coverage?.status === 'unknown').map((s: any) => s.name as string)
+        .filter((n: string) => !['endpoints', 'outbound_calls', 'datastores'].some((k) => (bundle[k] ?? []).some((x: any) => x.service === n))),
+    );
+    const entered = new Set<string>(); // entities of those services that no scan created
+    const measured = new Set<string>(); // of those, services whose stored coverage counts what a scan extracted
+    if (filled.size) {
+      const rows = await this.db.query<{ kind: Kind; key: string; service: string; connector: string | null }>(
+        `SELECT e.kind, e.key, e.service, r.connector FROM entities e LEFT JOIN runs r ON r.id=e.first_run
+         WHERE e.org_id=$1 AND e.status='active' AND e.kind IN ('endpoint','outbound_call','datastore') AND e.service=ANY($2)`,
+        [org, [...filled]],
+      );
+      for (const r of rows) {
+        if (r.connector !== 'ci_cli') entered.add(`${r.kind}\u0000${r.key}`);
+        else if (r.kind === 'endpoint') measured.add(r.service);
+      }
+    }
+    const hasEntered = new Set(existingRows.filter((r) => r.kind === 'endpoint' && entered.has(`endpoint\u0000${r.key}`)).map((r) => r.service));
+    for (const s of bundle.services ?? []) {
+      const prev = existing.get(`service\u0000${s.name}`);
+      if (prev?.status !== 'active' || !src.repo || prev.data?.repo !== src.repo || samePrefix(prev.data, src)) continue;
+      const [was, now] = [gitPath(prev.data.path_prefix, prev.data.repo_path), gitPath(src.path_prefix, s.repo_path)];
+      if (was !== now)
+        (result.warnings ??= []).push(`service "${s.name}" of repo "${src.repo}" was pushed from ${was || 'the repo root'} and now comes from ${now || 'the repo root'}: this push replaces it. If they are two services, name them apart (scan --service-prefix, or .strataview.yml).`);
     }
 
     for (const kind of KINDS) {
@@ -322,7 +378,8 @@ export class Store {
           continue;
         }
         const skipped: string[] = [];
-        const merged = mergeEntity(prev.status === 'active' ? prev.data : {}, item, prev.locked_fields ?? [], skipped);
+        const keepCoverage = kind === 'service' && hasEntered.has(key) && !measured.has(key) && prev.status === 'active' && prev.data?.coverage?.expected_endpoints > 0;
+        const merged = mergeEntity(prev.status === 'active' ? prev.data : {}, keepCoverage ? { ...item, coverage: prev.data.coverage } : item, prev.locked_fields ?? [], skipped);
         skipped.forEach((p) => result.locked_skipped.push({ kind, key, path: p }));
         const fields = changedFields(original.get(id) ?? prev.data, merged);
         if (fields.length || prev.status !== 'active') {
@@ -340,11 +397,48 @@ export class Store {
       const deletedDirs: string[] = (bundle.changes?.deleted_dirs ?? []).map((d: string) => d.replace(/\/$/, ''));
       if (deletedDirs.length && src.repo)
         for (const r of existingRows) {
-          if (r.kind !== 'service' || r.status !== 'active' || r.data?.repo !== src.repo || svcs.has(r.key)) continue;
+          if (r.kind !== 'service' || r.status !== 'active' || r.data?.repo !== src.repo || svcs.has(r.key) || !samePrefix(r.data, src)) continue;
           const dir = String(r.data?.repo_path ?? '.').replace(/\/$/, '');
           if (dir !== '.' && deletedDirs.some((d) => dir === d || dir.startsWith(`${d}/`))) gone.add(r.key);
         }
+      // A service the scanner now gives another name: the old entry of the same folder goes, unless someone worked on it.
+      const byPath = new Map<string, any[]>();
+      for (const s of bundle.services ?? []) byPath.set(s.repo_path ?? '.', [...(byPath.get(s.repo_path ?? '.') ?? []), s]);
+      if (src.connector === 'ci_cli' && src.repo) {
+        const grouped = new Set((await this.db.query<{ service: string }>(`SELECT DISTINCT service FROM grouping_choices WHERE org_id=$1`, [org])).map((r) => r.service));
+        for (const r of existingRows) {
+          if (r.kind !== 'service' || r.status !== 'active' || r.data?.repo !== src.repo || svcs.has(r.key) || !samePrefix(r.data, src)) continue;
+          // Without git the scan folder is unknown: the service at "." may be that of any folder pushed before.
+          if (!src.commit_sha) {
+            const now = byPath.get(r.data?.repo_path ?? '.')?.find((s) => s.renamed_from === r.key);
+            if (now) (result.warnings ??= []).push(`service "${now.name}" was called "${r.key}" before; if the "${r.key}" on the map is the same service, it is now there twice. It is kept because this scan has no git information to tell its folder from another one.`);
+            continue;
+          }
+          const here = byPath.get(r.data?.repo_path ?? '.') ?? [];
+          // The old name among the aliases proves it; else the scanner must have made the entry and see one service there now.
+          const now = here.find((s) => s.renamed_from === r.key || s.aliases?.includes(r.key)) ?? (here.length === 1 && r.data?.detected_by ? here[0] : null);
+          if (!now) continue;
+          const judged = grouped.has(r.key) || existingRows.some((x) => x.service === r.key && x.status === 'active' && (x.locked_fields?.length || /"source":"(llm|human)"/.test(JSON.stringify(x.data))));
+          if (judged) (result.warnings ??= []).push(`service "${r.key}" is now called "${now.name}". The old entry stays on the map because an agent or a person edited it. To keep that work, declare the old name for ${r.data?.repo_path ?? '.'} in .strataview.yml.`);
+          else gone.add(r.key);
+        }
+      }
+      const bundleFacts = new Set((bundle.routing_facts ?? []).map((f: any) => `${f.kind}\u0000${f.name}\u0000${f.citations?.[0]?.file_path}`));
+      /** A scanner fact of no service of its scan that this scan of the same folder no longer has, or now gives to a service. */
+      const factGone = (r: EntityRow) => {
+        if (src.connector !== 'ci_cli' || !src.repo || r.kind !== 'routing_fact' || r.locked_fields?.length) return false;
+        if (r.data?.path_prefix !== undefined) return r.data.repo === src.repo && samePrefix(r.data, src);
+        if (r.service) return false;
+        const c = r.data?.citations?.[0];
+        return /^(env_var|constant|compose_service)$/.test(r.data?.kind) && c?.repo === src.repo && bundleFacts.has(`${r.data.kind}\u0000${r.data.name}\u0000${c.file_path}`);
+      };
       for (const r of existingRows) {
+        if (r.status === 'active' && factGone(r) && !seen.has(`${r.kind}\u0000${r.key}`)) {
+          result.counts[r.kind].removed++;
+          result.diff.push({ kind: r.kind, key: r.key, change: 'removed' });
+          writes.push({ kind: r.kind, key: r.key, service: r.service, data: r.data, status: 'removed', isNew: false });
+          continue;
+        }
         if (r.kind === 'service' && gone.has(r.key)) {
           result.counts.service.removed++;
           result.diff.push({ kind: 'service', key: r.key, change: 'removed' });
@@ -352,12 +446,23 @@ export class Store {
         }
         if (r.status !== 'active' || r.kind === 'service' || !r.service || !(svcs.has(r.service) || gone.has(r.service))) continue;
         if (seen.has(`${r.kind}\u0000${r.key}`)) continue;
+        if (entered.has(`${r.kind}\u0000${r.key}`)) continue;
+        // A compose file in one folder may set variables of a service another folder holds: that folder's scan leaves them.
+        if (r.kind === 'routing_fact' && !samePrefix(r.data, src)) continue;
         // Crypto assets from an import, an agent or a person are not the parser's to remove (replace_import and stale facts cover them).
         if (r.kind === 'crypto_asset' && r.data?.source && r.data.source !== 'parser') continue;
         result.counts[r.kind].removed++;
         result.diff.push({ kind: r.kind, key: r.key, change: 'removed' });
         writes.push({ kind: r.kind, key: r.key, service: r.service, data: r.data, status: 'removed', isNew: false });
       }
+    }
+
+    // An incremental scan sends facts that name all its services but only the changed services themselves.
+    if (bundle.changes && Array.isArray(src.service_names)) {
+      const have = new Set([...existingRows.filter((r) => r.kind === 'service' && r.status === 'active').map((r) => r.key), ...(bundle.services ?? []).map((s: any) => s.name)]);
+      const lost = src.service_names.filter((n: string) => !have.has(n));
+      if (lost.length)
+        (result.warnings ??= []).push(`${lost.map((n: string) => `"${n}"`).join(', ')} ${lost.length === 1 ? 'is' : 'are'} not in the map under ${lost.length === 1 ? 'that name' : 'those names'}, so links to ${lost.length === 1 ? 'it' : 'them'} may be missing. If names changed (e.g. --service-prefix), run a full scan.`);
     }
 
     // A CBOM import replaces that tool's earlier import for the repo.
@@ -400,7 +505,9 @@ export class Store {
     if (opts.dryRun) return result;
 
     const s = bundle.source ?? {};
-    const summary = Object.fromEntries(Object.entries(result.counts).filter(([, v]) => v.added + v.changed + v.removed > 0));
+    const summary: Record<string, any> = Object.fromEntries(Object.entries(result.counts).filter(([, v]) => v.added + v.changed + v.removed > 0));
+    // Kept per run: which folder was scanned, and what the scan could not read.
+    if (bundle.mode === 'full' && s.connector === 'ci_cli' && s.repo) summary.scan = { path_prefix: s.path_prefix ?? null, branch: s.branch ?? null, report: s.scan_report ?? null };
     const run = await this.db.query<{ id: number }>(
       `INSERT INTO runs(org_id, connector, agent_name, agent_version, repo, commit_sha, mode, summary, diff)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id`,
@@ -413,7 +520,8 @@ export class Store {
       await this.db.query(
         `INSERT INTO entities(org_id, kind, key, service, data, status, first_run, last_run, updated_at)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$7, now())
-         ON CONFLICT (org_id, kind, key) DO UPDATE SET service=$4, data=$5, status=$6, last_run=$7, updated_at=now()`,
+         ON CONFLICT (org_id, kind, key) DO UPDATE SET service=$4, data=$5, status=$6, last_run=$7, updated_at=now(),
+           first_run=CASE WHEN entities.status='removed' AND $6='active' THEN $7 ELSE entities.first_run END`,
         [org, w.kind, w.key, w.service, JSON.stringify(w.data), w.status, runId],
       );
     }
