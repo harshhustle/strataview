@@ -347,6 +347,8 @@ export const IngestBundle = Open({
   datastores: Type.Optional(Type.Array(DataStore)),
   routing_facts: Type.Optional(Type.Array(RoutingFact)),
   crypto_assets: Type.Optional(Type.Array(CryptoAsset)),
+  /** Endpoints, calls and data stores an agent or a person added that are wrong or gone. What a scan found cannot be removed this way. */
+  remove: Type.Optional(Type.Array(Open({ kind: Type.Union([Type.Literal('endpoint'), Type.Literal('outbound_call'), Type.Literal('datastore')]), key: Str }))),
   /** A CBOM import: crypto_assets of `tool` in services of `repo` that this bundle does not list are removed. */
   replace_import: Type.Optional(Open({ tool: Str, repo: Str })),
   /** Committed changes since base_commit (scan --since): file names and hunk line ranges only, never content. */

@@ -13,6 +13,8 @@
  *    Pushes to connected clients are WebSocket_Publish calls. A timer started inside a connection belongs to it.
  *  - call chains: handler -> local helpers -> required local modules (depth 3), collecting
  *    request/axios/fetch/got/superagent calls, SQL/Mongo/Mongoose/Redis operations and Kafka/AMQP/SQS/SNS/Redis/BullMQ publishes
+ *    Calls through wrappers, shared clients and client classes get the URL and method their caller passes (node-values.ts);
+ *    config.get('a.b') is ${cfg:a.b}, with its value taken from config/default.* when the service has one
  *  - request fields: req.body.x / req.params.x / req.query.x and destructuring
  *  - routes and logins: the start-up code is followed (routeGraph) through modules, factories, classes and plugins, to
  *    know where each router is mounted and which middleware, hooks and guards were added before it. Each of those is
@@ -21,26 +23,29 @@
  *  - validation: joi / zod / celebrate / express-validator / ajv usage
  */
 import path from 'node:path';
+import YAML from 'yaml';
 import { Ctx, callKeys, underCall, conditionField, parserFor, read, walkFiles, exists, joinPath, normPath, type Node, type Citation, type Declared } from './common.ts';
 import type { Fact } from './infra.ts';
 import type { Reach } from '@strataview/schema';
 import { appKind, browserFiles, holdsBrowserCode } from './frontend-detect.ts';
+import { nodeValues, type Given, type Held } from './node-values.ts';
+import { isCatchAll, openCall, takesParams, type OpenRoute } from './node-dispatch.ts';
 import { grpcClients, looseCalls, servedBy, isService, rpcName, rpcFields, DENIES, UNREAD, type GrpcClients } from './grpc.ts';
 
 const FRAMEWORKS = ['express', 'koa', '@koa/router', 'koa-router', 'fastify', 'restify', 'hapi', '@hapi/hapi', '@nestjs/core'];
 const VERBS = new Set(['get', 'post', 'put', 'delete', 'patch', 'del', 'all']);
 const ROUTE_VERBS = new Set([...VERBS, 'head', 'options']);
-const HTTP_LIBS = new Set(['request', 'axios', 'got', 'superagent', 'needle', 'node-fetch', 'undici', 'request-promise', 'request-promise-native', 'http', 'https']);
+export const HTTP_LIBS = new Set(['request', 'axios', 'got', 'superagent', 'needle', 'node-fetch', 'undici', 'request-promise', 'request-promise-native', 'http', 'https']);
 const AUTH_MW = /auth|jwt|token|passport|login|ensure|require(User|Login|Auth)|verify|session|guard|protect|isLogged|checkUser/i;
 const VALID_MW = /valid|celebrate|schema|sanitiz|check\(|body\(/i;
 /** Dependencies that make a package a worker even without a web framework. */
 const WORKER_DEPS = ['socket.io', 'ws', '@nestjs/websockets', 'kafkajs', 'amqplib', 'amqp-connection-manager', 'sqs-consumer', '@aws-sdk/client-sqs', 'node-cron', 'node-schedule', 'cron', 'bullmq', 'bull', '@nestjs/microservices', '@nestjs/schedule', '@grpc/grpc-js', 'grpc'];
-const FN_NODE = new Set(['function_declaration', 'function_expression', 'function', 'arrow_function', 'method_definition', 'generator_function_declaration']);
+export const FN_NODE = new Set(['function_declaration', 'function_expression', 'function', 'arrow_function', 'method_definition', 'generator_function_declaration']);
 /** Events socket.io raises itself: handled as part of the connection, not as messages a client can send. */
 const SOCKET_LIFECYCLE = /^(connect|connection|disconnect|disconnecting|error|connect_error|close|open|ping|pong|newListener|removeListener)$/;
 const SQL_RE = /\b(select\b[\s\S]*?\bfrom|insert\s+into|update|delete\s+from)\s+`?([\w.]+)`?/i;
 
-interface Mod {
+export interface Mod {
   file: string;
   root: Node;
   requires: Map<string, string>; // identifier -> resolved local file, or "pkg:<name>"
@@ -205,10 +210,14 @@ export async function scanNode(ctx: Ctx, javaDirs: Set<string>, next?: { dir: st
   let deps: Record<string, any> = {};
   let mods = new Map<string, Mod>();
   let grpcOut: () => GrpcClients = () => { throw new Error('no service yet'); };
-  const out = { services: [] as any[], endpoints: [] as any[], outbound_calls: [] as any[], datastores: [] as any[], routing_facts: [] as Fact[], stats: { node_services: 0, js_files: 0 } as Record<string, number>, reach: { methods: [], beans: [], type_uses: {} } as Reach };
+  const out = { services: [] as any[], endpoints: [] as any[], outbound_calls: [] as any[], datastores: [] as any[], routing_facts: [] as Fact[], stats: { node_services: 0, js_files: 0 } as Record<string, number>, open_routes: [] as OpenRoute[], reach: { methods: [], beans: [], type_uses: {} } as Reach };
   // Functions each endpoint's call chain reaches (handler -> helpers -> local modules), for binding crypto uses.
   // Sockets of the service being scanned: what each tracked parameter holds, the endpoints and functions that are theirs.
   let bound = new Map<string, Sock>();
+  /** What the functions the walk is inside of were called with. */
+  let given: Given = new Map();
+  const inside = <T>(g: Given, f: () => T): T => { const was = given; given = g; try { return f(); } finally { given = was; } };
+  const values = nodeValues(() => mods, namedFn, (h, depth) => inside(h.given, () => evalJs(h.n, h.m, mods, depth)));
   let queue: SocketEvent[] = [];
   let sockets = new Map<string, Sock>();
   let graph: Graph | null = null;
@@ -348,7 +357,7 @@ export async function scanNode(ctx: Ctx, javaDirs: Set<string>, next?: { dir: st
         } else {
           const ck = keyOf(`${s.citation.file_path}:${s.citation.line_start}@${key}`, s);
           if (!ck) continue;
-          const call: any = { key: ck, service: svc, source_endpoint: key, step_order: order, protocol: s.protocol, method: s.method, url_template: s.url, ...(s.path ? { path: s.path } : {}), ...(s.tls != null ? { tls: s.tls } : {}), topic: s.topic, is_async: s.kind === 'publish' || undefined, auth: { identity_propagation: s.forwardsAuth ? 'forwarded_user_token' : 'Unknown', source: 'parser' }, request_fields: s.fields ?? [], citations: [s.citation] };
+          const call: any = { key: ck, service: svc, source_endpoint: key, step_order: order, protocol: s.protocol, method: s.method, url_template: s.url, ...(s.path ? { path: s.path } : {}), ...(s.tls != null ? { tls: s.tls } : {}), topic: s.topic, is_async: s.kind === 'publish' || undefined, auth: { identity_propagation: s.forwardsAuth ? 'forwarded_user_token' : 'Unknown', source: 'parser' }, request_fields: s.fields ?? [], citations: [s.citation, ...(s.via ?? [])] };
           out.outbound_calls.push(call);
           exec.push({ step_order: order++, step_type: s.kind === 'publish' ? 'Publish_Event' : 'Outbound_Call', target_type: 'outbound_call', target_ref: ck, summary: s.summary, citation: s.citation, ...conditionField(s.citation) });
         }
@@ -724,7 +733,7 @@ export async function scanNode(ctx: Ctx, javaDirs: Set<string>, next?: { dir: st
       const ep: any = { key, service: svc, protocol: more?.rpc ? 'gRPC' : 'REST', method, path: full, handler: { file: ctx.rel(m.file), symbol: more?.md || handlerNode?.mod.functions.size ? symbol : null }, citations: [cite, ...(more?.rpc?.cites ?? [])] };
       if (handlerNode && handlerNode.mod.file === m.file) Object.assign(ep.handler, { line_start: handlerNode.node.startPosition.row + 1, line_end: handlerNode.node.endPosition.row + 1 });
       const fields = new Map<string, any>();
-      const signals = { session: false, cookie: false, authHeader: false, jwtVerify: false, validators: new Set<string>() };
+      const signals = { session: false, cookie: false, authHeader: false, jwtVerify: false, validators: new Set<string>(), open: null as Omit<OpenRoute, 'endpoint'> | null };
       const steps: any[] = [];
       const reqParam = more?.md ? paramNames(more.md)[paramNodes(more.md).findIndex((p) => /@Req(uest)?\(/.test(p.text))] ?? '' : undefined;
       if (handlerNode) walkHandler(handlerNode.node, handlerNode.mod, key, steps, fields, signals, new Set(), 0, reqParam);
@@ -766,6 +775,11 @@ export async function scanNode(ctx: Ctx, javaDirs: Set<string>, next?: { dir: st
       ep.input_validation = validators.length ? { library: validators[0], validated_surfaces: ['body'], source: 'parser', citations: [cite] } : { library: hasBody ? 'None' : 'N/A', source: 'parser' };
       ep.execution_steps = emitExec(key, steps);
       out.endpoints.push(ep);
+      // A route that stands for many operations and shows no call: say so, or it reads as one that calls nothing.
+      const open: Omit<OpenRoute, 'endpoint'> | null = more?.rpc ? null : signals.open ?? (handlerNode ? null : { why: 'missing', at: cite });
+      if (!open || steps.some((s) => s.kind === 'call' || s.kind === 'publish')) return;
+      const many = isCatchAll(full) && !steps.length && !('next' in deps || 'nuxt' in deps) && !/static|not_?found|404|swagger/i.test(symbol);
+      if (open.why === 'picked' ? takesParams(full) || isCatchAll(full) || fields.size : many) out.open_routes.push({ endpoint: ep, ...open });
     };
     /** Next.js API routes: the file is the path. pages/api files answer the methods they compare req.method with. */
     function nextRoutes(m: Mod) {
@@ -894,6 +908,7 @@ export async function scanNode(ctx: Ctx, javaDirs: Set<string>, next?: { dir: st
     if (!known && !decl?.framework && out.endpoints.some((e) => e.service === svc && e.protocol === 'gRPC')) service.framework = 'gRPC';
     service.coverage = { expected_endpoints: expected, extracted_endpoints: seen.size, estimated: false };
     out.outbound_calls.push(...looseCalls(svc, grpcOut().rest()));
+    configFacts(dir, svc);
     out.datastores.push(...stores.values());
   }
   out.reach.methods = [...reachedBy.values()].map((r) => ({ file: r.file, start: r.start, end: r.end, endpoints: [...r.eps] }));
@@ -971,34 +986,20 @@ export async function scanNode(ctx: Ctx, javaDirs: Set<string>, next?: { dir: st
       const rpc = grpcOut().step(call, m.file);
       if (rpc) { steps.push(...rpc); continue; }
       // HTTP clients
-      const isHttp =
-        (lib && HTTP_LIBS.has(lib.replace(/^pkg:/, ''))) || ['fetch', 'request', 'axios', 'got', 'superagent', 'needle', 'rp'].includes(head);
-      if (isHttp && (fn.type === 'identifier' || ['get', 'post', 'put', 'delete', 'patch', 'del', 'head', 'request'].includes(prop0)) && args.length) {
-        let urlNode: Node | null = args[0];
-        let method = fn.type === 'member_expression' && prop0 !== 'request' ? (prop0 === 'del' ? 'DELETE' : prop0.toUpperCase()) : 'GET';
-        let forwardsAuth = false;
-        const opts = args[0].type === 'object' ? args[0] : args[1]?.type === 'object' ? args[1] : null;
-        if (args[0].type === 'object') urlNode = prop(args[0], 'uri') ?? prop(args[0], 'url');
-        else if (args[0].type === 'identifier') {
-          const init = lastDecl(m, args[0].text, call);
-          if (init?.type === 'object') {
-            urlNode = prop(init, 'uri') ?? prop(init, 'url');
-            const mm = prop(init, 'method');
-            if (mm) method = evalJs(mm, m, mods).toUpperCase();
-            if (/authorization|headers/i.test(init.text) && /req\.(headers|get)/.test(init.text)) forwardsAuth = true;
-          }
-        }
-        if (opts) {
-          const mm = prop(opts, 'method');
-          if (mm) method = evalJs(mm, m, mods).toUpperCase();
-          if (/req\.(headers|get|cookies|session)/.test(opts.text) && /headers|cookie|authorization/i.test(opts.text)) forwardsAuth = true;
-        }
-        const url = urlNode ? evalJs(urlNode, m, mods) : '{?}';
-        const bodyNode = opts ? prop(opts, 'json') ?? prop(opts, 'body') ?? prop(opts, 'data') ?? prop(opts, 'form') : args[1] && ['post', 'put', 'patch'].includes(prop0) ? args[1] : null;
-        const bodyFields = bodyNode?.type === 'object' ? bodyNode.namedChildren.filter((p) => p.type === 'pair' || p.type === 'shorthand_property_identifier').map((p) => ({ name: (p.childForFieldName('key') ?? p).text.replace(/['"]/g, '') })) : [];
-        steps.push({ kind: 'call', protocol: 'REST', method, url, summary: `${method} ${url}`, citation: cite, forwardsAuth, fields: bodyFields });
+      const at: Held = { n: call, m, given };
+      const target = localTarget(fn, m) ?? values.callee(at);
+      const http = values.request(at);
+      const isHttp = !!http || (!target && ((lib && HTTP_LIBS.has(lib.replace(/^pkg:/, ''))) || ['fetch', 'request', 'axios', 'got', 'superagent', 'needle', 'rp'].includes(head)) && (fn.type === 'identifier' || ['get', 'post', 'put', 'delete', 'patch', 'del', 'head', 'request'].includes(prop0)));
+      if (isHttp && args.length) {
+        const q = values.read(at, http ?? { client: { base: null, up: null }, verb: prop0 && prop0 !== 'request' ? prop0 : null });
+        const forwardsAuth = /\b(req|request|ctx)\.(headers|get|cookies|session)/.test(q.text) && /headers|cookie|authorization/i.test(q.text);
+        const bodyFields = (q.body?.namedChildren ?? []).filter((p) => p.type === 'pair' || p.type === 'shorthand_property_identifier').map((p) => ({ name: (p.childForFieldName('key') ?? p).text.replace(/['"]/g, '') }));
+        const via = q.sites.filter((x) => x.file_path !== cite.file_path || x.line_start !== cite.line_start).slice(0, 3);
+        steps.push({ kind: 'call', protocol: 'REST', method: q.method, url: q.url, summary: `${q.method ?? 'HTTP'} ${q.url}`, citation: cite, via, forwardsAuth, fields: bodyFields });
         continue;
       }
+      const open = target ? null : openCall(call, m, reqName);
+      if (open && signals.open?.why !== 'picked' && signals.open?.why !== open) signals.open = { why: open, at: cite };
       // SQL
       if (['query', 'execute'].includes(prop0) && args[0]) {
         const sql = evalJs(args[0], m, mods);
@@ -1089,23 +1090,49 @@ export async function scanNode(ctx: Ctx, javaDirs: Set<string>, next?: { dir: st
         continue;
       }
       // Recurse into local helpers / local modules
-      let target: { node: Node; mod: Mod } | null = null;
-      if (fn.type === 'identifier') target = namedFn(fnText, m);
-      else if (fn.type === 'member_expression') {
-        const file = m.requires.get(head);
-        const mod = file && !file.startsWith('pkg:') ? mods.get(file) : null;
-        if (mod) {
-          const f = mod.exportFns.get(prop0) ?? mod.functions.get(prop0);
-          if (f) target = { node: f, mod };
-        } else if (head === 'this') target = ownMethod(fn, m) ?? injected(fn, m);
-      }
-      if (target) underCall(call, () => withBound(target, args.map((a) => socketOf(a, m)), () => walkHandler(target.node, target.mod, epKey, steps, fields, signals, visiting, depth + 1), args));
+      if (target) underCall(call, () => withBound(target, args.map((a) => socketOf(a, m)), () => inside(values.enter(target, at, cite), () => walkHandler(target.node, target.mod, epKey, steps, fields, signals, visiting, depth + 1)), args));
     }
     for (const nx of descend(body, 'new_expression')) {
       const url = nx.childForFieldName('arguments')?.namedChildren[0];
       if (url && isWsClient(nx, m) && !apart.some(([a, b]) => nx.startIndex >= a && nx.endIndex <= b)) connectStep(nx, url, ctx.cite(m.file, nx), m, steps);
     }
     visiting.delete(sig);
+  }
+
+  /** The function of this service a call runs, by name, from a module, or of this class. */
+  function localTarget(fn: Node, m: Mod): FnRef | null {
+    if (fn.type === 'identifier') return namedFn(fn.text, m);
+    if (fn.type !== 'member_expression') return null;
+    const head = fn.childForFieldName('object')!.text.split('.')[0], name = fn.childForFieldName('property')!.text;
+    const file = m.requires.get(head);
+    const mod = file && !file.startsWith('pkg:') ? mods.get(file) : null;
+    if (mod) {
+      const f = mod.exportFns.get(name) ?? mod.functions.get(name);
+      return f ? { node: f, mod } : null;
+    }
+    return head === 'this' ? ownMethod(fn, m) ?? injected(fn, m) : null;
+  }
+
+  /** Values of the settings this service's calls name, from its config/default.* (node-config). Only those: the rest is not needed. */
+  function configFacts(dir: string, svc: string) {
+    const used = new Set<string>();
+    for (const c of out.outbound_calls) if (c.service === svc) for (const x of `${c.url_template ?? ''} ${c.topic ?? ''}`.matchAll(/\$\{cfg:([^}:]+)/g)) used.add(x[1]);
+    for (const key of used) {
+      if (/secret|password|passwd|token|api_?key|private_?key|credential/i.test(key)) continue;
+      for (const f of ['json', 'yaml', 'yml', 'js', 'ts', 'cjs'].map((x) => path.join(dir, 'config', `default.${x}`)).filter(exists)) {
+        let v: unknown = null;
+        const m = mods.get(f), root = m?.exportVals.get('default') ?? m?.exportsObj;
+        if (m && root) {
+          const h = key.split('.').reduce<Held | null>((o, k) => values.get(o, k), { n: root, m, given: new Map() });
+          v = h ? inside(h.given, () => evalJs(h.n, h.m, mods)) : null;
+        } else if (!/s$/.test(f)) try { v = key.split('.').reduce((o: any, k) => o?.[k], YAML.parse(read(f))); } catch { /* not readable */ }
+        if ((typeof v !== 'string' && typeof v !== 'number') || /^\{/.test(String(v))) continue;
+        const value = String(v).replace(/\/\/[^/@]*@/, '//'); // no user:password
+        const last = key.split('.').pop()!, line = read(f).split('\n').findIndex((l) => new RegExp(`(^|[\\s"'{,])${last}["']?\\s*:`).test(l) && (typeof v === 'number' || l.includes(String(v).slice(0, 12)))) + 1;
+        out.routing_facts.push({ key: `config|${svc}|${key}`, kind: 'config', scope: svc, name: key, value, citations: [ctx.citeLine(f, line || 1, `${last}: ${value}`)] });
+        break;
+      }
+    }
   }
 
   // ---------------- who is calling ----------------
@@ -3552,10 +3579,26 @@ export async function scanNode(ctx: Ctx, javaDirs: Set<string>, next?: { dir: st
   }
 
   function evalJs(n: Node | null, m: Mod, mods: Map<string, Mod>, depth = 0): string {
-    if (!n || depth > 8) return '{?}';
+    if (!n || depth > 12) return '{?}';
+    const at: Held = { n, m, given };
+    const of = (h: Held | null, name: string): string => {
+      if (h?.key != null) return h.n.text === 'process.env' ? `\${env:${h.key}}` : `{${h.key}}`;
+      if (!h || OPAQUE.test(h.n.type)) return `{${name}}`;
+      const v = inside(h.given, () => evalJs(h.n, h.m, mods, depth + 1));
+      return v === '{?}' ? `{${name}}` : v;
+    };
+    if (/^(identifier|shorthand_property_identifier|member_expression|call_expression)$/.test(n.type)) {
+      const s = values.setting(at);
+      if (s?.key) {
+        const d = s.def ? evalJs(s.def, m, mods, depth + 1) : '';
+        return `\${${s.env ? 'env' : 'cfg'}:${s.key}${d && !/[{}]/.test(d) ? `:${d}` : ''}}`;
+      }
+    }
     switch (n.type) {
       case 'string':
         return strVal(n) ?? '';
+      case 'number':
+        return n.text;
       case 'template_string':
         return n.namedChildren.length
           ? n.text.slice(1, -1).replace(/\$\{([^}]*)\}/g, (_a, expr) => {
@@ -3573,8 +3616,8 @@ export async function scanNode(ctx: Ctx, javaDirs: Set<string>, next?: { dir: st
         if (op === '||' || op === '??') {
           const lv = evalJs(l, m, mods, depth + 1);
           const rv = evalJs(r, m, mods, depth + 1);
-          const env = /^\$\{env:([^}:]+)\}$/.exec(lv);
-          return env ? `\${env:${env[1]}:${rv}}` : lv.startsWith('{') ? rv : lv;
+          const env = /^\$\{((?:env|cfg):[^}:]+)\}$/.exec(lv);
+          return env ? (/\}/.test(rv) && env[1].startsWith('cfg') ? lv : `\${${env[1]}:${rv}}`) : lv.startsWith('{') ? rv : lv;
         }
         return `{${n.text.slice(0, 20)}}`;
       }
@@ -3582,34 +3625,16 @@ export async function scanNode(ctx: Ctx, javaDirs: Set<string>, next?: { dir: st
         const t = n.text;
         const env = /^process\.env\.(\w+)$/.exec(t);
         if (env) return `\${env:${env[1]}}`;
-        const obj = n.childForFieldName('object')!;
         const p = n.childForFieldName('property')!.text;
-        if (obj.type === 'identifier') {
-          const file = m.requires.get(obj.text);
-          const mod = file ? mods.get(file) : null;
-          if (mod?.exportsObj) {
-            const v = prop(mod.exportsObj, p);
-            if (v) return evalJs(v, mod, mods, depth + 1);
-          }
-          const ext = mod?.exportVals.get(m.imported.get(obj.text) ?? 'default');
-          const local = lastDecl(m, obj.text, n) ?? ext;
-          if (local?.type === 'object') {
-            const v = prop(local, p);
-            if (v) return evalJs(v, local === ext ? mod! : m, mods, depth + 1);
-          }
-        }
-        return `{${p}}`;
+        return of(values.member(at, depth), p);
       }
       case 'subscript_expression': {
         const env = /^process\.env\[['"](\w+)['"]\]$/.exec(n.text);
         return env ? `\${env:${env[1]}}` : `{${n.text.slice(0, 20)}}`;
       }
-      case 'identifier': {
-        const v = lastDecl(m, n.text, n);
-        const from = v ? null : mods.get(m.requires.get(n.text) ?? '');
-        const ext = from?.exportVals.get(m.imported.get(n.text) ?? 'default');
-        return v && v !== n ? evalJs(v, m, mods, depth + 1) : ext ? evalJs(ext, from!, mods, depth + 1) : `{${n.text}}`;
-      }
+      case 'identifier':
+      case 'shorthand_property_identifier':
+        return of(values.lookup(at, depth), n.text);
       case 'call_expression': {
         const fn = n.childForFieldName('function')!.text;
         const args = argsOf(n);
@@ -3621,7 +3646,9 @@ export async function scanNode(ctx: Ctx, javaDirs: Set<string>, next?: { dir: st
         }
         if (/\.(join|resolve)$/.test(fn) && /path|url/.test(fn)) return args.map((a) => evalJs(a, m, mods, depth + 1)).join('/').replace(/([^:])\/+/g, '$1/');
         if (/\.(toString|trim|toLowerCase)$/.test(fn)) return evalJs(n.childForFieldName('function')!.childForFieldName('object'), m, mods, depth + 1);
-        return `{${fn.split('.').pop()}}`;
+        // A local helper with one plain result: getServiceURL('orders').
+        const v = of(values.returned(at, depth), '');
+        return v && !/^\{[^}]*\}$/.test(v) ? v : `{${fn.split('.').pop()}}`;
       }
       default:
         return `{${n.text.replace(/\W/g, '').slice(0, 20) || '?'}}`;
@@ -3629,9 +3656,11 @@ export async function scanNode(ctx: Ctx, javaDirs: Set<string>, next?: { dir: st
   }
 }
 
-const CLASS = /^(class|class_declaration|abstract_class_declaration)$/;
-const FIELD = /^(public_)?field_definition$/;
-const fieldName = (f: Node) => (f.childForFieldName('name') ?? f.childForFieldName('property'))?.text;
+/** Values with no text of their own. */
+const OPAQUE = /^(object|array|function|function_expression|arrow_function|function_declaration|class|class_declaration|new_expression|regex)$/;
+export const CLASS = /^(class|class_declaration|abstract_class_declaration)$/;
+export const FIELD = /^(public_)?field_definition$/;
+export const fieldName = (f: Node) => (f.childForFieldName('name') ?? f.childForFieldName('property'))?.text;
 /** this.x: the method, or the function held by a field, of the class around it. */
 function ownMethod(n: Node, m: Mod): FnRef | null {
   if (n.childForFieldName('object')?.type !== 'this') return null;
@@ -3656,7 +3685,7 @@ const PUBLIC = /^((is_?)?public(route|api)?|unprotected|(skip|no|without|bypass|
 /** The name of a rest parameter. */
 const restOf = (p: Node): string | null => { const r = p.type === 'rest_pattern' ? p : p.childForFieldName('pattern'); return r?.type === 'rest_pattern' ? r.namedChildren[0]?.text ?? null : null; };
 const regexOf = (n: { text: string }): RegExp | null => { const x = /^\/(.*)\/(\w*)$/s.exec(n.text); try { return x ? new RegExp(x[1], x[2].replace('g', '')) : null; } catch { return null; } };
-const enclosingClass = (n: Node): Node | null => { for (let p = n.parent; p; p = p.parent) if (CLASS.test(p.type)) return p; return null; };
+export const enclosingClass = (n: Node): Node | null => { for (let p = n.parent; p; p = p.parent) if (CLASS.test(p.type)) return p; return null; };
 const rootOf = (n: Node): Node => { let r = n; while (r.parent) r = r.parent; return r; };
 /** The condition a statement runs under, inside its own function: an if around it, or one before it that returns. */
 function condAbove(n: Node): string | null {
@@ -3717,7 +3746,7 @@ const isWsClient = (nx: Node, m: Mod) => {
   const c = nx.childForFieldName('constructor')?.text ?? '';
   return (c === 'WebSocket' && !/^\//.test(m.requires.get(c) ?? '')) || (m.requires.get(c) === 'pkg:ws' && !/Server$/.test(m.imported.get(c) ?? c));
 };
-function paramNodes(fn: Node): Node[] {
+export function paramNodes(fn: Node): Node[] {
   const one = fn.childForFieldName('parameter');
   return one ? [one] : (fn.childForFieldName('parameters')?.namedChildren ?? []).filter((c) => c.type !== 'comment');
 }
@@ -3858,7 +3887,7 @@ function exportAs(m: Mod, name: string, v: Node | null) {
   else m.exportVals.set(name, named ? lastDecl(m, v.text, v) ?? v : v);
 }
 
-function requireTarget(val: Node, file: string): string | null {
+export function requireTarget(val: Node, file: string): string | null {
   let call = val;
   while (call.type === 'member_expression') call = call.childForFieldName('object')!;
   if (call.type === 'call_expression' && call.childForFieldName('function')?.type === 'call_expression') call = call.childForFieldName('function')!;
@@ -3906,14 +3935,14 @@ export function strVal(n: Node | undefined | null): string | null {
   if (n.type === 'template_string') return n.text.slice(1, -1);
   return null;
 }
-function prop(obj: Node, key: string): Node | null {
+export function prop(obj: Node, key: string): Node | null {
   for (const p of obj.namedChildren) {
     if (p.type === 'pair' && p.childForFieldName('key')!.text.replace(/['"]/g, '') === key) return p.childForFieldName('value');
     if (p.type === 'shorthand_property_identifier' && p.text === key) return p;
   }
   return null;
 }
-function lastDecl(m: Mod, name: string, before: Node): Node | null {
+export function lastDecl(m: Mod, name: string, before: Node): Node | null {
   const cands = m.decls.get(name) ?? [];
   let best: Node | null = null;
   for (const c of cands) if (c.startIndex < before.startIndex) best = c;

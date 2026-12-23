@@ -53,8 +53,12 @@ cites everything, but it cannot judge intent. Your job is the judgment, with evi
 4. `strataview_get_service {name}` for each service in this repo. Look at what is `Unknown`, `None` or missing.
 5. `strataview_list_unresolved_calls {service}`: outbound calls whose target could not be resolved. Read the call
    site, work out the target host/path (config, env, service discovery, client wrapper), and send back the call with
-   `host: {kind: "literal"|"env"|"config"|"service_name", value}` and `path`. If the call already has a `url_template`,
-   correct that instead: it wins over `host`.
+   `host: {kind: "literal"|"env"|"service_name", value}` and `path`. If the call already has a `url_template`,
+   correct that instead: it wins over `host`. A host that comes from a config key goes in the `url_template` as
+   `${cfg:<key>}/path/{id}` (`${env:<NAME>}` for an environment variable). Do not use `host.kind: "config"`: the key
+   would be read as a host name. If a config file in the repo gives the value, add it as a routing fact
+   `{key: "config|<service>|<key>", kind: "config", scope: "<service>", name: "<key>", value: "<url>"}`, without any
+   credentials in the URL. If none does, leave the placeholder in.
    Never drop a call because its target is not in StrataView; the map shows where it leaves:
    - host known, service not uploaded: send the call with that host. It shows as "not in map" and names what to upload next.
      An internal host on a public domain shows as a third party until someone says it is yours. When the tool answers that a
@@ -62,7 +66,24 @@ cites everything, but it cannot judge intent. Your job is the judgment, with evi
      a `manual` routing fact). Do not rewrite those calls to another host.
    - third party: send the real host (`api.stripe.com`), not the SDK or product name.
    - cannot be determined: leave it unresolved, do not guess a host, and put what you tried in the call's `notes`.
-6. Judge what the parser cannot. Spend tokens here, in this order:
+6. **Calls the scanner never extracted.** Step 5 lists only calls the scanner saw. Compare the `outbound_calls` of each
+   service in `skeleton.json` (no file: run the scan with `--out`, without pushing) with its code. Look closer at:
+   - a Frontend service with no calls, or far fewer than its screens need;
+   - a backend that uses an HTTP client (`request`, `axios`, `got`, `RestTemplate`, `HttpClient`, ...), directly or
+     through a local wrapper (`makeCall`, `httpClient`, a shared axios instance), but has few or no calls;
+   - an endpoint whose handler clearly calls something while `strataview_get_endpoint_context` shows no `calls`.
+
+   In Node.js the scanner follows arguments through local wrappers, shared `axios`/`got`/`request` clients and client classes, and
+   turns `config.get('a.b')` into `${cfg:a.b}`, with the value from `config/default.*`. A value set only in another config
+   file (`production.json`) is not read: add it as in step 5. It does not follow a function picked from a table at runtime.
+   For Node.js routes that run such a function, the scan prints `no calls found for N catch-all routes` with the first
+   three, and lists them in `open_routes` of the report (`source.scan_report` in the skeleton, `strataview_list_repos` on the server). Work through each one: see "Catch-all routes that dispatch
+   through a lookup" below. The note is not complete: a route with one unrelated call (a logger, an auth check) gets none, and
+   a wrapper the scanner lost gets none either. For those, find the place where the HTTP library is invoked, then every caller of that
+   wrapper, through as many wrappers as there are. Add one outbound call per caller and target: `url_template` as in
+   step 5, with `{param}` for parts known only at runtime; `method`; `source_endpoint` = the endpoint whose handler
+   makes the call; citations to the caller and the wrapper. Skip calls the scanner already has.
+7. Judge what the parser cannot. Spend tokens here, in this order:
    - **Ownership / IDOR** (`authz.ownership_check`): for endpoints taking an object id, does the code check that the
      object belongs to the caller (e.g. `order.accountId.equals(principal.id)`, a `WHERE user_id = ?` from the token)?
      `true` / `false` with a citation to the check or to the unguarded lookup.
@@ -76,9 +97,18 @@ cites everything, but it cannot judge intent. Your job is the judgment, with evi
    - **Cryptography**: `strataview_list_crypto_gaps {service}`; see *Cryptography* below.
    - **Missing execution steps**: if a handler does work the parser did not see (a client wrapper, a reflective call),
      add `execution_steps` with citations.
-7. `strataview_upsert` the partial bundle. Then `strataview_list_findings {service}` and spot-check that the findings
+8. `strataview_upsert` the partial bundle. Then `strataview_list_findings {service}` and spot-check that the findings
    now match what you saw in code. If a finding is wrong because the model is wrong, fix the model; do not argue
    with the finding.
+
+   Before you finish, check these again, and fix or explain each one to the user: Frontend services with no calls;
+   backends with an HTTP client and no calls; catch-all endpoints with no `calls`; endpoints that browsers reach but
+   whose `exposure` is `Internal_Mesh` (the frontend call is missing or not linked, or the service has the wrong trust boundary).
+9. **Look after what you added.** Endpoints, calls and data stores you added stay on the map when the service is scanned
+   again, so always cite them: a `--since model` scan then lists one whose code changed in `strataview_list_stale` with
+   pointer `/`. Send it again with fresh citations if it still holds. If its code is gone, it was wrong, or the scanner now finds
+   the same call under another key, take it off: `strataview_upsert {bundle: {mode: "partial", remove: [{kind: "outbound_call", key}]}}`
+   (also `endpoint`, `datastore`). This works only for entries an agent or a person added and no person edited.
 
 ## Code the scanner could not read
 
@@ -99,6 +129,18 @@ Angular, Svelte, SvelteKit). Everything else, and anything it only half understo
   `source_endpoint: null`; keep it null when you add or correct one. A same-origin path (`/api/users`) is linked on
   method and path, so correct the `url_template` path and method rather than inventing a host. The scan
   does not read calls written in Vue or Svelte markup (`@click="$fetch(...)"`): add those.
+  It follows simple URL helpers and shared clients, but can lose a URL that passes through several wrappers or an options
+  object, or a base path read from `window` or config. Read the helper and the wrapper, then add one call per concrete
+  path they produce (`/services/{tenant}/orders/create`). Direct `fetch()` calls beside the wrapper (loggers, analytics)
+  are separate calls: search for them too.
+- **Catch-all routes that dispatch through a lookup** (`/services/:tenant/:service/:method` plus a registry map, switch or
+  handler table). The scanner sees one generic endpoint. Open the registry and add one endpoint per entry, with the
+  dispatch values filled into the path: `svc|POST|/services/{tenant}/orders/create`. Do not write the operation after a
+  space as for SOAP or WebSockets: a REST call never links to such a path. Keep the generic endpoint; a caller links to
+  the more exact path. Set `source_endpoint` of each downstream call to its own operation, and judge `authn`, `authz`
+  and validation per operation, including what the generic route does before it dispatches.
+  When the operation is chosen by the body or a header, the path cannot tell operations apart: keep the one endpoint, set
+  it as `source_endpoint` of every downstream call, and name the operation in the call's `notes`.
 - **WebSockets and other non-HTTP entry points** are endpoints with `protocol: "WebSocket"`, `method: "WS"` and the
   connection path, plus the event or hub method after a space when there is one: `svc|WS|/chat chat:send`. SOAP and gRPC
   operations are `protocol: "SOAP"` with `svc|POST|/services/orders getOrder` and `protocol: "gRPC"` with
@@ -220,6 +262,11 @@ When: first onboarding of an org, or when `strataview_get_grouping_context {only
    - **Domain**: the business capability the service serves (`Order`, `Payment`, `Identity`, `Catalog`), not the team,
      repo or technology. Aim for 3-15 services per domain; fold one-off services into the closest capability.
      Reuse names from `domains_in_use`. Title Case, singular.
+   - A service that serves browsers directly (renders pages, holds sessions) and forwards to backend services is
+     `Gateway / BFF`, not `Backend`, even when its code is plain Express. `strataview_set_grouping` does not set its trust
+     boundary: upsert `services: [{name, trust_boundary, citations}]`. Use `DMZ_Edge` when browsers reach it directly, which makes
+     all its endpoints public, and `BFF_Zone` when a gateway stands in front. An org can have its own boundaries: take the
+     ids from `strataview_get_org_schema`.
    - A service that mainly calls one domain and owns no data usually belongs to that domain.
 3. `strataview_set_grouping {assignments: [{service, tier, domain, rationale}], dry_run: true}`. Fix every warning
    (near-duplicate names, too many singletons), then send it again without `dry_run`. Use `renames` to merge or
