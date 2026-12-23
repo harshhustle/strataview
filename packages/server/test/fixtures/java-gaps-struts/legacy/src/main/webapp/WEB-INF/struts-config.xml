@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="ISO-8859-1"?>
+<!DOCTYPE struts-config PUBLIC "-//Apache Software Foundation//DTD Struts Configuration 1.2//EN" "http://struts.apache.org/dtds/struts-config_1_2.dtd">
+<struts-config>
+  <form-beans>
+    <form-bean name="searchForm" type="com.acme.legacy.SearchForm"/>
+    <form-bean name="transferForm" type="org.apache.struts.action.DynaActionForm">
+      <form-property name="target" type="java.lang.String"/>
+      <form-property name="amount" type="java.lang.Integer"/>
+    </form-bean>
+  </form-beans>
+  <action-mappings>
+    <action path="/search" type="com.acme.legacy.SearchAction" name="searchForm" scope="request">
+      <forward name="success" path="/search.jsp"/>
+    </action>
+    <action path="/account/transfer" type="com.acme.legacy.TransferAction" name="transferForm" validate="true"/>
+    <action path="/account/manage" type="com.acme.legacy.ManageAction" parameter="op" roles="manager"/>
+    <!-- <action path="/removed" type="com.acme.legacy.SearchAction"/> -->
+    <action path="/help" forward="/help.jsp"/>
+  </action-mappings>
+</struts-config>

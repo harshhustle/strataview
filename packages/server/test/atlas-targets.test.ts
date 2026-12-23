@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { DEFAULT_TAXONOMY } from '@strataview/schema';
 import { buildModel } from '../src/model.ts';
+import { buildFlow } from '../src/flows.ts';
 import { outsideTargets, MAX_ROWS, MAX_ALL_ROWS, MAX_TARGETS } from '../src/atlas-targets.ts';
 
 const row = (kind: string, key: string, data: any) => ({ kind, key, service: data.service ?? data.name ?? null, data: { key, ...data }, locked_fields: [], status: 'active' }) as any;
@@ -34,8 +35,9 @@ test('one node per missing host and per third party, one unknown node per callin
   ]);
   assert.equal(r.links.length, 6);
   const pay = r.links.find((l) => l.from === 'orders' && l.to_name === 'payments')!;
-  assert.deepEqual({ ...pay, to: undefined }, {
-    kind: 'call', target_kind: 'unmapped', from: 'orders', to: undefined, to_name: 'payments', from_ep: 'orders|POST|/orders', to_ep: null,
+  assert.match(pay.edge_key!, /->payments$/); // the flow page finds the clicked step by this key
+  assert.deepEqual({ ...pay, to: undefined, edge_key: undefined }, {
+    kind: 'call', target_kind: 'unmapped', from: 'orders', to: undefined, to_name: 'payments', from_ep: 'orders|POST|/orders', to_ep: null, edge_key: undefined,
     from_label: 'POST /orders', to_label: 'POST /charge', identity: 'none', tls: false, sensitivity: 'PCI', status: 'unmapped',
     reason: 'service "payments" is not in the map', calls: 1,
     citations: [{ repo: 'acme/web', commit_sha: 'abc', file_path: 'src/pay.ts', line_start: 7, line_end: 7 }],
@@ -46,6 +48,19 @@ test('one node per missing host and per third party, one unknown node per callin
   const ids = new Set(r.targets.map((t) => t.id));
   assert.equal(ids.size, r.targets.length);
   assert.ok(r.links.every((l) => ids.has(l.to)));
+});
+
+test('a row names the flow step of its first call, and a link that stands for many calls names none', () => {
+  const e = ep('big', 'GET', '/all');
+  const calls = Array.from({ length: MAX_ROWS + 5 }, (_, i) => call('big', `https://api.twilio.com/v1/p${i}`, { source_endpoint: e.key }));
+  const m = buildModel('t', 1, DEFAULT_TAXONOMY, [svc('big'), e, ...calls], new Map());
+  const flow = buildFlow(m, e.key, 2, { upstream: true });
+  const steps = new Map(flow.hops.map((h) => [h.edge_key, h]));
+  const r = outsideTargets(m);
+  const rows = r.links.filter((l) => !l.rest);
+  assert.equal(rows.length, MAX_ROWS);
+  for (const l of rows) assert.equal(steps.get(l.edge_key!)?.title, l.to_label);
+  assert.deepEqual(r.links.filter((l) => l.rest).map((l) => l.edge_key), [null]);
 });
 
 test('unconsumed topics are topics, unresolved topic names are unknown, consumed ones are absent', () => {

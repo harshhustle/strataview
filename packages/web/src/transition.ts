@@ -1,7 +1,7 @@
 /**
  * Map -> flow transition (~0.5 s: 120 ms fade while the flow loads, ~60 ms layout, 250 ms glide). On the map, every node not on the flow fades out while the flow loads. Then each
  * hop gets a "ghost" card at its spot on the map (endpoint row, else service card, else data store, else the clicked
- * point). The route changes underneath; the flow page lays out, fits the whole flow, and the ghosts glide to where
+ * point). A hop where the trace leaves the map starts from its card in the "Outside the map" column. The route changes underneath; the flow page lays out, fits the whole flow, and the ghosts glide to where
  * the real cards are. The real cards fade in as the ghosts fade out.
  */
 import { api } from './api.ts';
@@ -9,7 +9,7 @@ import { api } from './api.ts';
 type Rect = { x: number; y: number; w: number; h: number };
 type Viewport = { x: number; y: number; zoom: number };
 /** Remembered while a flow opened from the map is on screen: where to go back to, and where each card came from. */
-type Ticket = { org: string; key: string; viewport: Viewport; sources: Map<string, Rect>; hops: any[]; hash?: string };
+type Ticket = { org: string; key: string; viewport: Viewport; sources: Map<string, Rect>; hops: any[]; hash?: string; step?: string | null };
 let ticket: Ticket | null = null;
 /** Set when leaving a flow for the map: ghosts at the flow's card spots, waiting for the map to draw. */
 let homecoming: { org: string; ticket: Ticket; layer: HTMLDivElement; ghosts: Map<string, HTMLDivElement> } | null = null;
@@ -38,10 +38,27 @@ function visibleRect(el: Element | null, opaque?: Set<string>): Rect | null {
 }
 
 
-/** Most specific visible spot for a hop: its endpoint row, else its data store, else its service card. */
-function sourceId(seen: Map<string, Rect>, h: any): string | null {
-  for (const id of [h.endpoint_key && `e:${h.endpoint_key}`, h.datastore_key && `store:${h.datastore_key}`, h.service]) if (id && seen.has(id)) return id;
+/** Most specific visible spot for a hop: its endpoint row, else its data store or outside card, else its service card. */
+function sourceId(seen: Map<string, Rect>, h: any, card?: string | null): string | null {
+  for (const id of [h.endpoint_key && `e:${h.endpoint_key}`, h.datastore_key && `store:${h.datastore_key}`, card, h.service]) if (id && seen.has(id)) return id;
   return null;
+}
+
+/** What the map calls the place a hop leaves for (see atlas-targets.ts). Null for a hop that is in the map. */
+export function leavesTo(h: any): 'unmapped' | 'external' | 'topic' | 'clients' | 'unknown' | null {
+  if (h.push) return h.kind === 'external' ? 'clients' : null;
+  if (h.kind === 'unmapped' || h.kind === 'external') return h.kind;
+  return h.kind !== 'unresolved' ? null : h.topic ? 'topic' : 'unknown';
+}
+
+/** The placeholder card of a hop, from the atlas links of the endpoint that makes the call. */
+export function outsideCardOf(links: any[], h: any, parent: string | undefined): string | null {
+  const kind = leavesTo(h);
+  if (!kind || !parent) return null;
+  const mine = links.filter((l) => l.target_kind === kind && (l.from_ep === parent || l.rest?.eps.some((x: any) => x[0] === parent)));
+  const cards = new Set(mine.map((l) => l.to));
+  // A row stands for several identical calls and holds the key of the first; the others are found by name.
+  return (mine.find((l) => l.edge_key === h.edge_key) ?? mine.find((l) => !l.rest && (kind === 'topic' ? l.to_name === h.title : l.to_name === h.service)))?.to ?? (cards.size === 1 ? [...cards][0] : null);
 }
 
 function ghost(h: any, r: Rect): HTMLDivElement {
@@ -50,7 +67,7 @@ function ghost(h: any, r: Rect): HTMLDivElement {
   g.style.cssText = `position:fixed;left:${r.x}px;top:${r.y}px;width:${r.w}px;height:${r.h}px;box-sizing:border-box;overflow:hidden;border:1px solid ${tone};border-radius:8px;background:#fff;box-shadow:0 1px 2px rgb(0 0 0/.08);padding:6px 10px;font-size:11px;line-height:1.25;color:#18181b;will-change:left,top,width,height,opacity`;
   const s = document.createElement('div');
   s.style.cssText = 'font-size:10px;color:#71717a;white-space:nowrap;overflow:hidden;text-overflow:ellipsis';
-  s.textContent = h.service ?? '';
+  s.textContent = h.service === '?' ? 'Unknown target' : h.service ?? '';
   const t = document.createElement('div');
   t.style.cssText = 'font-family:ui-monospace,Consolas,monospace;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis';
   t.textContent = h.title ?? '';
@@ -60,10 +77,12 @@ function ghost(h: any, r: Rect): HTMLDivElement {
 
 /**
  * Start the transition from the map. root is the map wrapper (.atlas); keep lists node ids to keep visible while the
- * rest fades. Navigates when the flow data has loaded (or falls back to plain navigation on error).
+ * rest fades. outside.step is the call that was clicked, for the flow to show; outside.cardOf finds the placeholder
+ * card of a hop that leaves the map, outside.boxOf the place on screen of a card that is not drawn. Navigates when the flow data has loaded (or falls back to plain navigation on error).
  */
-export async function openFlowFromMap(root: HTMLElement, org: string, key: string, click: { x: number; y: number }, keepEdge: string | null, viewport: Viewport, navigate: () => void) {
-  ticket = { org, key, viewport, sources: new Map(), hops: [] };
+export async function openFlowFromMap(root: HTMLElement, org: string, key: string, click: { x: number; y: number }, keepEdge: string | null, viewport: Viewport, navigate: () => void, outside: { step?: string | null; cardOf?: (hop: any, parent: string | undefined) => string | null; boxOf?: (id: string) => Rect | null } = {}) {
+  const step = outside.step ?? null;
+  ticket = { org, key, viewport, sources: new Map(), hops: [], step };
   if (reduced()) return enter(navigate);
   const t0 = performance.now();
   performance.mark('sv:click');
@@ -86,7 +105,8 @@ export async function openFlowFromMap(root: HTMLElement, org: string, key: strin
   const data = await load;
   performance.mark('sv:data');
   if (!data?.hops?.length) { root.classList.remove('flow-leaving'); style.remove(); return enter(navigate); }
-  const src = new Map<string, string | null>(data.hops.map((h: any) => [h.id, sourceId(seen, h)]));
+  const epOf = new Map<string, string | undefined>(data.hops.map((h: any) => [h.id, h.endpoint_key]));
+  const src = new Map<string, string | null>(data.hops.map((h: any) => [h.id, sourceId(seen, h, outside.cardOf?.(h, epOf.get(h.parent)))]));
   const ids = new Set([...src.values()].filter((id): id is string => !!id && opaque.has(id)));
   const keepSel = [...ids].map((id) => `.atlas.flow-leaving .react-flow__node[data-id="${CSS.escape(id)}"]`);
   if (keepEdge) keepSel.push(`.atlas.flow-leaving .react-flow__edge[data-id="${CSS.escape(keepEdge)}"]`);
@@ -94,8 +114,10 @@ export async function openFlowFromMap(root: HTMLElement, org: string, key: strin
   style.textContent = `${fadeAll}\nhtml body ${keepSel.join(',\nhtml body ')} { opacity: 1 !important; }`;
 
   const dot = { x: click.x - 6, y: click.y - 4, w: 12, h: 8 };
-  const sources = new Map<string, Rect>(data.hops.map((h: any) => [h.id, src.get(h.id) ? seen.get(src.get(h.id)!)! : dot]));
-  ticket = { org, key, viewport, sources, hops: data.hops };
+  // A card that is out of view still has a place: its hop comes in from that side, not from the click.
+  const away = (h: any) => [outside.cardOf?.(h, epOf.get(h.parent)), h.datastore_key && `store:${h.datastore_key}`, h.service].map((id) => (id && outside.boxOf?.(id)) || null).find(Boolean);
+  const sources = new Map<string, Rect>(data.hops.map((h: any) => [h.id, src.get(h.id) ? seen.get(src.get(h.id)!)! : away(h) ?? dot]));
+  ticket = { org, key, viewport, sources, hops: data.hops, step };
 
   const wait = FADE_MS - (performance.now() - t0);
   if (wait > 0) await new Promise((r) => setTimeout(r, wait));
@@ -104,6 +126,7 @@ export async function openFlowFromMap(root: HTMLElement, org: string, key: strin
   const layer = document.createElement('div');
   layer.style.cssText = 'position:fixed;inset:0;z-index:60;pointer-events:none';
   const canvas = root.querySelector('.react-flow')?.getBoundingClientRect();
+  if (canvas) layer.style.clipPath = `inset(0 0 0 ${canvas.left}px)`; // cards from out of view do not cross the sidebar
   const backdrop = document.createElement('div');
   backdrop.style.cssText = canvas
     ? `position:fixed;left:${canvas.left}px;top:${canvas.top}px;width:${canvas.width}px;height:${canvas.height}px;background:#d4d4d8`
@@ -132,6 +155,8 @@ function enter(navigate: () => void) {
 }
 
 export const flowEntry = () => ticket?.hash;
+/** The call (edge key) this flow was opened for, when it was opened from one: the flow page selects that step. */
+export const flowStep = (key: string) => (ticket?.key === key ? ticket.step ?? null : null);
 /** Leaving the flow for anywhere but the map ends the trip: no back button if you return to it later. */
 export const forgetTrip = () => { ticket = null; };
 
@@ -208,6 +233,7 @@ export function leaveFlow(org: string, container: HTMLElement | null) {
     ghosts.set(h.id, g);
     layer.append(g);
   }
+  if (container) layer.style.clipPath = `inset(0 0 0 ${pane.left}px)`;
   document.body.append(layer);
   homecoming = { org, ticket: t, layer, ghosts };
   setTimeout(() => { if (homecoming?.layer === layer) { layer.remove(); homecoming = null; } }, 2500);

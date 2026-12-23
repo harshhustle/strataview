@@ -1,0 +1,12 @@
+const express = require('express');
+const app = express();
+app.get('/api/products', (req, res) => res.json([]));
+app.get('/api/products/:id', (req, res) => res.json({}));
+app.get('/api/cart', (req, res) => res.json({}));
+app.post('/api/cart/items', (req, res) => res.json({ sku: req.body.sku }));
+app.delete('/api/cart/items/:sku', (req, res) => res.sendStatus(204));
+app.post('/api/user/login', (req, res) => res.json({ token: 'x' }));
+app.get('/api/user/info', (req, res) => res.json({}));
+app.get('/api/banners', (req, res) => res.json([]));
+app.put('/api/user/address', (req, res) => res.json({}));
+app.listen(3000);

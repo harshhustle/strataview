@@ -1,0 +1,1 @@
+{ "name": "shop-web", "dependencies": { "@angular/common": "^19.0.0", "@angular/core": "^19.0.0", "@angular/platform-browser": "^19.0.0", "rxjs": "~7.8.0" }, "devDependencies": { "@angular/cli": "^19.0.0", "typescript": "~5.6.0" } }

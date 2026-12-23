@@ -1,8 +1,9 @@
 /** The scan: services (found by the language packs or declared in .strataview.yml), endpoints, calls, datastores, routing facts, crypto assets, and a report of what no pack could read. */
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 import { execSync } from 'node:child_process';
 import type { Reach } from '@strataview/schema';
-import { Ctx, exists, read } from './common.ts';
+import { Ctx, exists, read, withoutFolders } from './common.ts';
 import { gitChanges, changedServices } from './diff.ts';
 import { scanJava } from './java.ts';
 import { scanNode } from './node.ts';
@@ -13,7 +14,7 @@ import { scanReact } from './react.ts';
 import { scanCrypto } from './crypto.ts';
 import { scanControls } from './controls.ts';
 import { scanCompose, scanDotEnv, scanNginx, findNginxServices, attachFacts } from './infra.ts';
-import { MANIFEST_FILES, loadManifest, dropIgnored, under, ScanError, type Manifest } from './manifest.ts';
+import { MANIFEST_FILES, loadManifest, normalizePrefix, dropIgnored, under, ScanError, type Manifest } from './manifest.ts';
 import { renameServices, assertUniqueNames, configKeys, dropGenericAliases, duplicateNames, isGeneric, manifestName } from './naming.ts';
 import { reportSkipped, reportFacts, explainFolders, hasSources, mainLanguage, type Considered } from './unsupported.ts';
 
@@ -55,8 +56,25 @@ export function gitInfo(root: string, branchOverride?: string) {
 export interface ScanOptions {
   /** Put before every service name; wins over service_prefix in .strataview.yml. */
   servicePrefix?: string;
+  /** Path of the scanned folder inside its repo; wins over path_prefix in .strataview.yml, which wins over what git says. */
+  pathPrefix?: string;
+  /** With `since`: how the model's scan of this folder was set up. A different setup makes this scan send every service. */
+  modelConfig?: ScanConfig | null;
   /** Also list every folder considered and why it was or was not a service. Name clashes are reported, not thrown. */
   explain?: boolean;
+}
+
+/** What decides service names and what is left out: services a scan with another setup produced cannot be told apart from removed ones. */
+export interface ScanConfig { service_prefix: string; /** Hash of .strataview.yml, null without one. */ manifest: string | null }
+
+const unixText = (t: string | null) => (t ?? '').replace(/\r/g, '').trim(); // a Windows checkout may differ in line ends only
+const manifestText = (root: string) => unixText(MANIFEST_FILES.map((n) => path.join(root, n)).filter(exists).map(read)[0] ?? null);
+
+/** Which folder of the repo a scan covers, and who said so; `source` null: nobody did, so the server cannot tell it from other folders. */
+export function scanFolder(root: string, optPrefix?: string, git = gitInfo(root), manifest = loadManifest(root)): { path_prefix: string | null; source: 'option' | 'manifest' | 'git' | null } {
+  if (optPrefix != null) return { path_prefix: normalizePrefix(optPrefix, '--path-prefix'), source: 'option' };
+  if (manifest.path_prefix !== undefined) return { path_prefix: manifest.path_prefix, source: 'manifest' };
+  return { path_prefix: git.path_prefix, source: git.commit_sha ? 'git' : null };
 }
 
 /**
@@ -99,6 +117,9 @@ function planServices(ctx: Ctx, bundle: any, manifest: Manifest, prefix: string)
     declaredOnly.add(shell);
   }
   for (const s of bundle.services) {
+    // Some packs already use the declared name for a declared folder.
+    const own = manifest.services.some((d) => d.dir === dirOf(s) && d.name === s.name) ? path.basename(dirOf(s)) : s.name;
+    s.code_name = (isGeneric(own) ? manifestName(dirOf(s), s.language) : null) ?? own;
     let name = names.get(s) ?? s.name;
     if (!names.has(s) && !declaredOnly.has(s) && isGeneric(name)) name = manifestName(dirOf(s), s.language) ?? name;
     if (prefix && !name.startsWith(prefix)) {
@@ -115,16 +136,26 @@ function planServices(ctx: Ctx, bundle: any, manifest: Manifest, prefix: string)
 export async function scan(root: string, repoName?: string, branchName?: string, since?: string, opts: ScanOptions = {}) {
   root = path.resolve(root);
   const manifest = loadManifest(root);
+  return withoutFolders(manifest.ignore.map((d) => path.join(root, d)), () => scanTree(root, manifest, repoName, branchName, since, opts));
+}
+
+async function scanTree(root: string, manifest: Manifest, repoName: string | undefined, branchName: string | undefined, since: string | undefined, opts: ScanOptions) {
   const prefix = opts.servicePrefix ?? manifest.service_prefix;
   if (/[|#]/.test(prefix)) throw new ScanError('a service prefix cannot contain "|" or "#"');
   const g = gitInfo(root, branchName);
+  const folder = scanFolder(root, opts.pathPrefix, g, manifest);
+  g.path_prefix = folder.path_prefix;
+  // Left out when nobody named the folder: null would claim it is the repo root.
+  const owner = folder.source ? folder.path_prefix : undefined;
+  const text = manifestText(root);
+  const config: ScanConfig = { service_prefix: prefix, manifest: text ? createHash('sha256').update(text).digest('hex').slice(0, 16) : null };
   const sha = g.commit_sha;
   const repo = repoName ?? path.basename(root);
   const ctx = new Ctx(root, repo, sha);
   ctx.declared = manifest.services.map(({ name, dir, framework, tier, language }) => ({ name, dir, framework, tier, language }));
   const t0 = Date.now();
   const bundle: any = {
-    source: { connector: 'ci_cli', agent_name: 'strataview-cli', agent_version: '0.4.2', repo, ...g },
+    source: { connector: 'ci_cli', agent_name: 'strataview-cli', agent_version: '0.4.2', repo, ...g, path_prefix_source: folder.source, scan_config: config },
     mode: 'full', services: [], endpoints: [], outbound_calls: [], datastores: [], routing_facts: [], crypto_assets: [],
   };
   const stats: Record<string, any> = {};
@@ -149,11 +180,11 @@ export async function scan(root: string, repoName?: string, branchName?: string,
   merge(react);
 
   // nginx-based edge services (e.g. a UI container that proxies /api to a gateway)
-  for (const n of findNginxServices(root, (dir) => manifest.ignore.some((d) => under(ctx.rel(dir) || '.', d)))) {
-    const owner = bundle.services.find((s: any) => path.resolve(root, s.repo_path) === n.dir);
-    const name = owner?.name ?? n.name;
+  for (const n of findNginxServices(root)) {
+    const known = bundle.services.find((s: any) => path.resolve(root, s.repo_path) === n.dir);
+    const name = known?.name ?? n.name;
     // A name another folder has too is no reason to skip this one: assertUniqueNames reports both.
-    if (!owner)
+    if (!known)
       bundle.services.push({ name, repo, repo_path: ctx.rel(n.dir) || '.', language: 'Config', framework: 'nginx', consumer_type: 'Gateway', aliases: [name], coverage: { expected_endpoints: 0, extracted_endpoints: 0 }, detected_by: 'nginx.conf', citations: [ctx.citeLine(n.file, 1)] });
     bundle.routing_facts.push(...scanNginx(ctx, n.file, name));
   }
@@ -178,17 +209,17 @@ export async function scan(root: string, repoName?: string, branchName?: string,
   bundle.routing_facts.push(...scanCompose(ctx, bundle.services));
   bundle.routing_facts.push(...scanDotEnv(ctx, root, null));
   dropIgnored(bundle, manifest.ignore);
-  const facts = attachFacts(bundle, { repo, path_prefix: g.path_prefix });
+  const facts = attachFacts(bundle, { repo, path_prefix: owner });
   dropGenericAliases(bundle);
   // de-duplicate facts by key
   bundle.routing_facts = [...new Map(bundle.routing_facts.map((f: any) => [f.key, f])).values()];
-  const report = reportSkipped(ctx, bundle, { ignore: manifest.ignore, declaredOnly, extraDirs: libraryDirs.map((l) => l.dir) });
+  const report = await reportSkipped(ctx, bundle, { ignore: manifest.ignore, declaredOnly, extraDirs: libraryDirs.map((l) => l.dir) });
   reportFacts(report, facts);
   report.lines.push(...manifest.warnings);
   if (opts.explain) report.lines.push(...duplicateNames(bundle.services).map((d) => `error: ${d}; a scan stops here until .strataview.yml names them apart`));
   bundle.source.scan_report = report;
   // Which push owns a service: scans of other folders of the same repo leave it alone.
-  for (const s of bundle.services) s.path_prefix = g.path_prefix;
+  for (const s of bundle.services) if (owner !== undefined) s.path_prefix = owner;
   const folders: Considered[] = opts.explain ? explainFolders(ctx, bundle.services, manifest.ignore, libraryDirs) : [];
   // Incremental: keep only services with committed changes since `since` (a full-mode bundle replaces just those),
   // and send the changed files and hunk ranges so the server can mark judged facts stale and shift cited lines.
@@ -196,10 +227,16 @@ export async function scan(root: string, repoName?: string, branchName?: string,
     if (!g.commit_sha) throw new Error('--since needs a git repository');
     const changes = gitChanges(root, since);
     // Facts are sent for every service and name them, so after a change of .strataview.yml, which can rename any of
-    // them, all count as changed. A --service-prefix leaves no trace in git: the server checks the names it is told.
-    const lf = (t: string | null) => (t ?? '').replace(/\r/g, '').trim(); // a Windows checkout may differ in line ends only
-    const renamed = MANIFEST_FILES.some((n) => lf(git(root, `show "${changes.base_commit}:./${n}"`)) !== lf(exists(path.join(root, n)) ? read(path.join(root, n)) : null));
-    const touched = renamed ? new Set<string>(bundle.services.map((s: any) => s.name)) : changedServices(bundle.services, changes);
+    // them or leave them out, all count as changed. A --service-prefix leaves no trace in git: `scan --since model` passes
+    // the setup of the model's scan, and the server refuses a partial scan with another one.
+    const was = opts.modelConfig;
+    const why = was && was.service_prefix !== prefix ? `the service prefix changed from "${was.service_prefix}" to "${prefix}"`
+      : (was && was.manifest !== config.manifest) || MANIFEST_FILES.some((n) => unixText(git(root, `show "${changes.base_commit}:./${n}"`)) !== unixText(exists(path.join(root, n)) ? read(path.join(root, n)) : null)) ? '.strataview.yml changed' : null;
+    if (why) {
+      bundle.source.complete = true;
+      stats.all_services_because = why;
+    }
+    const touched = why ? new Set<string>(bundle.services.map((s: any) => s.name)) : changedServices(bundle.services, changes);
     bundle.source.service_names = bundle.services.map((s: any) => s.name);
     for (const k of ['services', 'endpoints', 'outbound_calls', 'datastores', 'crypto_assets'])
       bundle[k] = bundle[k].filter((x: any) => touched.has(k === 'services' ? x.name : x.service));

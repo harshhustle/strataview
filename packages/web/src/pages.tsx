@@ -320,7 +320,7 @@ function EndpointTable({ org, rows, grouped }: { org: string; rows: any[]; group
 
 const EDITABLE = [
   { path: '/visibility', label: 'Reachable from', options: ['Public_Internet', 'Partner', 'Internal', 'Unknown'] },
-  { path: '/authn/mechanism', label: 'Sign-in', options: ['None', 'JWT_Custom', 'OAuth2_Bearer_JWT', 'Session_Cookie', 'HTTP_Basic', 'API_Key', 'mTLS', 'Custom_Middleware', 'Unknown'] },
+  { path: '/authn/mechanism', label: 'Sign-in', options: ['None', 'JWT_Custom', 'OAuth2_Bearer_JWT', 'Bearer_Header_Custom', 'Session_Cookie', 'HTTP_Basic', 'HTTP_Digest', 'API_Key', 'HMAC_Signature', 'mTLS_Client_Cert', 'Custom_Middleware', 'Custom_Filter', 'Unknown'] },
   { path: '/authz/model', label: 'Permissions', options: ['None', 'Authenticated_Only', 'RBAC', 'ABAC', 'Ownership', 'Deny_All', 'Unknown'] },
   { path: '/authz/ownership_check', label: 'Ownership check', options: ['true', 'false', 'Unknown'] },
   { path: '/input_validation/library', label: 'Input checks', options: ['None', 'Bean_Validation', 'joi', 'zod', 'Manual', 'N/A', 'Unknown'] },
@@ -551,6 +551,64 @@ function OtherServices({ org, t, self }: { org: string; t: any; self: string }) 
 
 // ---------------------------------------------------------------- Coverage
 
+/**
+ * Public hosts whose calls look like the organisation's own API. Above every tab: until someone decides, these calls
+ * count as data going to a third party and the flows stop there.
+ */
+function OwnHosts({ org, editable, done }: { org: string; editable: boolean; done: () => void }) {
+  const r = useApi<any[]>(`${O(org)}/own-hosts`);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const fix = async (h: any, how: 'domain' | 'fact') => {
+    setBusy(h.host);
+    setError(null);
+    try {
+      if (how === 'fact') await api(`${O(org)}/ingest`, { method: 'POST', body: JSON.stringify({ source: { connector: 'manual_ui' }, mode: 'partial', routing_facts: [h.fix.manual_fact] }) });
+      else {
+        const t = await api(`${O(org)}/taxonomy`);
+        await api(`${O(org)}/taxonomy`, { method: 'PUT', body: JSON.stringify({ ...t, internal_domains: [...new Set([...(t.internal_domains ?? []), h.fix.internal_domain])] }) });
+      }
+      r.reload();
+      done();
+    } catch (e: any) {
+      setError(String(e.message ?? e));
+    }
+    setBusy(null);
+  };
+  if (!r.data?.length && !r.error && !error) return null;
+  return (
+    <Panel className="mb-1 border-l-4 !border-l-amber-400">
+      {(error ?? r.error) && <p role="alert" className="px-4 pt-3 text-red-700">{error ?? r.error}</p>}
+      {(r.data ?? []).map((h) => (
+        <div key={h.host} className="border-b border-zinc-100 px-4 py-3.5 last:border-0">
+          <h3 className="font-medium text-zinc-950"><span className="mono text-[13px]">{h.host}</span> is probably your own API</h3>
+          <p className="mt-0.5 max-w-[80ch] text-zinc-600">
+            {h.matched} of {plural(h.calls, 'distinct call')} from {h.apps.join(', ')} match endpoints of <a className="underline underline-offset-2" href={href(org, 'service', { name: h.service })}>{h.service}</a> on method and path. It is on a public domain, so for now it counts as a third party. Link it only if the host is yours.
+          </p>
+          <Fold title="Evidence">
+            <Table dense head={['Call', 'Endpoint', 'From', 'Where']}>
+              {h.evidence.map((x: any) => (
+                <tr key={x.call_key}>
+                  <td className="mono text-[12.5px]">{x.call}</td>
+                  <td><a className="mono text-[12.5px] hover:underline" href={href(org, 'endpoint', { key: x.endpoint })}>{x.endpoint}</a></td>
+                  <td>{x.app}</td>
+                  <td className="min-w-64"><Cite c={x.citations?.[0]} /></td>
+                </tr>
+              ))}
+            </Table>
+          </Fold>
+          {editable && (
+            <div className="mt-2 flex flex-wrap gap-2">
+              <Btn primary disabled={busy != null} onClick={() => fix(h, 'fact')}>Link {h.host} to {h.service}</Btn>
+              <Btn disabled={busy != null} onClick={() => fix(h, 'domain')}>Add to internal domains</Btn>
+            </div>
+          )}
+        </div>
+      ))}
+    </Panel>
+  );
+}
+
 export function Coverage({ org, editable }: { org: string; editable: boolean }) {
   const s = useApi<any[]>(`${O(org)}/services`);
   const e = useApi<any[]>(`${O(org)}/edges?status=unresolved`);
@@ -585,6 +643,7 @@ export function Coverage({ org, editable }: { org: string; editable: boolean }) 
           { k: 'calls', label: 'Unresolved calls', n: e.data?.length }, { k: 'endpoints', label: 'Missing endpoints', n: s.data ? low.length : undefined }, { k: 'runs', label: 'Scan history' },
         ]} />
         <Body className="space-y-3">
+          <OwnHosts org={org} editable={editable} done={() => { e.reload(); um.reload(); gaps.reload(); }} />
           {tab === 'gaps' && (
             <>
               <p className="max-w-[80ch] text-zinc-500">These are not vulnerabilities. They are places no rule could look at, so nothing can be said about them either way.</p>

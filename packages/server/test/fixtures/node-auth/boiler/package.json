@@ -1,0 +1,1 @@
+{"name":"boiler","dependencies":{"express":"4","passport":"1","mongoose":"1","joi":"1","jsonwebtoken":"9"}}

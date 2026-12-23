@@ -1,11 +1,12 @@
 import { useEffect, useRef, type ButtonHTMLAttributes, type InputHTMLAttributes, type ReactNode, type SelectHTMLAttributes } from 'react';
+import { citePath, citeUrl } from './cite.ts';
 
 export const cx = (...c: (string | false | null | undefined)[]) => c.filter(Boolean).join(' ');
 
 /** Model values are identifiers (JWT_Custom); people read words. Anything not listed only loses its underscores. */
 const WORDS: Record<string, string> = {
   Public_Internet: 'Internet', Partner_External: 'Partner', Internal_Mesh: 'Internal', JWT_Custom: 'Custom JWT', OAuth2_Bearer_JWT: 'OAuth2 JWT', Session_Cookie: 'Session cookie',
-  HTTP_Basic: 'HTTP Basic', HTTP_Digest: 'HTTP Digest', mTLS_Client_Cert: 'Client certificate', Custom_Filter: 'Custom filter', WebSocket_Publish: 'WebSocket push', SSE: 'Server-sent events', API_Key: 'API key', Custom_Middleware: 'Custom middleware', Authenticated_Only: 'Any signed-in user', RBAC: 'Role-based', ABAC: 'Attribute-based',
+  HTTP_Basic: 'HTTP Basic', HTTP_Digest: 'HTTP Digest', mTLS_Client_Cert: 'Client certificate', Bearer_Header_Custom: 'Bearer token, own check', HMAC_Signature: 'HMAC signature', IAM_SigV4: 'AWS IAM signature', Custom_Filter: 'Custom filter', WebSocket_Publish: 'WebSocket push', SSE: 'Server-sent events', API_Key: 'API key', Custom_Middleware: 'Custom middleware', Authenticated_Only: 'Any signed-in user', RBAC: 'Role-based', ABAC: 'Attribute-based',
   Deny_All: 'Denied to all', Bean_Validation: 'Bean Validation', Accepted_Risk: 'Accepted risk', False_Positive: 'False positive', DB_Query: 'Database', none: 'None', Internal_Core: 'Internal core',
   forwarded_user_token: 'User token forwarded', service_credential: 'Service credential', Internal_Service: 'Internal service',
 };
@@ -124,8 +125,8 @@ export type Tone = 'good' | 'warn' | 'bad' | 'na';
 /** Green / amber / red signal for a control value. */
 export function tone(kind: 'authn' | 'authz' | 'validation' | 'transport' | 'identity', v: string | null | undefined): Tone {
   const s = (v ?? 'Unknown').toString();
-  // Not in map / Third party: past the edge of what was uploaded, so neither good nor bad.
-  if (/^(N\/A|—|Not in map|Third party)$/.test(s)) return 'na';
+  // Not in map / Third party / Connected client: past the edge of what was uploaded, so neither good nor bad.
+  if (/^(N\/A|—|Not in map|Third party|Connected client)$/.test(s)) return 'na';
   if (/Unknown/.test(s)) return 'warn';
   switch (kind) {
     case 'authn': return s === 'None' ? 'bad' : /HTTP_Basic|HTTP_Digest|Custom|Session/.test(s) ? 'warn' : 'good';
@@ -406,9 +407,9 @@ export function Table({ head, children, dense }: { head: ReactNode[]; children: 
 /** Where a fact comes from: file and line, with the code itself. */
 export function Cite({ c }: { c: any }) {
   if (!c) return null;
-  const loc = `${c.file_path}:${c.line_start}${c.line_end && c.line_end !== c.line_start ? `-${c.line_end}` : ''}`;
+  const loc = `${citePath(c)}:${c.line_start}${c.line_end && c.line_end !== c.line_start ? `-${c.line_end}` : ''}`;
   const cut = loc.lastIndexOf('/') + 1;
-  const url = c.repo && /^[\w.-]+\/[\w.-]+$/.test(c.repo) && c.commit_sha ? `https://github.com/${c.repo}/blob/${c.commit_sha}/${c.file_path}#L${c.line_start}` : null;
+  const url = citeUrl(c);
   const name = <span className="mono block truncate [direction:rtl] text-left"><bdi><span className="text-zinc-400">{loc.slice(0, cut)}</span><span className="text-zinc-700">{loc.slice(cut)}</span></bdi></span>;
   return (
     <figure className="mt-2 overflow-hidden rounded-lg bg-zinc-50 ring-1 ring-inset ring-zinc-200/70">

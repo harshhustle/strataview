@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="ISO-8859-1"?>
+<struts-config>
+  <action-mappings>
+    <action path="/cache" type="com.vendor.CacheAction"/>
+  </action-mappings>
+</struts-config>

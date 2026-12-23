@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<application xmlns="http://xmlns.jcp.org/xml/ns/javaee" version="7">
+  <module>
+    <web><web-uri>store-web-2.4.war</web-uri><context-root>/store</context-root></web>
+  </module>
+  <module>
+    <web><web-uri>back-web.war</web-uri><context-root>office/back</context-root></web>
+  </module>
+</application>

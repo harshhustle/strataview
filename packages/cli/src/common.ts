@@ -1,4 +1,5 @@
 import Parser from 'web-tree-sitter';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createRequire } from 'node:module';
 import { readFileSync, readdirSync, statSync, existsSync } from 'node:fs';
 import path from 'node:path';
@@ -23,8 +24,16 @@ export async function parserFor(lang: 'java' | 'javascript' | 'typescript' | 'ts
 }
 
 const SKIP_DIRS = new Set(['node_modules', '.git', 'target', 'build', 'dist', 'out', '.idea', '.gradle', 'coverage', 'vendor', '.next', 'bower_components']);
+/** Folders the running scan leaves out (`ignore` in .strataview.yml). Per async call chain, so two scans in one process do not mix. */
+const leftOut = new AsyncLocalStorage<string[]>();
+/** Runs `f` with these absolute folders invisible to walkFiles, exists and read, and so to every pack: they are never listed, read or parsed. */
+export const withoutFolders = <T>(dirs: string[], f: () => T): T => leftOut.run(dirs.map((d) => path.resolve(d)), f);
+const isLeftOut = (d: string) => leftOut.getStore()?.some((x) => d === x || d.startsWith(x + path.sep)) ?? false;
+
 export function walkFiles(root: string, pred: (f: string) => boolean, skip: (d: string) => boolean = () => false): string[] {
   const out: string[] = [];
+  // A pack may start inside an ignored folder, following an import or a project reference.
+  if (isLeftOut(path.resolve(root))) return out;
   const rec = (d: string) => {
     let entries: string[];
     try {
@@ -41,7 +50,7 @@ export function walkFiles(root: string, pred: (f: string) => boolean, skip: (d: 
         continue;
       }
       if (st.isDirectory()) {
-        if (!SKIP_DIRS.has(e) && !e.startsWith('.') && !skip(p)) rec(p);
+        if (!SKIP_DIRS.has(e) && !e.startsWith('.') && !skip(p) && !isLeftOut(path.resolve(p))) rec(p);
       } else if (pred(p)) out.push(p);
     }
   };
@@ -49,8 +58,24 @@ export function walkFiles(root: string, pred: (f: string) => boolean, skip: (d: 
   return out;
 }
 
-export const read = (f: string) => readFileSync(f, 'utf8');
-export const exists = existsSync;
+// Live code may point into an ignored folder (an import, a project reference): what is there does not exist for the scan.
+export const read = (f: string) => (isLeftOut(path.resolve(f)) ? '' : readFileSync(f, 'utf8'));
+export const exists = (f: string) => !isLeftOut(path.resolve(f)) && existsSync(f);
+
+/**
+ * Keys for the outbound calls of one caller. Two different calls can start on one line (or in one helper, called with
+ * two paths): the second gets "#2". Null for a call that was there already.
+ */
+export function callKeys(): (base: string, call: { protocol?: string | null; method?: string | null; url?: string | null; topic?: string | null }) => string | null {
+  const seen = new Map<string, Set<string>>();
+  return (base, c) => {
+    const at = seen.get(base) ?? seen.set(base, new Set()).get(base)!;
+    const id = JSON.stringify([c.protocol ?? null, c.method ?? null, c.url ?? null, c.topic ?? null]);
+    if (at.has(id)) return null;
+    at.add(id);
+    return at.size > 1 ? `${base}#${at.size}` : base;
+  };
+}
 
 export interface Citation {
   repo?: string | null;

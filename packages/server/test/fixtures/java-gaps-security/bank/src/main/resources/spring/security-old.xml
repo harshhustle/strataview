@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<beans:beans xmlns="http://www.springframework.org/schema/security" xmlns:beans="http://www.springframework.org/schema/beans">
+  <!-- nothing loads this file -->
+  <http><http-basic/><intercept-url pattern="/**" access="hasRole('EVERYTHING')"/></http>
+</beans:beans>

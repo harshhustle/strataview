@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<beans:beans xmlns="http://www.springframework.org/schema/security"
+             xmlns:beans="http://www.springframework.org/schema/beans">
+  <global-method-security pre-post-annotations="enabled"/>
+  <http use-expressions="true">
+    <intercept-url pattern="/claims/open" access="permitAll"/>
+    <intercept-url pattern="/claims/odd" access="@policy.check(request)"/>
+    <intercept-url pattern="/claims/**" access="hasAuthority('SCOPE_claims')"/>
+    <oauth2-resource-server><jwt jwk-set-uri="https://idp.acme.example/keys"/></oauth2-resource-server>
+  </http>
+  <authentication-manager>
+    <authentication-provider><jdbc-user-service data-source-ref="ds"/></authentication-provider>
+  </authentication-manager>
+</beans:beans>

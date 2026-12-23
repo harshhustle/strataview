@@ -37,6 +37,8 @@ export interface OutsideLink {
   to_name: string;
   from_ep: string | null;
   to_ep: null;
+  /** The first of these calls, so a flow opened from this row can point at its step. Null when there is no row. */
+  edge_key: string | null;
   from_label: string | null;
   to_label: string;
   identity: string;
@@ -160,7 +162,7 @@ export function outsideTargets(m: Model): { targets: OutsideTarget[]; links: Out
     // An unresolved call often has no path of its own: the URL as written in the code says the most.
     const what = kind === 'topic' ? `topic ${name}` : `${e.method ?? ''} ${e.path ?? (e.status === 'unresolved' ? cleanUrl(plain(m.calls.get(e.call_key)?.url_template)) : '')}`.trim();
     const l: OutsideLink = {
-      kind: e.is_async ? 'async' : 'call', target_kind: kind, from: e.from_service, to, to_name: name, from_ep: e.from_endpoint, to_ep: null,
+      kind: e.is_async ? 'async' : 'call', target_kind: kind, from: e.from_service, to, to_name: name, from_ep: e.from_endpoint, to_ep: null, edge_key: e.key,
       from_label: label(e.from_endpoint) ?? clientSide(m, e.from_service), to_label: clean(what, 240) || e.protocol,
       identity: e.auth?.identity_propagation ?? 'Unknown', tls: e.tls, sensitivity: e.highest_sensitivity, status: e.status,
       reason: reasonOf(f), citations: [], calls: 0,
@@ -172,7 +174,7 @@ export function outsideTargets(m: Model): { targets: OutsideTarget[]; links: Out
     row.calls++;
     const c = e.citations?.[0];
     // The place in the code, without the snippet: this payload covers the whole organisation.
-    if (c && row.citations.length < 3) row.citations.push({ repo: c.repo, commit_sha: c.commit_sha, file_path: c.file_path, line_start: c.line_start, line_end: c.line_end });
+    if (c && row.citations.length < 3) row.citations.push({ repo: c.repo, commit_sha: c.commit_sha, file_path: c.file_path, line_start: c.line_start, line_end: c.line_end, ...(c.path_prefix ? { path_prefix: c.path_prefix } : {}) });
   }
 
   // Rows are shared out evenly: the highest limit per pair that keeps the whole map within budget.
@@ -213,7 +215,7 @@ function restOf(cutRows: OutsideLink[], kept: OutsideLink[], targets: OutsideTar
     }
     const folded = targets.find((t) => t.id === rows[0].to)?.folded;
     return [{
-      ...rows[0], to_name: folded ? `${folded} more` : rows[0].to_name, from_ep: null, from_label: null, to_label: '', identity: 'Unknown', tls: null,
+      ...rows[0], to_name: folded ? `${folded} more` : rows[0].to_name, from_ep: null, edge_key: null, from_label: null, to_label: '', identity: 'Unknown', tls: null,
       sensitivity: rows.reduce<string | null>((s, r) => worst(s, r.sensitivity), null), reason: rows.every((r) => r.reason === rows[0].reason) ? rows[0].reason : null, citations: [], calls: rows.reduce((n, r) => n + r.calls, 0),
       rest: { eps: [...eps.values()], hosts: folded ? names.size : 0, names: folded ? [...names].slice(0, MAX_NAMES) : [] },
     }];

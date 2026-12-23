@@ -10,20 +10,20 @@ test('unsupported frameworks, languages and files outside services are counted',
     {
       ...express('orders', 'orders', '/x'),
       'orders/fn.js': "exports.handler = async (event) => ({ statusCode: 200 });\n",
-      'legacy/src/A.java': 'package a;\nimport org.apache.struts.action.Action;\npublic class A extends Action {}\n',
-      'legacy/src/B.java': 'package a;\nimport org.apache.struts.action.Action;\npublic class B extends Action {}\n',
+      'legacy/src/A.java': 'package a;\nimport io.vertx.core.AbstractVerticle;\npublic class A extends AbstractVerticle {}\n',
+      'legacy/src/B.java': 'package a;\nimport io.vertx.core.AbstractVerticle;\npublic class B extends AbstractVerticle {}\n',
       'legacy/src/C.java': 'package a;\npublic class C {}\n',
       'mobile/Main.kt': 'import io.ktor.server.engine.*\nfun main() {}\n',
       'orders/vendor/x.js': 'x',
     },
     async (root) => {
       const { bundle, report, stats } = await scan(root, 'r');
-      assert.ok(report.lines.includes('2 files use Apache Struts; no pack handles them (legacy 2)'), report.lines.join('\n'));
+      assert.ok(report.lines.includes('2 files use Vert.x; no pack handles them (legacy 2)'), report.lines.join('\n'));
       assert.ok(report.lines.includes('1 file uses Ktor; no pack handles it (mobile 1)'));
       assert.ok(report.lines.includes('1 Kotlin file; no pack reads Kotlin'));
       assert.deepEqual(report.outside, { files: 4, by_language: { Java: 3, Kotlin: 1 }, by_folder: { legacy: { Java: 3 }, mobile: { Kotlin: 1 } } });
-      const struts = report.unsupported.find((r) => r.id === 'struts')!;
-      assert.deepEqual([struts.example.file_path, struts.example.line_start], ['legacy/src/A.java', 2]);
+      const vertx = report.unsupported.find((r) => r.id === 'vertx')!;
+      assert.deepEqual([vertx.example.file_path, vertx.example.line_start], ['legacy/src/A.java', 2]);
       assert.equal(stats.unsupported_files, 4);
       assert.deepEqual(bundle.source.scan_report, report);
       // The Lambda in the Express service: 1 of at least 2 endpoints.
@@ -123,7 +123,7 @@ test('a value that differs between .env files of one service is still shared wit
     },
   ));
 
-test('a yargs command and an HTML template are neither a Lambda nor Vue; real ones still count', async () => {
+test('a yargs command and an HTML template are neither a Lambda nor a gap; real Lambdas still count, a Vue app is not unsupported', async () => {
   await withTree(
     { ...express('orders', 'orders', '/x'), 'orders/cmd.js': "export const command = 'x';\nexport const handler = async (argv) => {};\n", 'orders/view.js': "module.exports = '<template id=x></template>';\n" },
     async (root) => {
@@ -136,5 +136,5 @@ test('a yargs command and an HTML template are neither a Lambda nor Vue; real on
   assert.deepEqual(await lambda({ 'f/a.ts': "import type { Handler } from 'aws-lambda';\nexport const handler: Handler = async (e) => {};\n" }), [['lambda', 1]]);
   assert.deepEqual(await lambda({ 'f/a.ts': 'export const handler = async (event: any, context: any) => {};\n' }), [['lambda', 1]]);
   assert.deepEqual(await lambda({ 'f/serverless.yml': 'service: x\n', 'f/src/a.js': 'exports.handler = run;\n', 'g/b.js': 'exports.handler = run;\n' }), [['lambda', 1]]);
-  assert.deepEqual(await lambda({ 'f/A.vue': '<template><p/></template>\n', 'f/b.js': "import { ref } from 'vue';\n" }), [['vue', 2]]);
+  assert.deepEqual(await lambda({ 'f/A.vue': '<template><p/></template>\n', 'f/b.js': "import { ref } from 'vue';\n" }), []);
 });

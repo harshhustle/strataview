@@ -11,7 +11,9 @@
  *  - consumers (kafka-go readers, sarama consumer groups, confluent-kafka, amqp Consume, SQS receive loops, go-redis
  *    Subscribe / PSubscribe) and scheduled jobs (robfig/cron, gocron) walked into their handlers like routes
  *  - WebSocket endpoints: a route whose handler upgrades the connection (gorilla/websocket, coder or nhooyr websocket,
- *    gobwas/ws, fiber's websocket.New); what it writes to the connection is WebSocket_Publish
+ *    gobwas/ws, golang.org/x/net/websocket, fiber's websocket.New); what it writes to the connection is WebSocket_Publish.
+ *    Who may connect is judged by what the middleware and the handler do (judge() in python.ts)
+ *  - gRPC services registered on a grpc.Server, one endpoint per method ("/package.Service/Method"), with interceptors
  *  - request fields: Param / Query / PostForm / Bind targets (struct json tags), r.URL.Query(), chi.URLParam, mux.Vars
  *  - auth: middleware names, Authorization headers and JWT parsing in the handler
  *  - validation: binding / validate struct tags, validator.Struct
@@ -19,12 +21,13 @@
 import path from 'node:path';
 import { Ctx, underCall, parserFor, read, walkFiles, exists, joinPath, normPath, type Node } from './common.ts';
 import { declaredFor, nearest, socketAt } from './node.ts';
+import { judge, namedGuard, protoFiles, socketAuth, CRED, NO_VERDICT, type FlowLang, type Proof, type Style } from './python.ts';
 import { Stores, Reacher, emitSteps, constantFacts, unresolvedTopic, authOf, validationOf, engineOf, routePath, newSignals, SQL_RE, AUTH_NAME, type Step, type AuthSignals } from './pack.ts';
 
 const ROUTER_LIBS: [RegExp, string][] = [[/github\.com\/gin-gonic\/gin/, 'gin'], [/github\.com\/labstack\/echo/, 'echo'], [/github\.com\/go-chi\/chi/, 'chi'], [/github\.com\/gorilla\/mux/, 'gorilla/mux'], [/github\.com\/gofiber\/fiber/, 'fiber'], [/github\.com\/julienschmidt\/httprouter/, 'httprouter']];
 /** go.mod entries that make a module a worker service even when it serves no HTTP. */
 const WORKER_LIBS = /segmentio\/kafka-go|(IBM|Shopify)\/sarama|confluent-kafka-go|amqp091-go|streadway\/amqp|aws-sdk-go(-v2)?\/service\/sqs|aws-sdk-go\b|redis\/go-redis|go-redis\/redis|robfig\/cron|go-co-op\/gocron/;
-const WS_LIBS = /gorilla\/websocket|(nhooyr\.io|coder)\/websocket|gobwas\/ws|gofiber\/(contrib\/|websocket)/;
+const WS_LIBS = /gorilla\/websocket|(nhooyr\.io|coder)\/websocket|gobwas\/ws|golang\.org\/x\/net\/websocket|gofiber\/(contrib\/|websocket)/;
 const VERB_NAMES: Record<string, string> = { get: 'GET', post: 'POST', put: 'PUT', delete: 'DELETE', patch: 'PATCH', head: 'HEAD', options: 'OPTIONS', any: 'ANY', all: 'ANY' };
 const MONGO_OPS = /^(Find|FindOne|InsertOne|InsertMany|UpdateOne|UpdateMany|UpdateByID|DeleteOne|DeleteMany|ReplaceOne|Aggregate|CountDocuments|FindOneAndUpdate|FindOneAndDelete|FindOneAndReplace|BulkWrite|Distinct)$/;
 const REDIS_OPS = /^(Get|Set|SetEX|SetNX|HGet|HSet|HGetAll|HDel|Del|Expire|Incr|Decr|LPush|RPush|LPop|RPop|SAdd|SRem|SMembers|ZAdd|ZRange|Exists|MGet|MSet)$/;
@@ -103,7 +106,7 @@ export async function scanGo(ctx: Ctx, taken: Set<string>) {
     }
     // ---- index packages
     const pkgs = new Map<string, GoPkg>();
-    let servesHttp = false;
+    let servesHttp = false, servesGrpc = false, servesMux = false;
     for (const f of files) {
       let text: string;
       try {
@@ -112,6 +115,8 @@ export async function scanGo(ctx: Ctx, taken: Set<string>) {
         continue;
       }
       if (/\bhttp\.(ListenAndServe|HandleFunc|Handle|NewServeMux)\b|\.(Run|Start|Listen)\(\s*["':]/.test(text)) servesHttp = true;
+      if (/\bgrpc\.NewServer\(/.test(text)) servesGrpc = true;
+      if (/\bhttp\.(ListenAndServe|HandleFunc|Handle|NewServeMux)\b/.test(text)) servesMux = true;
       const root = parser.parse(text).rootNode;
       const pdir = path.dirname(f);
       const gf: GoFile = { file: f, root, pkgDir: pdir, imports: new Map() };
@@ -153,11 +158,11 @@ export async function scanGo(ctx: Ctx, taken: Set<string>) {
       }
     }
     out.stats.go_files += files.length;
-    const fw = ROUTER_LIBS.find(([re]) => re.test(gomod))?.[1] ?? (servesHttp ? 'net/http' : WORKER_LIBS.test(gomod) || decl ? 'Go worker' : null);
+    const fw = ROUTER_LIBS.find(([re]) => re.test(gomod))?.[1] ?? (servesHttp && (servesMux || !servesGrpc) ? 'net/http' : servesGrpc ? 'gRPC' : WORKER_LIBS.test(gomod) || decl ? 'Go worker' : null);
     if (!fw) continue;
     const svc = decl?.name ?? ctx.declared.find((d) => d.dir === dir)?.name ?? path.basename(dir);
     const service: any = {
-      name: svc, repo: ctx.repo, repo_path: ctx.rel(dir) || '.', language: 'Go', framework: decl?.framework ?? fw, detected_by: decl ? 'declared in .strataview.yml' : fw === 'net/http' ? 'go.mod, and the code serves net/http' : `go.mod requires ${fw === 'Go worker' ? WORKER_LIBS.exec(gomod)![0] : fw}`, aliases: decl ? [svc] : [svc, modulePath.split('/').pop()].filter((v, i, a) => v && a.indexOf(v) === i),
+      name: svc, repo: ctx.repo, repo_path: ctx.rel(dir) || '.', language: 'Go', framework: decl?.framework ?? fw, detected_by: decl ? 'declared in .strataview.yml' : fw === 'net/http' ? 'go.mod, and the code serves net/http' : fw === 'gRPC' ? 'go.mod, and the code serves gRPC' : `go.mod requires ${fw === 'Go worker' ? WORKER_LIBS.exec(gomod)![0] : fw}`, aliases: decl ? [svc] : [svc, modulePath.split('/').pop()].filter((v, i, a) => v && a.indexOf(v) === i),
       runtime: { platform: exists(path.join(dir, 'Dockerfile')) ? 'Docker' : null, port: null }, secret_management: [], citations: [ctx.citeLine(path.join(modDir, 'go.mod'), 1)],
     };
     if (/front-?end|gateway|bff|web|ui/i.test(svc)) service.consumer_type = /bff/i.test(svc) ? 'BFF' : 'Gateway';
@@ -232,6 +237,20 @@ export async function scanGo(ctx: Ctx, taken: Set<string>) {
       return `{${n.text.replace(/\W/g, '').slice(0, 20) || '?'}}`;
     }
 
+    /** A string or number written in the code: a literal, or a constant of this package or an imported one. */
+    function constOf(n: Node | null | undefined, gf: GoFile, depth = 0): string | null {
+      if (!n || depth > 5) return null;
+      if (goLit(n) != null) return goLit(n);
+      if (n.type === 'int_literal') return n.text;
+      if (n.type === 'binary_expression' && n.childForFieldName('operator')?.text === '+') { const l = constOf(n.childForFieldName('left'), gf, depth + 1), r = constOf(n.childForFieldName('right'), gf, depth + 1); return l != null && r != null ? l + r : null; }
+      if (n.type === 'parenthesized_expression') return constOf(n.namedChildren[0], gf, depth + 1);
+      if (n.type === 'identifier') { const l = localValue(fnOf(n), n.text, n), v = l ? { node: l, file: gf } : pkgs.get(gf.pkgDir)?.values.get(n.text); return v ? constOf(v.node, v.file, depth + 1) : null; }
+      const op = n.type === 'selector_expression' ? n.childForFieldName('operand')! : null;
+      const v = op?.type === 'identifier' && gf.imports.has(op.text) ? pkgOfImport(gf.imports.get(op.text)!)?.values.get(n.childForFieldName('field')!.text) : null;
+      return v ? constOf(v.node, v.file, depth + 1) : null;
+    }
+    const goPath = (n: Node | null | undefined, gf: GoFile) => (n?.type === 'int_literal' ? null : constOf(n, gf));
+
     // ---- connections
     for (const p of pkgs.values())
       for (const gf of p.files)
@@ -251,13 +270,175 @@ export async function scanGo(ctx: Ctx, taken: Set<string>) {
           }
         }
 
+    // ---- who may open a socket or call a gRPC method
+    type GoFn = { node: Node; file: GoFile };
+    const mwName = (n: Node) => n.text.replace(/\(.*$/s, '').slice(0, 60);
+    /** A middleware as written, for reading what it does. `prefix`: app.Use("/ws", mw) runs below that path only. */
+    interface Mw { name: string; node: Node; file: GoFile; prefix?: string }
+    const strip = (n: Node): Node => ((n.type === 'parenthesized_expression' || (n.type === 'unary_expression' && n.text.startsWith('&')) || n.type === 'literal_element' || n.type === 'expression_list') && n.namedChildren.length === 1 ? strip(n.namedChildren[0]) : n);
+    const opOf = (n: Node) => (n.type === 'binary_expression' ? n.childForFieldName('operator')?.text ?? '' : '');
+    const paramNames = (fn: Node) => (fn.childForFieldName('parameters')?.namedChildren ?? []).flatMap((p) => p.namedChildren.filter((x) => x.type === 'identifier').map((x) => x.text));
+    const recvOf = (fn: Node | null) => (fn?.type === 'method_declaration' ? baseType(fn.childForFieldName('receiver')?.namedChildren[0]?.childForFieldName('type')?.text ?? '') : null);
+    const WHO_KEY = `"\\w*(?:user|uid|account|auth|login|email|logged)\\w*"`;
+    const sessionUser = (n: Node): 'session' | null => ((n.type === 'index_expression' || n.type === 'call_expression') && new RegExp(`^[\\w.()]*sess\\w*(?:\\(\\w+\\))?(?:\\.Values\\[${WHO_KEY}\\]|\\.Get\\(${WHO_KEY}\\))$|^sessions\\.Default\\(\\w+\\)\\.Get\\(${WHO_KEY}\\)$`, 'i').test(n.text) ? 'session' : null);
+    const flow: FlowLang<GoFn> = {
+      body: (h) => h.node.childForFieldName('body'),
+      nested: /^func_literal$/,
+      loop: /^for_statement$/,
+      call: 'call_expression',
+      throws: false,
+      // gin runs the next handler unless the context is aborted, whatever the middleware returned.
+      hard: (style) => (style === 'connect' ? /\.Abort\w*\(|\bpanic\(/ : /\bpanic\(|\b(?:conn|ws|c|sock\w*|socket|client)\.Close(?:Now)?\(/),
+      assigns: (n) => {
+        if (!/^(short_var_declaration|assignment_statement)$/.test(n.type)) return null;
+        const l = n.childForFieldName('left'), r = n.childForFieldName('right');
+        return l && r ? { names: l.namedChildren.map((x) => x.text), value: r } : null;
+      },
+      // if _, err := parse(raw); err != nil { ... }: that err is gone after the if.
+      scope: (n) => { if (n.type !== 'short_var_declaration') return null; for (let p = n.parent; p; p = p.parent) if (/^(block|if_statement|for_statement|\w*switch_statement|\w*_case|func_literal)$/.test(p.type)) return p; return null; },
+      only: (name, value) => (/^err/i.test(name) || !/\bjwt\.Parse\w*\(|\.Parse(WithClaims|Unverified)?\(/.test(value.text) ? null : new RegExp(`^${name}\\.Valid$`)),
+      // tok, _ := jwt.Parse(raw, key): the token comes back whatever its signature says.
+      dropped: (c) => {
+        const d = c.parent?.type === 'expression_list' ? c.parent.parent : null, to = d?.childForFieldName('left')?.namedChildren.at(-1)?.text;
+        if (!/\.Parse(WithClaims)?$/.test(c.childForFieldName('function')!.text)) return false;
+        if (!d) return c.parent?.type === 'expression_statement';
+        return to === '_' && !new RegExp(`\\b${d.childForFieldName('left')!.namedChildren[0].text}\\.Valid\\b`).test(fnOf(c)?.text ?? '');
+      },
+      args: (c) => argsOf(c),
+      callee: (c, h) => resolveCallee(c, h.file, h.node, recvOf(h.node)),
+      bind: (c, to) => { const ps = paramNames(to.node); return argsOf(c).map((a, i): [string, Node] => [ps[i] ?? '', a]).filter(([p]) => p); },
+      split: (cond) => {
+        const c = strip(cond), op = opOf(c);
+        if (op !== '&&' && op !== '||') return { op: null, parts: [c] };
+        const flat = (n: Node): Node[] => { const x = strip(n); return opOf(x) === op ? [...flat(x.childForFieldName('left')!), ...flat(x.childForFieldName('right')!)] : [x]; };
+        return { op: op === '&&' ? 'and' : 'or', parts: flat(c) };
+      },
+      negative: function neg(n0: Node): boolean {
+        const n = strip(n0), op = opOf(n);
+        if (n.type === 'unary_expression' && n.text.startsWith('!')) return !neg(n.childForFieldName('operand')!);
+        if (op === '&&' || op === '||') return neg(n.childForFieldName('left')!) && neg(n.childForFieldName('right')!);
+        if (op !== '==' && op !== '!=') return false;
+        const l = n.childForFieldName('left')!.text, r = n.childForFieldName('right')!.text;
+        if (r === 'nil') return /err(or)?$/i.test(l) || /^err/i.test(l) ? op === '!=' : op === '==';
+        if (/^(false|0|""|http\.StatusUnauthorized|http\.StatusForbidden|40[13])$/.test(r)) return op === '==';
+        return op === '!=' && r !== 'true' ? true : op === '!=';
+      },
+      reads: (n) => {
+        if (/^(os\.(Getenv|LookupEnv)|viper\.|config\.|cfg\.)/.test(n.text)) return false;
+        if (n.type === 'call_expression' && /\.BasicAuth$/.test(n.childForFieldName('function')!.text)) return true;
+        if (!/string_literal$/.test(n.type)) return undefined;
+        const at = n.parent?.type === 'argument_list' ? n.parent.parent?.childForFieldName('function')?.text ?? '' : '';
+        return CRED.test(n.text) && (n.parent?.type === 'index_expression' || /\.(Get|GetHeader|GetReqHeaders|Query|QueryParam|DefaultQuery|Cookies?|FormValue|Params?|PathValue|Values|Peek)$/.test(at));
+      },
+      identity: (n, h) => {
+        // s := sessions.Default(c); s.Get("user_id")
+        const x = /^(\w+)(?:\.Values\[|\.Get\()"(\w+)"[\])]$/.exec(n.text), v = x && /user|uid|account|auth|login|email|logged/i.test(x[2]) ? localValue(h.node, x[1], n) : null;
+        return v && /\bsessions?\.|[sS]tore\.Get\(/.test(v.text) ? 'session' : sessionUser(n);
+      },
+      equal: (n) => (/^[!=]=$/.test(opOf(n)) ? [n.childForFieldName('left')!, n.childForFieldName('right')!] : null),
+      constant: (n) => /literal$|^(nil|true|false)$/.test(n.type) || /^(nil|true|false|http\.Status\w+)$/.test(n.text),
+      literal: (n, h) => constOf(n, h.file),
+      catches: () => null,
+      shortCircuit: () => false,
+      through: (style, h) => {
+        if (style !== 'mw' && style !== 'connect') return /\.Upgrade\(|\.Accept\(|UpgradeHTTP\(|\.ServeHTTP\(/;
+        const names = new Set(['next', 'handler']);
+        for (let p: Node | null = h.node; p; p = p.parent) if (/^(func_literal|function_declaration|method_declaration)$/.test(p.type)) for (const x of p.childForFieldName('parameters')?.namedChildren ?? []) if (/Handler|func\(/.test(x.childForFieldName('type')?.text ?? '')) x.namedChildren.filter((y) => y.type === 'identifier').forEach((y) => names.add(y.text));
+        return new RegExp(`\\.ServeHTTP\\(|\\.Next\\(\\)|\\b(?:${[...names].join('|')})\\(`);
+      },
+    };
+    const check = (h: GoFn, style: Style, full?: string) => judge(flow, h, style, { full });
+    /** The function a middleware or handler factory returns: the literal that takes the request, not a key callback inside it. */
+    const innermost = (fn: Node): Node => descend(fn.childForFieldName('body') ?? fn, 'func_literal').filter((x) => /http\.Request|\.Context\b|\.Ctx\b|UnaryServerInfo|StreamServerInfo/.test(x.childForFieldName('parameters')?.text ?? '')).at(-1) ?? fn;
+    /** The local function behind a middleware expression, or null when it comes from outside the module. */
+    function mwFn(n: Node, gf: GoFile): GoFn | null {
+      if (n.type === 'func_literal') return { node: n, file: gf };
+      const r = n.type === 'call_expression' ? resolveCallee(n, gf, fnOf(n), recvOf(fnOf(n))) : n.type === 'identifier' || n.type === 'selector_expression' ? resolveHandler(n, gf) : null;
+      return r ? { node: innermost(r.node), file: r.file } : null;
+    }
+    /** func(ctx) (context.Context, error), or func(key, c) (bool, error): lets the caller on by returning no error. */
+    const passes: FlowLang<GoFn> = { ...flow, through: () => /\breturn\s+(?!false\b|nil\b)[^\n]*,\s*nil\s*(?:$|\})|\breturn\s+true\b/m };
+    function mwProof(x: Mw, full: string, own: GoFn | null = null): Proof {
+      const h = mwFn(x.node, x.file);
+      if (h) return { v: check(h, fw === 'gin' ? 'connect' : 'mw', full), name: x.name };
+      if (x.node.type === 'call_expression' && namedGuard(x.name, x.node.text).by) {
+        // A library that asks a function of this repository who the caller is: grpc_auth.UnaryServerInterceptor(verify), middleware.KeyAuth(valid).
+        const grpc = /\.(Unary|Stream)ServerInterceptor$/.test(x.name);
+        for (const a of argsOf(x.node)) {
+          const f = own ?? resolveHandler(a, x.file), gives = f?.node.childForFieldName('result')?.text ?? '';
+          if (!f && grpc && !/string_literal$/.test(a.type) && !(a.type === 'selector_expression' && x.file.imports.has(a.childForFieldName('operand')!.text))) return { v: { ...NO_VERDICT, maybe: `the function it is given, ${a.text.replace(/\s+/g, ' ').slice(0, 40)}, could not be followed` }, name: x.name };
+          if (!f || !(grpc ? /context\.Context/ : /\bbool\b/).test(gives)) continue;
+          const v = judge(passes, f, 'fn', { full, given: paramNames(f.node) });
+          return { v: v.by || v.maybe ? v : !grpc && v.proves ? { ...v, by: v.proves } : { ...v, ...(grpc || !/[!=]=/.test(f.node.text) ? { why: `the function it is given${v.why ? `: ${v.why}` : ' accepts everyone'}` } : { maybe: 'the function it is given compares the credential in a way that could not be followed' }) }, name: x.name };
+        }
+      }
+      const v = x.node.type === 'identifier' ? localValue(fnOf(x.node), x.node.text, x.node) : null;
+      return v && v.type !== 'identifier' && /call_expression|selector_expression|func_literal/.test(v.type) ? mwProof({ ...x, node: v, name: mwName(v) }, full) : { v: namedGuard(x.name, x.node.text), name: x.name };
+    }
+    const importedAs = (gf: GoFile, re: RegExp) => [...gf.imports].filter(([, ip]) => re.test(ip)).map(([a]) => a);
+    /** http.Handle("/ws", &Handler{}) or NewHandler(hub): the ServeHTTP method of the value's type. */
+    function serveHttp(n: Node, gf: GoFile): GoFn | null {
+      if (!/^(identifier|selector_expression|composite_literal|call_expression)$/.test(n.type)) return null;
+      const t = n.type === 'identifier' || n.type === 'selector_expression' ? typeOfExpr(n, gf, fnOf(n), recvOf(fnOf(n))) : typeOfValue(n, gf, fnOf(n), recvOf(fnOf(n)), 0);
+      return (t && allMethods('ServeHTTP').find((x) => x.recv === t)) || null;
+    }
+    /** What a handler expression is made of: middleware wrapped around it, and golang.org/x/net/websocket or fiber handlers. */
+    function peel(n0: Node, gf: GoFile, depth = 0): { wraps: Mw[]; inner: GoFn | null; before: GoFn | null; socket: boolean } {
+      const none = { wraps: [], inner: null, before: null, socket: false };
+      const n = strip(n0);
+      if (depth > 6) return none;
+      const own = serveHttp(n, gf);
+      if (own && upgrades(own)) return { ...none, inner: own };
+      if (n.type === 'identifier') {
+        const pkg = pkgs.get(gf.pkgDir)!, v = pkg.funcs.has(n.text) ? null : localValue(fnOf(n), n.text, n) ?? pkg.values.get(n.text)?.node ?? null;
+        return v && v.type !== 'identifier' ? peel(v, gf, depth + 1) : none;
+      }
+      const lib = importedAs(gf, /^golang\.org\/x\/net\/websocket$/), fib = importedAs(gf, /gofiber\/(contrib\/|websocket)/);
+      if (n.type === 'composite_literal' && lib.some((a) => n.childForFieldName('type')?.text === `${a}.Server`)) {
+        const h = keyed(n, 'Handler'), b = keyed(n, 'Handshake');
+        return { wraps: [], inner: h ? resolveHandler(h, gf) ?? peel(h, gf, depth + 1).inner : null, before: b ? resolveHandler(b, gf) : null, socket: true };
+      }
+      if (n.type !== 'call_expression') return none;
+      const f = n.childForFieldName('function')!.text, a = argsOf(n);
+      if (lib.some((x) => f === `${x}.Handler`) || fib.some((x) => f === `${x}.New`)) return { wraps: [], inner: a[0] ? resolveHandler(a[0], gf) : null, before: null, socket: true };
+      if (/HandlerFunc$/.test(f)) return a[0] ? peel(a[0], gf, depth + 1) : none;
+      const arg = a.find((x) => isHandlerArg(strip(x)) || strip(x).type === 'composite_literal' || strip(x).type === 'call_expression');
+      if (!arg) return none;
+      const r = peel(arg, gf, depth + 1);
+      return { ...r, wraps: [{ name: mwName(n), node: n, file: gf }, ...r.wraps] };
+    }
+    /** ListenAndServe(addr, auth(mux)): middleware around the one router of the service. */
+    const serverWraps: Mw[] = [];
+    /** The router that server hands requests to: the call that made it, 'default' for http.DefaultServeMux, null when it could not be followed. */
+    let served1: number | 'default' | null = null;
+    {
+      const all = [...pkgs.values()].flatMap((p) => p.files), text = all.map((g) => g.root.text).join('\n');
+      const makes = /\.New\w*$|\.Default$/;
+      const roots = all.flatMap((gf): { n: Node | null; gf: GoFile }[] => [...descend(gf.root, 'call_expression').filter((c) => /\.ListenAndServe(TLS)?$|^http\.Serve(TLS)?$/.test(c.childForFieldName('function')!.text) && argsOf(c).length > 1).map((c) => ({ n: argsOf(c)[/\.ServeTLS$/.test(c.childForFieldName('function')!.text) ? 1 : argsOf(c).length - 1], gf })), ...descend(gf.root, 'composite_literal').filter((c) => /(^|\.)http\.Server$/.test(c.childForFieldName('type')?.text ?? '')).map((c) => ({ n: keyed(c, 'Handler'), gf })),
+        // var srv http.Server: its handler, if any, is set somewhere else.
+        ...[...gf.root.text.matchAll(/\bvar\s+\w+\s+\*?http\.Server\b|\bnew\(http\.Server\)/g)].map(() => ({ n: null, gf }))]);
+      const routersMade = (text.match(/\b(gin\.(New|Default)|echo\.New|chi\.New\w+|mux\.NewRouter|http\.NewServeMux|httprouter\.New)\(/g) ?? []).length;
+      if (roots.length === 1 && routersMade <= 1)
+        for (let n: Node | null = roots[0].n && strip(roots[0].n), i = 0; n && i < 6; i++) {
+          if (/^(nil|http\.DefaultServeMux)$/.test(n.text)) { served1 = 'default'; break; }
+          if (n.type === 'identifier') { const v = localValue(fnOf(n), n.text, n); if (v?.type === 'call_expression' && makes.test(v.childForFieldName('function')!.text)) served1 = v.id; n = v && v.type === 'call_expression' && served1 == null ? v : null; continue; }
+          if (n.type !== 'call_expression') break;
+          const arg: Node | undefined = argsOf(n).find((x) => /identifier|call_expression|unary_expression/.test(x.type));
+          if (!/HandlerFunc$/.test(n.childForFieldName('function')!.text)) serverWraps.push({ name: mwName(n), node: n, file: roots[0].gf });
+          n = arg ? strip(arg) : null;
+        }
+    }
+
     // ---- routes
-    interface RouterEnv { prefix: string; mws: string[] }
+    /** made: the call that made the router, or 'default' for the one http.HandleFunc uses. */
+    interface RouterEnv { prefix: string; mws: Mw[]; made?: number | 'default' }
     let expected = 0;
     const seen = new Set<string>();
     const handlerWalked = new Set<string>();
     const routerish = /^(r|e|g|app|api|v\d|router|mux|group|grp|rg|sub|subrouter|admin|auth|public|private|protected|secured|engine|server|srv|routes|\w+(Router|Group|Routes|Mux|API|Api|Grp))$/;
-    const mwName = (n: Node) => n.text.replace(/\(.*$/s, '').slice(0, 60);
+    /** The file a node was parsed from: routerOf() follows variables without one at hand. */
+    const fileOf = (n: Node): GoFile => { let r = n; while (r.parent) r = r.parent; return [...pkgs.values()].flatMap((p) => p.files).find((g) => g.root.id === r.id)!; };
+    const mwOf = (x: Node, at: Node): Mw => ({ name: mwName(x), node: x, file: fileOf(at) });
     const isHandlerArg = (n: Node) => n.type === 'func_literal' || n.type === 'identifier' || n.type === 'selector_expression' || (n.type === 'call_expression' && /HandlerFunc|Handler$/.test(n.childForFieldName('function')!.text));
 
     /** Walks a function's statements in order, tracking router variables, groups and middleware. */
@@ -281,7 +462,7 @@ export async function scanGo(ctx: Ctx, taken: Set<string>) {
         if (op.type === 'identifier' && gf.imports.has(op.text)) {
           const p = pkgOfImport(gf.imports.get(op.text)!);
           if (p?.funcs.has(meth)) bindCall(call, gf, env, depth, p.funcs.get(meth));
-          if (gf.imports.get(op.text) === 'net/http' && /^(HandleFunc|Handle)$/.test(meth)) route(call, gf, { prefix: '', mws: [] }, null, a);
+          if (gf.imports.get(op.text) === 'net/http' && /^(HandleFunc|Handle)$/.test(meth)) route(call, gf, { prefix: '', mws: [], made: 'default' }, null, a);
           continue;
         }
         // receiver.method(r) on a handler struct: h.Register(r)
@@ -292,17 +473,19 @@ export async function scanGo(ctx: Ctx, taken: Set<string>) {
         const base = routerOf(op, env);
         if (!base) continue;
         if (meth === 'Use' || meth === 'Pre') {
-          base.mws.push(...a.map(mwName));
+          // fiber: app.Use("/ws", mw) covers that path and what is below it.
+          const under = goLit(a[0]);
+          base.mws.push(...a.filter((x) => goLit(x) == null).map((x) => ({ name: mwName(x), node: x, file: gf, ...(under != null ? { prefix: normPath(routePath(joinPath(base.prefix, under))) } : {}) })));
           continue;
         }
         if (/^(Group|Route|Mount)$/.test(meth) && fw !== 'gorilla/mux') {
-          const p = goLit(a[0]);
+          const p = goPath(a[0], gf);
           const inner = a.find((x) => x.type === 'func_literal');
           if (inner && (meth === 'Route' || meth === 'Group')) {
             const param = inner.childForFieldName('parameters')?.namedChildren[0]?.childForFieldName('name')?.text;
             if (param) {
               const sub = new Map(env);
-              sub.set(param, { prefix: joinPath(base.prefix, p ?? ''), mws: [...base.mws] });
+              sub.set(param, { ...base, prefix: joinPath(base.prefix, p ?? ''), mws: [...base.mws] });
               walkRoutes(inner, gf, sub, depth + 1);
             }
           }
@@ -328,7 +511,7 @@ export async function scanGo(ctx: Ctx, taken: Set<string>) {
       const sub = new Map<string, RouterEnv>();
       a.forEach((x, i) => {
         const r = routerOf(x, env);
-        if (r && params[i]) sub.set(params[i], { prefix: r.prefix, mws: [...r.mws] });
+        if (r && params[i]) sub.set(params[i], { ...r, mws: [...r.mws] });
       });
       if (sub.size) {
         boundFns.add(`${target.file.file}:${target.node.startIndex}`);
@@ -354,23 +537,27 @@ export async function scanGo(ctx: Ctx, taken: Set<string>) {
       if (n.type !== 'call_expression') return null;
       const f = n.childForFieldName('function')!;
       const ft = f.text;
-      if (/^(gin\.(New|Default)|echo\.New|chi\.NewRouter|chi\.NewMux|mux\.NewRouter|fiber\.New|http\.NewServeMux|httprouter\.New)$/.test(ft)) return { prefix: '', mws: [] };
+      if (/^(gin\.(New|Default)|echo\.New|chi\.NewRouter|chi\.NewMux|mux\.NewRouter|fiber\.New|http\.NewServeMux|httprouter\.New)$/.test(ft)) return { prefix: '', mws: [], made: n.id };
       if (f.type !== 'selector_expression') return null;
       const meth = f.childForFieldName('field')!.text;
       const base = routerOf(f.childForFieldName('operand')!, env);
       if (!base) return null;
       const a = argsOf(n);
-      if (meth === 'Group' && goLit(a[0]) != null) return { prefix: joinPath(base.prefix, goLit(a[0])!), mws: [...base.mws, ...a.slice(1).map(mwName)] };
-      if (meth === 'Group' && fw === 'chi') return { prefix: base.prefix, mws: [...base.mws] };
-      if (meth === 'With') return { prefix: base.prefix, mws: [...base.mws, ...a.map(mwName)] };
+      if (meth === 'Group' && goPath(a[0], fileOf(n)) != null) return { ...base, prefix: joinPath(base.prefix, goPath(a[0], fileOf(n))!), mws: [...base.mws, ...a.slice(1).map((x) => mwOf(x, n))] };
+      if (meth === 'Group' && fw === 'chi') return { ...base, mws: [...base.mws] };
+      if (meth === 'With') return { ...base, mws: [...base.mws, ...a.map((x) => mwOf(x, n))] };
       if (meth === 'Subrouter') return base;
-      if (meth === 'PathPrefix') return { prefix: joinPath(base.prefix, goLit(a[0]) ?? ''), mws: [...base.mws] };
+      if (meth === 'PathPrefix') return { ...base, prefix: joinPath(base.prefix, goPath(a[0], fileOf(n)) ?? ''), mws: [...base.mws] };
       if (meth === 'Methods' || meth === 'Name' || meth === 'Schemes') return null;
       return null;
     }
     function route(call: Node, gf: GoFile, env: RouterEnv, method: string | null, a: Node[]) {
-      let raw = goLit(a[0]);
-      if (raw == null) return;
+      let raw = goPath(a[0], gf);
+      if (raw == null) {
+        // A path only known at run time is still a way in: counted, so the coverage shows it is missing.
+        if (a.length > 1 && a.slice(1).some((x) => resolveHandler(x, gf))) expected++;
+        return;
+      }
       // Go 1.22: mux.HandleFunc("GET /users/{id}", h)
       const pat = /^([A-Z]+)\s+(\/.*)$/.exec(raw);
       if (pat) {
@@ -394,10 +581,11 @@ export async function scanGo(ctx: Ctx, taken: Set<string>) {
       const full = normPath(routePath(joinPath(env.prefix, raw)));
       // gin / chi / fiber: middleware..., handler last; echo: handler first, middleware after
       const handlerArg = fw === 'echo' ? rest[0] : rest.filter(isHandlerArg).at(-1) ?? rest.at(-1);
-      const mws = [...env.mws, ...rest.filter((x) => x !== handlerArg).map(mwName)];
+      const mws = [...env.mws.filter((x) => !x.prefix || full === x.prefix || full.startsWith(`${x.prefix.replace(/\/$/, '')}/`)), ...rest.filter((x) => x !== handlerArg).map((x): Mw => ({ name: mwName(x), node: x, file: gf }))];
       const cite = ctx.cite(gf.file, call);
-      const h = handlerArg ? resolveHandler(handlerArg, gf) : null;
-      const socket = /^(ANY|GET)$/.test(method) && wsImported && (/^websocket\.New\(/.test(handlerArg?.text ?? '') || (!!h && upgrades(h)));
+      const parts = wsImported && handlerArg ? peel(handlerArg, gf) : null;
+      const h = parts?.inner ?? (handlerArg ? resolveHandler(handlerArg, gf) : null);
+      const socket = /^(ANY|GET)$/.test(method) && wsImported && (parts!.socket || (!!h && upgrades(h)));
       if (socket) method = 'WS';
       const key = `${svc}|${method}|${full}`;
       if (seen.has(key)) return;
@@ -406,23 +594,29 @@ export async function scanGo(ctx: Ctx, taken: Set<string>) {
       const signals = newSignals();
       const steps: Step[] = [];
       if (h) walk(h.node, h.file, key, steps, fields, signals, new Set(), 0);
+      // websocket.Handler(echo).ServeHTTP(w, r) inside the handler: echo is where the messages go.
+      if (socket && h && !parts!.socket) for (const x of served(h)) if (x.inner) walk(x.inner.node, x.inner.file, key, steps, fields, signals, new Set(), 0);
       for (const p of [...full.matchAll(/\{(\w+)\}/g)].map((x) => x[1])) if (!fields.has(`path.${p}`)) fields.set(`path.${p}`, { name: p, location: 'path', required: true });
       const ep: any = {
         key, service: svc, protocol: socket ? 'WebSocket' : 'REST', method, path: full,
         handler: { file: ctx.rel(h?.file.file ?? gf.file), symbol: handlerArg?.type === 'func_literal' ? 'func literal' : handlerArg?.text.slice(0, 80) ?? null, ...(h ? { line_start: h.node.startPosition.row + 1, line_end: h.node.endPosition.row + 1 } : {}) },
         citations: [cite], request_schema: [...fields.values()],
       };
-      Object.assign(ep, authOf(cite, { route: mws.filter((x) => AUTH_NAME.test(x)), global: [], signals }));
+      Object.assign(ep, socket
+        ? socketAuth(cite, [...[...(served1 == null || env.made == null || served1 === env.made ? serverWraps : []), ...mws, ...parts!.wraps].map((x) => mwProof(x, full)), ...(parts!.before ? [{ v: check(parts!.before, 'fn', full), name: 'Handshake' }] : []), ...(h ? [{ v: check(h, 'fn', full) }] : [])], 'No check found before the connection is upgraded')
+        : authOf(cite, { route: mws.map((x) => x.name).filter((x) => AUTH_NAME.test(x)), global: [], signals }));
       ep.input_validation = validationOf(cite, signals.validators, ep.request_schema, socket);
-      if (socket && ep.authn.mechanism === 'None') ep.authn.notes = 'No check found before the connection is upgraded: no auth middleware, session or token handling';
       ep.execution_steps = emitSteps(svc, key, steps, stores, out.outbound_calls);
       out.endpoints.push(ep);
     }
+    /** golang.org/x/net/websocket handlers a function serves itself. */
+    const served = (h: GoFn) => descend(h.node, 'call_expression').filter((c) => /\.ServeHTTP$/.test(c.childForFieldName('function')!.text)).map((c) => peel(c.childForFieldName('function')!.childForFieldName('operand')!, h.file)).filter((x) => x.socket);
     /** The handler, or a function it hands the request to, turns the connection into a WebSocket. */
     function upgrades(h: { node: Node; file: GoFile }, depth = 0): boolean {
       const body = h.node.childForFieldName('body');
       if (!body) return false;
-      if (/\bwebsocket\.Accept\(|\bws\.UpgradeHTTP\(/.test(body.text)) return true;
+      const calls = (lib: RegExp, fn: string) => importedAs(h.file, lib).some((a) => new RegExp(`\\b${a}\\.${fn}\\(`).test(body.text));
+      if (calls(/(nhooyr\.io|coder)\/websocket$/, 'Accept') || calls(/gobwas\/ws$/, 'UpgradeHTTP') || served(h).length) return true;
       const recv = h.node.type === 'method_declaration' ? baseType(h.node.childForFieldName('receiver')?.namedChildren[0]?.childForFieldName('type')?.text ?? '') : null;
       const params = h.node.childForFieldName('parameters')?.text ?? '';
       // upgrader.Upgrade(w, r, header): billing.Upgrade(plan) and the service's own methods are something else.
@@ -430,6 +624,8 @@ export async function scanGo(ctx: Ctx, taken: Set<string>) {
         const f = c.childForFieldName('function')!;
         if (f.type !== 'selector_expression' || f.childForFieldName('field')!.text !== 'Upgrade') return false;
         const a = argsOf(c);
+        // gobwas: ws.HTTPUpgrader{}.Upgrade(r, w) takes them the other way round.
+        if (a.length === 2 && importedAs(h.file, /gobwas\/ws$/).length) return new RegExp(`\\b${a[0].text.replace(/\W/g, '')}\\s+\\*http\\.Request\\b`).test(params) && !resolveCallee(c, h.file, h.node, recv);
         return a.length >= 3 && (/(^|\.)Request(\(\))?$/.test(a[1].text) || new RegExp(`\\b${a[1].text.replace(/\W/g, '')}\\s+\\*http\\.Request\\b`).test(params)) && !resolveCallee(c, h.file, h.node, recv);
       };
       if (descend(body, 'call_expression').some(upgrade)) return true;
@@ -548,6 +744,55 @@ export async function scanGo(ctx: Ctx, taken: Set<string>) {
         }
         if (env.size) walkRoutes(fnx.node, fnx.file, env, 0);
       }
+
+    // ---- gRPC: pb.RegisterQuotesServer(s, &server{}), one endpoint per method, guarded by the interceptors of its own kind
+    if (servesGrpc) {
+      const proto = protoFiles(walkFiles(ctx.root, (f) => f.endsWith('.proto')));
+      const every = [...pkgs.values()].flatMap((p) => p.files).flatMap((gf) => descend(gf.root, 'call_expression').map((c) => ({ c, gf, f: c.childForFieldName('function')!.text })));
+      const servers = every.filter((x) => /^grpc\.NewServer$/.test(x.f));
+      for (const { c, gf, f } of every) {
+        const name = /(?:^|\.)Register(\w+)Server$/.exec(f)?.[1];
+        const a = argsOf(c);
+        if (!name || a.length !== 2) continue;
+        const impl = strip(a[1]), t = impl.type === 'composite_literal' ? baseType(impl.childForFieldName('type')!.text) : typeOfExpr(impl, gf, fnOf(c), recvOf(fnOf(c))) ?? typeOfValue(impl, gf, fnOf(c), null, 0);
+        const sv = proto.services.get(name);
+        const found = [...pkgs.values()].flatMap((p) => [...p.methods].flatMap(([m, l]) => l.filter((x) => x.recv === t).map((x) => ({ m, x })))).filter(({ m, x }) => (sv ? sv.methods.has(m) : /^[A-Z]/.test(m) && /context\.Context|\w+_\w+Server\b|grpc\.\w*Stream/.test(x.node.childForFieldName('parameters')?.text ?? '')));
+        expected += sv ? Math.max(0, sv.methods.size - found.length) : found.length ? 0 : 1;
+        const made = a[0].type === 'identifier' ? localValue(fnOf(c), a[0].text, c) : a[0];
+        const at = servers.find((x) => x.c.id === made?.id) ?? (servers.length === 1 ? servers[0] : null);
+        for (const { m, x } of found) {
+          const params = x.node.childForFieldName('parameters')?.text ?? '';
+          const streams = sv?.methods.get(m)?.streams ?? !/context\.Context/.test(params);
+          const full = `/${sv?.full ?? name}/${m}`, key = `${svc}|POST|${full}`;
+          expected++;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          // A unary interceptor does not see streams, and the other way round.
+          const proofs: Proof[] = [];
+          const opts = (n: Node, depth = 0): void => {
+            const o = strip(n);
+            if (o.type === 'identifier' && depth < 4) { const v = localValue(fnOf(o), o.text, o); if (v) return opts(v, depth + 1); }
+            if (o.type === 'composite_literal') return o.childForFieldName('body')!.namedChildren.forEach((y) => opts(y, depth + 1));
+            const of = o.type === 'call_expression' ? o.childForFieldName('function')!.text : '';
+            const kind = /^grpc\.(?:Chain)?(Unary|Stream)Interceptor$/.exec(of)?.[1];
+            // A service with an AuthFuncOverride method answers for itself instead of the function the interceptor was given.
+            if (kind) { if ((kind === 'Stream') === streams) for (const i of argsOf(o)) proofs.push({ ...mwProof({ name: mwName(i), node: i, file: at!.gf }, full, /auth/i.test(i.text) ? allMethods('AuthFuncOverride').find((y) => y.recv === t) ?? null : null), note: 'gRPC interceptor' }); }
+            else if (!/^grpc\.\w+$/.test(of)) proofs.push({ v: { ...NO_VERDICT, maybe: `the server options ${o.text.slice(0, 40)} could not be followed, and may hold an interceptor` }, name: 'grpc.NewServer' });
+          };
+          if (at) argsOf(at.c).forEach((y) => opts(y.type === 'variadic_argument' ? y.namedChildren[0] : y));
+          else proofs.push({ v: { ...NO_VERDICT, maybe: 'the grpc.NewServer() this service is registered on was not found' }, name: 'grpc.NewServer' });
+          const cite = ctx.cite(x.file.file, x.node), steps: Step[] = [], signals = newSignals();
+          walk(x.node, x.file, key, steps, new Map(), signals, new Set(), 0);
+          const req = sv?.methods.get(m)?.request;
+          const fields = (req ? proto.fields.get(req) ?? [] : []).map((n) => ({ name: n, location: 'body' }));
+          out.endpoints.push({
+            key, service: svc, protocol: 'gRPC', method: 'POST', path: full, handler: { file: ctx.rel(x.file.file), symbol: `${t}.${m}`, line_start: x.node.startPosition.row + 1, line_end: x.node.endPosition.row + 1 },
+            citations: [cite, ctx.cite(gf.file, c)], request_schema: fields, ...socketAuth(cite, [...proofs, { v: check(x, 'fn', full), note: 'Checked inside the method' }], 'No interceptor or token check found for this method'),
+            input_validation: validationOf(cite, signals.validators, fields), execution_steps: emitSteps(svc, key, steps, stores, out.outbound_calls),
+          });
+        }
+      }
+    }
 
     // ---- consumers and scheduled jobs, walked into their handlers like routes
     type Fn = { node: Node; file: GoFile };
@@ -707,19 +952,29 @@ export async function scanGo(ctx: Ctx, taken: Set<string>) {
         const sock = socketAt(epKey);
         if (sock != null) {
           // Messages from and to the client: conn.ReadJSON(&m), json.Unmarshal(raw, &m), wsjson.Read(ctx, conn, &m); conn.WriteJSON(v)
-          if (/^(ReadJSON|Unmarshal)$/.test(meth) || ft === 'wsjson.Read') {
+          const xnet = importedAs(gf, /^golang\.org\/x\/net\/websocket$/).map((x) => /^(?:JSON|Message)\.(Receive|Send)$/.exec(ft.startsWith(`${x}.`) ? ft.slice(x.length + 1) : '')?.[1]).find(Boolean);
+          // A connection this code dialled: what it writes goes to that server, not to its own clients.
+          const dialled = op?.type === 'identifier' ? localValue(fn, op.text, call) : null;
+          if (dialled && /\.Dial(Context|Config)?\(/.test(dialled.text) && /^Write/.test(meth)) continue;
+          if (/^(ReadJSON|Unmarshal)$/.test(meth) || ft === 'wsjson.Read' || xnet === 'Receive') {
             const last = a.at(-1);
             const t = last?.type === 'unary_expression' ? typeOfExpr(last.childForFieldName('operand')!, gf, fn, recvType) : null;
             for (const x of structFields(t, gf)) { fields.set(`message.${x.name}`, { name: x.name, location: 'message' }); if (x.validated && /validate\.Struct\(|\.Validate\(\)/.test(text)) signals.validators.add('go-playground/validator'); }
             continue;
           }
-          if (/^(WriteJSON|WriteMessage|WriteServerMessage|WriteServerText)$/.test(meth) || ft === 'wsjson.Write' || (meth === 'Write' && /conn|ws|sock/i.test(op?.text ?? '') && /websocket\.Message/.test(call.text))) {
+          if (/^(WriteJSON|WriteMessage|WriteServerMessage|WriteServerText|WriteServerBinary)$/.test(meth) || xnet === 'Send' || ft === 'wsjson.Write' || (meth === 'Write' && /conn|ws|sock/i.test(op?.text ?? '') && /websocket\.Message/.test(call.text))) {
             if (/CloseMessage|PingMessage|PongMessage/.test(call.text)) continue;
-            const v = meth === 'WriteJSON' ? a[0] : ft === 'wsjson.Write' ? a[2] : null;
+            const v = meth === 'WriteJSON' ? a[0] : ft === 'wsjson.Write' ? a[2] : xnet === 'Send' ? a[1] : null;
             const t = v ? typeOfExpr(v.type === 'unary_expression' ? v.childForFieldName('operand')! : v, gf, fn, recvType) : null;
             steps.push({ kind: 'publish', protocol: 'WebSocket_Publish', topic: sock, summary: `Push ${sock} to connected clients`, citation: cite, fields: structFields(t, gf).map((x) => ({ name: x.name })) });
             continue;
           }
+        }
+        // WebSocket clients: websocket.DefaultDialer.Dial(url, header), websocket.Dial(ctx, url, opts)
+        if (/^Dial(Context)?$/.test(meth) && importedAs(gf, /websocket$|gobwas\/ws$/).some((x) => ft.startsWith(`${x}.`))) {
+          const u = a.find((x) => !/^(ctx|context\.\w+\(\)|\w*\.Context\(\))$/.test(x.text)), url = goStr(u, gf);
+          steps.push({ kind: 'call', protocol: 'WebSocket', method: 'WS', url, summary: `Connect ${url}`, citation: cite, forwardsAuth: false });
+          continue;
         }
         // HTTP clients
         if (/^http\.(Get|Post|PostForm|Head)$/.test(ft) || (op && /client|http|cli/i.test(op.text) && /^(Get|Post|PostForm|Head)$/.test(meth) && !/router|mux|group|^r$|^e$|app/i.test(op.text))) {

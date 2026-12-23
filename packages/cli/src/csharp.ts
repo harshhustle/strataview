@@ -7,7 +7,9 @@
  *  - endpoints: controllers ([Route] with [controller] / [action] tokens, [HttpGet] etc.) and minimal APIs (MapGet /
  *    MapPost / MapGroup, extension methods that map onto a group)
  *  - WebSocket endpoints: SignalR hubs mapped with MapHub<T>("/path"), one per public hub method ("/path Method"), and
- *    Clients.X.SendAsync(...) or typed client calls as WebSocket_Publish
+ *    Clients.X.SendAsync(...) or typed client calls as WebSocket_Publish; raw sockets accepted with AcceptWebSocketAsync()
+ *    in a mapped handler, a controller action or a middleware
+ *  - gRPC services mapped with MapGrpcService<T>(), one endpoint per method ("/package.Service/Method")
  *  - auth: [Authorize] (Roles, Policy), [AllowAnonymous], RequireAuthorization / AllowAnonymous, global AuthorizeFilter,
  *    MapControllers().RequireAuthorization() and FallbackPolicy; scheme from AddJwtBearer / AddMicrosoftIdentityWebApi /
  *    AddCookie / AddIdentity
@@ -26,6 +28,7 @@
 import path from 'node:path';
 import { Ctx, underCall, parserFor, read, walkFiles, exists, joinPath, normPath, type Node } from './common.ts';
 import { socketAt } from './node.ts';
+import { caseLabels, judge, pathTest, protoFiles, socketAuth, CRED, NO_VERDICT, type FlowLang, type Proof, type Style } from './python.ts';
 import { Stores, Reacher, emitSteps, constantFacts, unresolvedTopic, authOf, validationOf, engineOf, routePath, newSignals, SQL_RE, type Step, type AuthSignals } from './pack.ts';
 
 const VERB_ATTR: Record<string, string> = { HttpGet: 'GET', HttpPost: 'POST', HttpPut: 'PUT', HttpDelete: 'DELETE', HttpPatch: 'PATCH', HttpHead: 'HEAD', HttpOptions: 'OPTIONS' };
@@ -360,6 +363,107 @@ export async function scanCSharp(ctx: Ctx, taken: Set<string>) {
       return null;
     }
 
+    // ---- who may open a socket: [Authorize] is enforced by the framework; everything else is judged by what the code does
+    type CsFn = { node: Node; cls: CsClass | null };
+    const WS_LOOP = /^(while_statement|for_statement|foreach_statement|do_statement)$/;
+    const strip = (n: Node): Node => {
+      if ((n.type === 'parenthesized_expression' || n.type === 'await_expression') && n.namedChildren[0]) return strip(n.namedChildren[0]);
+      // User.Identity?.IsAuthenticated ?? false
+      return n.type === 'binary_expression' && opOf(n) === '??' && n.childForFieldName('right')!.text === 'false' ? strip(n.childForFieldName('left')!) : n;
+    };
+    const opOf = (n: Node) => (n.type === 'binary_expression' ? n.childForFieldName('operator')?.text ?? n.children.find((c) => !c.isNamed)?.text ?? '' : '');
+    const csParams = (fn: Node) => fn.childForFieldName('parameters')?.namedChildren.filter((x) => x.type === 'parameter') ?? [];
+    /** A function declared among top-level statements or inside a method. */
+    const localFn = (name: string, at: Node): Node | null => { let r = at; while (r.parent) r = r.parent; return descend(r, 'local_function_statement').find((x) => x.childForFieldName('name')?.text === name) ?? null; };
+    const calleeOf = (c: Node): CsFn | null => { const f = c.childForFieldName('function')!, l = f.type === 'identifier' ? localFn(f.text, c) : null; return l ? { node: l, cls: classOf(c) } : resolveCallee(c); };
+    const flow: FlowLang<CsFn> = {
+      body: (h) => h.node.childForFieldName('body') ?? h.node.namedChildren.find((c) => c.type === 'arrow_expression_clause') ?? null,
+      nested: /^(lambda_expression|anonymous_method_expression|local_function_statement)$/,
+      loop: WS_LOOP,
+      call: 'invocation_expression',
+      throws: true,
+      hard: () => /\bthrow\b|\.Abort\(\)|\.Close(?:Output)?Async\(/,
+      assigns: (n) => {
+        if (n.type === 'variable_declarator') { const v = n.namedChildren.find((x) => x.type === 'equals_value_clause')?.namedChildren[0]; return v && n.namedChildren[0] ? { names: n.namedChildren[0].type === 'tuple_pattern' ? n.namedChildren[0].namedChildren.map((x) => x.text) : [n.namedChildren[0].text], value: v } : null; }
+        if (n.type === 'assignment_expression') { const l = n.childForFieldName('left'), r = n.childForFieldName('right'); return l && r ? { names: [l.text], value: r } : null; }
+        // headers.TryGetValue("Authorization", out var value)
+        if (n.type === 'invocation_expression') { const outs = (n.childForFieldName('arguments')?.namedChildren ?? []).filter((a) => /^out\b/.test(a.text)).map((a) => /(\w+)$/.exec(a.text)?.[1] ?? ''); return outs.length ? { names: outs, value: n } : null; }
+        return null;
+      },
+      // Both hand back a result object for a bad token too.
+      only: (name, value) => (/\bValidateTokenAsync\(/.test(value.text) ? new RegExp(`^${name}[?!]?\\.(IsValid|Exception)$`) : /\bAuthenticateAsync\(/.test(value.text) ? new RegExp(`^${name}[?!]?\\.(Succeeded|None|Principal|Failure)$`) : null),
+      literal: (n) => (/^(identifier|member_access_expression)$/.test(n.type) ? constPath(n) : null),
+      args: argsOf,
+      callee: calleeOf,
+      bind: (c, to) => { const ps = csParams(to.node).map((p) => p.childForFieldName('name')?.text ?? ''); return argsOf(c).map((a, i): [string, Node] => [ps[i] ?? '', a]).filter(([p]) => p); },
+      split: (cond) => {
+        const c = strip(cond), op = opOf(c);
+        if (op !== '&&' && op !== '||') return { op: null, parts: [c] };
+        const flat = (n: Node): Node[] => { const x = strip(n); return opOf(x) === op ? [...flat(x.childForFieldName('left')!), ...flat(x.childForFieldName('right')!)] : [x]; };
+        return { op: op === '&&' ? 'and' : 'or', parts: flat(c) };
+      },
+      negative: function neg(n0: Node): boolean {
+        const n = strip(n0), op = opOf(n), t = n.text;
+        if (n.type === 'prefix_unary_expression' && t.startsWith('!')) return !neg(n.namedChildren[0]);
+        if (op === '&&' || op === '||') return neg(n.childForFieldName('left')!) && neg(n.childForFieldName('right')!);
+        if (op === '==') return /^(null|false|0|401|403|StatusCodes\.\w*40[13]\w*)$/.test(n.childForFieldName('right')!.text);
+        if (op === '!=') return !/^(null|false)$/.test(n.childForFieldName('right')!.text);
+        return n.type === 'is_pattern_expression' && (/\bis\s+(null|false)$/.test(t) || /\bis\s+not\s+(true|\{)/.test(t));
+      },
+      reads: (n) => {
+        if (/^(_?\w*(config|configuration|settings|options)\b|[\w.]*\.(Configuration|Options|Value)\b|Environment\.GetEnvironmentVariable)/i.test(n.text) && !/string_literal$/.test(n.type)) return false;
+        if (!/string_literal$/.test(n.type)) return undefined;
+        const l = n.parent?.type === 'argument' ? n.parent.parent : null;
+        return CRED.test(n.text) && (l?.type === 'bracketed_argument_list' || /\.(TryGetValue|GetValue|Get|GetValueOrDefault|GetTokenAsync)$/.test(l?.parent?.childForFieldName('function')?.text ?? ''));
+      },
+      identity: (n) => {
+        const t = n.text;
+        if (n.type === 'invocation_expression') return /\.AuthenticateAsync\([^()]*\)$/.test(t) ? 'header' : /^[\w.!?]*\bUser[?!]?\.(IsInRole|HasClaim)\(/.test(t) ? 'user' : /\bSession\.Get(String|Int32)?\(\s*"\w*(user|uid|account|auth|login|email)\w*"\s*\)$/i.test(t) ? 'session' : null;
+        if (n.type === 'is_pattern_expression') return /\bUser\b[\s\S]*\bIsAuthenticated:\s*true/.test(t) ? 'user' : null;
+        return /access_expression$/.test(n.type) && /^[\w.!?]*\bUser[?!]*\.Identity[?!]*\.IsAuthenticated$|^(this\.)?Context\.UserIdentifier$/.test(t) ? 'user' : null;
+      },
+      equal: (n) => (/^[!=]=$/.test(opOf(n)) ? [n.childForFieldName('left')!, n.childForFieldName('right')!] : null),
+      constant: (n) => /literal$/.test(n.type) || /^(null|true|false|string\.Empty|StatusCodes\.\w+)$/.test(n.text),
+      catches: (n, body) => {
+        for (let p = n.parent, c = n; p && p.id !== body.id; c = p, p = p.parent)
+          if (p.type === 'try_statement' && c.id === p.childForFieldName('body')?.id) return p.namedChildren.filter((x) => x.type === 'catch_clause').map((x) => x.childForFieldName('body') ?? x);
+        return null;
+      },
+      shortCircuit: (n) => n.type === 'conditional_expression' || /^(&&|\|\||\?\?)$/.test(opOf(n)),
+      through: (style) => (style === 'mw' ? /\b_?(?:next|continuation)(?:\.Invoke)?\(|\bbase\.\w+Handler\(/ : /\.AcceptWebSocketAsync\(/),
+    };
+    const check = (h: CsFn, style: Style, full?: string) => judge(flow, h, style, { full });
+    const acceptsRaw = files.some((f) => /\.AcceptWebSocketAsync\(/.test(f.text));
+    /** The handler, or a method it hands the request to, accepts a raw WebSocket. */
+    const upgrades = (h: CsFn, depth = 0): boolean => /\.AcceptWebSocketAsync\(/.test(h.node.text) || (depth < 3 && acceptsRaw && descend(h.node, 'invocation_expression').some((c) => { const t = calleeOf(c); return !!t && t.node.id !== h.node.id && upgrades(t, depth + 1); }));
+    /** The function a middleware registration runs: app.Use(lambda or method), app.UseMiddleware<T>(). */
+    function middlewareOf(inv: Node): CsFn | null {
+      const f = inv.childForFieldName('function')!, name = memberName(f);
+      if (f.type !== 'member_access_expression') return null;
+      if (name === 'UseMiddleware') { const c = clsByName(genericArg(f.childForFieldName('name')!.text)), m = c?.methods.get('InvokeAsync')?.[0] ?? c?.methods.get('Invoke')?.[0]; return m ? { node: m, cls: c } : null; }
+      if (name !== 'Use' && name !== 'Run') return null;
+      const a = argsOf(inv)[0];
+      if (!a) return null;
+      if (/lambda|anonymous_method/.test(a.type)) return { node: a, cls: classOf(inv) };
+      const m = a.type === 'identifier' ? localFn(a.text, inv) ?? classOf(inv)?.methods.get(a.text)?.[0] : null;
+      return m ? { node: m, cls: classOf(inv) } : null;
+    }
+    const lambdaAround = (n: Node): Node | null => { for (let p = n.parent; p; p = p.parent) if (/lambda|anonymous_method|method_declaration/.test(p.type)) return p; return null; };
+    /** Middleware registered before a socket on the same application, in the order it runs. */
+    function earlier(cf: CsFile, at: Node, full: string): Proof[] {
+      const home = lambdaAround(at);
+      /** app.UseWhen(c => c.Request.Path..., b => b.UseMiddleware<X>()): joins the main pipeline again, but runs for some requests only. */
+      const when = (l: Node | null): Node | null => { const c = l?.parent?.parent?.parent; return c?.type === 'invocation_expression' && memberName(c.childForFieldName('function')!) === 'UseWhen' && lambdaAround(c)?.id === home?.id ? argsOf(c)[0] : null; };
+      return descend(cf.root, 'invocation_expression').filter((c) => c.endIndex < at.startIndex && /^(Use|UseMiddleware)$/.test(memberName(c.childForFieldName('function')!))).filter((c) => { const l = lambdaAround(c); return !l || l.id === home?.id || holdsNode(l, at) || !!when(l); })
+        .flatMap((c): Proof[] => {
+          const h = middlewareOf(c), only = when(lambdaAround(c)), runs = only ? pathTest((only.childForFieldName('body') ?? only).text, full) : true;
+          if (!h || runs === false) return [];
+          const v = check(h, 'mw', full);
+          return [{ v: v.by && runs == null ? { ...NO_VERDICT, maybe: `it only runs when ${only!.text.replace(/\s+/g, ' ').slice(0, 80)}` } : v, name: h.node.type === 'method_declaration' ? h.cls?.name ?? 'middleware' : 'inline middleware' }];
+        });
+    }
+    const holdsNode = (o: Node, n: Node) => n.startIndex >= o.startIndex && n.endIndex <= o.endIndex;
+
     // ---- service-wide settings (Program.cs / Startup.cs and friends)
     const startupText = files.filter((f) => /\b(WebApplication\.CreateBuilder|ConfigureServices|AddControllers|AddAuthentication|MapControllers)\b/.test(f.text)).map((f) => f.text).join('\n');
     const scheme = /AddMicrosoftIdentityWebApi|AddJwtBearer[\s\S]{0,600}?\.Authority\s*=|AddOpenIdConnect/.test(startupText) ? 'OAuth2_Bearer_JWT' : /AddJwtBearer/.test(startupText) ? 'JWT_Custom' : /AddCookie|AddIdentity|AddDefaultIdentity/.test(startupText) ? 'Session_Cookie' : /ApiKey/i.test(startupText) && /AddScheme|AuthenticationHandler/.test(startupText) ? 'API_Key' : /AddCertificate/.test(startupText) ? 'mTLS_Client_Cert' : null;
@@ -413,7 +517,10 @@ export async function scanCSharp(ctx: Ctx, taken: Set<string>) {
     const bodyTypes = new Set<string>();
     /** File of the lambda being walked: a minimal API handler belongs to no class. */
     let lambdaFile = '';
-    function addEndpoint(o: { method: string; path: string; handler: Node | null; handlerCls: CsClass | null; cite: any; symbol: string; guards: string[]; global: string[]; anonymous: boolean; roles: string[]; params: Node[]; apiController: boolean; socket?: { event: string | null } }) {
+    let protos: ReturnType<typeof protoFiles> | null = null;
+    /** raw: an accepted WebSocket rather than a hub. proofs: middleware that ran before it. authn: what the connection proved, for a message. */
+    interface SocketOpts { event: string | null; raw?: boolean; any?: boolean; proofs?: Proof[]; authn?: any }
+    function addEndpoint(o: { method: string; path: string; handler: Node | null; handlerCls: CsClass | null; cite: any; symbol: string; guards: string[]; global: string[]; anonymous: boolean; roles: string[]; params: Node[]; apiController: boolean; socket?: SocketOpts; grpc?: { fields: string[]; proofs: Proof[]; mapped: any } }) {
       expected++;
       const full = normPath(routePath(o.path.replace(/^~/, '')));
       const at = o.socket?.event ? `${full} ${o.socket.event}` : full;
@@ -444,20 +551,27 @@ export async function scanCSharp(ctx: Ctx, taken: Set<string>) {
       }
       lambdaFile = path.join(ctx.root, o.cite.file_path);
       if (o.handler) walk(o.handler, o.handlerCls, key, steps, fields, signals, new Set(), 0);
+      for (const f of o.grpc?.fields ?? []) fields.set(`body.${f}`, { name: f, location: 'body' });
       for (const p of routeParams) if (![...fields.values()].some((f: any) => f.location === 'path' && f.name.toLowerCase() === p)) {
         const orig = [...full.matchAll(/\{(\w+)\}/g)].map((m) => m[1]).find((x) => x.toLowerCase() === p)!;
         fields.set(`path.${orig}`, { name: orig, location: 'path', required: true });
       }
       const ep: any = {
-        key, service: svc, protocol: o.socket ? 'WebSocket' : 'REST', method: o.method, path: at, ...(o.socket && !o.socket.event ? { handshake: true } : {}),
+        key, service: svc, protocol: o.socket ? 'WebSocket' : o.grpc ? 'gRPC' : 'REST', method: o.method, path: at, ...(o.socket && !o.socket.event && !o.socket.raw ? { handshake: true } : {}), ...(o.socket?.any ? { any_path: true } : {}),
         handler: { file: ctx.rel(o.handlerCls?.file.file ?? lambdaFile), symbol: o.symbol, ...(o.handler ? { line_start: o.handler.startPosition.row + 1, line_end: o.handler.endPosition.row + 1 } : {}) },
-        citations: [o.cite], request_schema: [...fields.values()],
+        citations: o.grpc ? [o.cite, o.grpc.mapped] : [o.cite], request_schema: [...fields.values()],
       };
-      Object.assign(ep, authOf(o.cite, { route: o.guards, global: o.global, anonymous: o.anonymous, scheme, signals, roles: o.roles.length ? o.roles : undefined }));
+      Object.assign(ep, authOf(o.cite, { route: o.guards, global: o.global, anonymous: o.anonymous, scheme, signals: o.socket || o.grpc ? newSignals() : signals, roles: o.roles.length ? o.roles : undefined }));
+      if ((o.socket || o.grpc) && ep.authn.mechanism === 'None') {
+        // Nothing the framework enforces: what the code itself does, and for a message what the connection proved.
+        const own = o.handler ? [{ v: check({ node: o.handler, cls: o.handlerCls }, o.socket && !o.socket.event && !o.socket.raw ? 'connect' : 'fn', full), ...(o.socket?.event ? { note: 'Checked inside the hub method; the connection itself is open' } : o.grpc ? { note: 'Checked inside the method' } : {}) }] : [];
+        const by = socketAuth(o.cite, [...(o.socket?.proofs ?? []), ...(o.grpc?.proofs ?? []), ...own], o.grpc ? 'No [Authorize] on the service or its method and no interceptor that checks the caller' : o.socket!.raw ? 'No check found before the socket is accepted' : 'No [Authorize] on the hub or its method and no RequireAuthorization() where it is mapped', scheme ?? 'Custom_Middleware');
+        if (by.authn.mechanism !== 'None' || !o.anonymous) Object.assign(ep, by);
+        if (o.socket?.event && o.socket.authn && o.socket.authn.mechanism !== 'None' && /^(None|Unknown)$/.test(ep.authn.mechanism)) Object.assign(ep, { authn: o.socket.authn, authz: { model: 'Unknown', source: 'parser' } });
+      }
       // Hub method arguments come from one message; model validation does not run for hubs unless the code calls it.
-      if (o.socket) for (const f of ep.request_schema) if (f.location !== 'path') f.location = 'message';
+      if (o.socket && !o.socket.raw) for (const f of ep.request_schema) if (f.location !== 'path') f.location = 'message';
       ep.input_validation = validationOf(o.cite, signals.validators, ep.request_schema, !!o.socket);
-      if (o.socket && ep.authn.mechanism === 'None' && !o.anonymous) ep.authn.notes = 'No [Authorize] on the hub or its method and no RequireAuthorization() where it is mapped';
       ep.execution_steps = emitSteps(svc, key, steps, stores, out.outbound_calls);
       out.endpoints.push(ep);
     }
@@ -531,7 +645,9 @@ export async function scanCSharp(ctx: Ctx, taken: Set<string>) {
               for (const ct of classRoutes.length ? classRoutes : ['']) {
                 const tok = (s: string) => s.replace(/\[controller\]/gi, ctlName).replace(/\[action\]/gi, mn.replace(/Async$/, '')).replace(/\[area\]/gi, area);
                 const p = mt != null && /^~?\//.test(mt) ? tok(mt) : joinPath(`/${tok(ct)}`, tok(mt ?? ''));
-                addEndpoint({ method, path: p, handler: m, handlerCls: cls, cite, symbol: `${cls.name}.${mn}`, guards: [...cAuth.guards, ...mAuth.guards], global: [...controllersGlobal, ...fallback], anonymous: mAuth.anonymous || (cAuth.anonymous && !mAuth.guards.length), roles: [...cAuth.roles, ...mAuth.roles], params: m.childForFieldName('parameters')?.namedChildren.filter((x) => x.type === 'parameter') ?? [], apiController });
+                // [AllowAnonymous] anywhere on an endpoint switches authorization off, whatever [Authorize] stands next to it.
+                const raw = /^(GET|ANY)$/.test(method) && upgrades({ node: m, cls });
+                addEndpoint({ ...(raw ? { socket: { event: null, raw } } : {}), method: raw ? 'WS' : method, path: p, handler: m, handlerCls: cls, cite, symbol: `${cls.name}.${mn}`, guards: [...cAuth.guards, ...mAuth.guards], global: [...controllersGlobal, ...fallback], anonymous: mAuth.anonymous || cAuth.anonymous, roles: [...cAuth.roles, ...mAuth.roles], params: m.childForFieldName('parameters')?.namedChildren.filter((x) => x.type === 'parameter') ?? [], apiController });
               }
         }
     }
@@ -592,7 +708,12 @@ export async function scanCSharp(ctx: Ctx, taken: Set<string>) {
         let tplNode = a[0];
         let handlerNode = a[1];
         const hub = name === 'MapHub' ? clsByName(genericArg(f.childForFieldName('name')!.text)) : null;
+        const grpc = name === 'MapGrpcService' ? clsByName(genericArg(f.childForFieldName('name')!.text)) : null;
+        // app.Map("/ws", branch => branch.Run(...)): a branch of middleware, read below, not a handler.
+        if (name === 'Map' && a[1] && /lambda/.test(a[1].type) && descend(a[1], 'invocation_expression').some((x) => /^(Use|Run|UseMiddleware)$/.test(memberName(x.childForFieldName('function')!)) && upgrades(middlewareOf(x) ?? { node: x, cls: null }))) continue;
         if (hub) methods = ['WS'];
+        else if (grpc) methods = ['POST'];
+        else if (name === 'MapGrpcService') { expected++; continue; }
         else if (MAP_VERB[name]) methods = [MAP_VERB[name]];
         else if (name === 'MapMethods') {
           methods = descend(a[1] ?? inv, 'string_literal').map((s) => csLit(s)!.toUpperCase());
@@ -600,7 +721,7 @@ export async function scanCSharp(ctx: Ctx, taken: Set<string>) {
         } else if (name === 'Map' && csLit(a[0]) != null && a[1] && /lambda|identifier|member_access/.test(a[1].type) && !/Controller/.test(a[1].text)) methods = ['ANY'];
         else continue;
         const recv = f.childForFieldName('expression')!;
-        const tpl = constPath(tplNode);
+        const tpl = grpc ? '' : constPath(tplNode);
         if (tpl == null) {
           // A hub whose path is not in the code is still a way in: counted, so the coverage shows it is missing.
           if (hub) expected++;
@@ -621,7 +742,12 @@ export async function scanCSharp(ctx: Ctx, taken: Set<string>) {
           if (nm === 'AllowAnonymous') anonymous = true;
         }
         if (hub) {
+          if (hub.kind !== 'class_declaration') continue;
           mapHub(cf, inv, hub, joinPath(g.prefix, tpl), { guards, roles, anonymous });
+          continue;
+        }
+        if (grpc) {
+          mapGrpc(cf, inv, grpc, { guards, roles, anonymous });
           continue;
         }
         let handler: Node | null = null;
@@ -644,12 +770,110 @@ export async function scanCSharp(ctx: Ctx, taken: Set<string>) {
             guards.push(...ma.guards);
             roles.push(...ma.roles);
             anonymous ||= ma.anonymous;
+          } else if (handlerNode.type === 'identifier') {
+            const l = localFn(handlerNode.text, inv);
+            if (l && upgrades({ node: l, cls: hcls })) { handler = l; params = csParams(l); }
           }
         }
         const cite = ctx.cite(cf.file, inv);
-        for (const method of methods) addEndpoint({ method, path: joinPath(g.prefix, tpl), handler, handlerCls: hcls, cite, symbol: handlerNode?.type === 'lambda_expression' ? `${name} lambda` : handlerNode?.text.slice(0, 80) ?? name, guards, global: fallback, anonymous, roles, params, apiController: false });
+        const full = normPath(routePath(joinPath(g.prefix, tpl)));
+        const raw = !!handler && methods.some((x) => /^(GET|ANY|CONNECT)$/.test(x)) && upgrades({ node: handler, cls: hcls });
+        for (const method of raw ? ['WS'] : methods) addEndpoint({ ...(raw ? { socket: { event: null, raw, proofs: earlier(cf, inv, full) } } : {}), method, path: joinPath(g.prefix, tpl), handler, handlerCls: hcls, cite, symbol: handlerNode?.type === 'lambda_expression' ? `${name} lambda` : handlerNode?.text.slice(0, 80) ?? name, guards, global: fallback, anonymous, roles, params, apiController: false });
       }
 
+    // Raw WebSockets accepted in a middleware: app.Use(async (context, next) => { if (context.Request.Path == "/ws") ... }),
+    // app.Map("/ws", b => b.Run(handler)), app.UseMiddleware<SocketMiddleware>(). No endpoint, so no [Authorize] or policy.
+    for (const cf of files)
+      for (const inv of descend(cf.root, 'invocation_expression')) {
+        if (!/^(Use|Run|UseMiddleware)$/.test(memberName(inv.childForFieldName('function')!))) continue;
+        const h = middlewareOf(inv);
+        if (!h || !upgrades(h)) continue;
+        let prefix = '', unknown = false;
+        const around: { cond: Node; when: boolean }[] = [];
+        for (let p = inv.parent; p; p = p.parent) {
+          if (p.type !== 'invocation_expression') continue;
+          const nm = memberName(p.childForFieldName('function')!), pa = argsOf(p);
+          if (nm === 'Map' && pa[1] && holdsNode(pa[1], inv)) { const at = constPath(pa[0]); if (at == null) unknown = true; else prefix = joinPath(at, prefix); }
+          if (/^(MapWhen|UseWhen)$/.test(nm) && pa[1] && holdsNode(pa[1], inv)) around.push({ cond: pa[0].childForFieldName('body') ?? pa[0], when: true });
+        }
+        // One endpoint per path an accept hangs on: inside if (path == "/ws") or case "/ws":, or after if (path != "/ws") { await next(); return; }
+        const own = h.node.type === 'method_declaration' ? h.cls : null, done = new Set<string>();
+        const accepts = descend(h.node, 'invocation_expression').filter((c) => /\.AcceptWebSocketAsync$/.test(c.childForFieldName('function')!.text) || (() => { const t = calleeOf(c); return !!t && t.node.id !== h.node.id && upgrades(t); })());
+        for (const accept of accepts) {
+          // Outermost first: the test closest to the accept is the most exact.
+          const tests = around.map((x) => pathsIn(x.cond, x.when));
+          for (const i of descend(h.node, ['if_statement', 'switch_section'])) {
+            if (i.type === 'switch_section') {
+              const on = i.parent!.parent!.childForFieldName('value');
+              if (!holdsNode(i, accept) || !on || !isPath(on)) continue;
+              const paths = caseLabels(i);
+              tests.push({ paths, unknown: !paths.length && !i.namedChildren.some((x) => x.type === 'default_switch_label') });
+              continue;
+            }
+            const cond = i.childForFieldName('condition')!, cons = i.childForFieldName('consequence')!, alt = i.childForFieldName('alternative');
+            if (holdsNode(cons, accept)) tests.push(pathsIn(cond, true));
+            else if ((alt && holdsNode(alt, accept)) || (i.endIndex < accept.startIndex && /\breturn\b/.test(cons.text))) tests.push(pathsIn(cond, false));
+          }
+          const paths = tests.reverse().find((x) => x.paths.length)?.paths ?? [];
+          if (!paths.length && !prefix && (unknown || tests.some((x) => x.unknown))) { expected++; continue; }
+          for (const at of paths.length ? paths : [null]) {
+            const full = normPath(routePath(joinPath(prefix, at ?? '') || '/'));
+            if (done.has(full)) continue;
+            done.add(full);
+            addEndpoint({ method: 'WS', path: full, handler: h.node, handlerCls: own ?? classOf(inv), cite: ctx.cite(cf.file, inv), symbol: own ? `${own.name}.${h.node.childForFieldName('name')!.text}` : `${memberName(inv.childForFieldName('function')!)} lambda`, guards: [], global: [], anonymous: false, roles: [], params: [], apiController: false, socket: { event: null, raw: true, any: at == null && !prefix, proofs: earlier(cf, inv, full) } });
+          }
+        }
+      }
+    /** The request path, or a variable that holds it. */
+    function isPath(n: Node): boolean {
+      return /\bRequest\.Path(\.Value)?[?!]?(\.ToString\(\)|\.ToLower(Invariant)?\(\))?$/.test(n.text) || (n.type === 'identifier' && (() => { const v = localDecl(fnOf(n), n.text, n)?.value; return !!v && v.text !== n.text && isPath(v); })());
+    }
+    /** The request paths for which a condition holds (or, with when = false, fails). */
+    function pathsIn(cond: Node, when: boolean): { paths: string[]; unknown: boolean } {
+      const paths: string[] = [];
+      let unknown = false;
+      for (const c of [cond, ...descend(cond, ['binary_expression', 'invocation_expression', 'is_pattern_expression'])]) {
+        const op = opOf(c), f = c.type === 'invocation_expression' ? c.childForFieldName('function')! : null;
+        const not = c.parent?.type === 'prefix_unary_expression' || c.parent?.parent?.type === 'prefix_unary_expression' && c.parent.type === 'parenthesized_expression';
+        if (c.type === 'is_pattern_expression') {
+          if (!isPath(c.namedChildren[0]) || (/\bis\s+not\b/.test(c.text) !== not) === when) continue;
+          const lits = [...c.text.matchAll(/"([^"]*)"/g)].map((x) => x[1]);
+          if (lits.length) paths.push(...lits); else unknown = true;
+          continue;
+        }
+        const sides = op === '==' || op === '!=' ? [c.childForFieldName('left')!, c.childForFieldName('right')!] : f?.type === 'member_access_expression' && /^(StartsWithSegments|Equals|StartsWith)$/.test(memberName(f)) ? [f.childForFieldName('expression')!, argsOf(c)[0]] : [];
+        const arg = sides.length && sides.some((x) => x && isPath(x)) ? sides.find((x) => x && !isPath(x)) : null;
+        // paths.Contains(context.Request.Path): some set of paths that is not read here.
+        if (!arg) { if (f && memberName(f) !== 'StartsWithSegments' && argsOf(c).some(isPath) && !not === when) unknown = true; continue; }
+        if ((op === '!=' || not) === when) continue;
+        const at = constPath(arg);
+        if (at == null) unknown = true; else paths.push(at);
+      }
+      return { paths, unknown };
+    }
+
+    // gRPC: app.MapGrpcService<QuotesService>(), one endpoint per method of the generated base class
+    function mapGrpc(cf: CsFile, inv: Node, impl: CsClass, g: { guards: string[]; roles: string[]; anonymous: boolean }) {
+      protos ??= protoFiles(walkFiles(ctx.root, (f) => f.endsWith('.proto'), skipBinObj));
+      const chain: CsClass[] = [impl];
+      for (let b = clsByName(impl.bases[0] ?? null); b && chain.length < 5; b = clsByName(b.bases[0] ?? null)) chain.push(b);
+      const name = chain.flatMap((c) => c.bases).map((b) => /(\w+)\.\1Base$/.exec(b)?.[1] ?? /^(?:\w+\.)*(\w+)Base$/.exec(b)?.[1]).find(Boolean) ?? impl.name.replace(/Service$/, '');
+      const sv = protos.services.get(name), own = authFrom(chain.flatMap((c) => c.attrs));
+      const found = chain.flatMap((c) => [...c.methods].filter(([, ms]) => /\bServerCallContext\b/.test(ms[0].childForFieldName('parameters')?.text ?? '') && /\boverride\b/.test(ms[0].text.slice(0, 300))).map(([n, ms]) => ({ n, m: ms[0], c })));
+      expected += Math.max(0, (sv?.methods.size ?? (found.length ? 0 : 1)) - found.length);
+      const interceptors = [...startupText.matchAll(/Interceptors\.Add<\s*([\w.]+)\s*>/g)].map((x) => x[1]);
+      for (const { n, m, c } of found) {
+        const auth = authFrom(attrsOf(m)), ps = m.childForFieldName('parameters')!.text;
+        const kind = /IAsyncStreamReader/.test(ps) ? (/IServerStreamWriter/.test(ps) ? 'DuplexStreaming' : 'ClientStreaming') : /IServerStreamWriter/.test(ps) ? 'ServerStreaming' : 'Unary';
+        const full = `/${sv?.full ?? name}/${n}`;
+        const proofs = interceptors.flatMap((i): Proof[] => {
+          const ic = clsByName(i), im = ic?.methods.get(`${kind}ServerHandler`)?.[0];
+          return ic ? (im ? [{ v: check({ node: im, cls: ic }, 'mw', full), name: i, note: 'gRPC interceptor' }] : []) : [{ v: { ...NO_VERDICT, maybe: 'this interceptor is not in the repository' }, name: i }];
+        });
+        const req = sv?.methods.get(n)?.request, dto = req ? protos.fields.get(req) ?? [] : [];
+        addEndpoint({ method: 'POST', path: full, handler: m, handlerCls: c, cite: ctx.cite(c.file.file, m), symbol: `${impl.name}.${n}`, guards: [...g.guards, ...own.guards, ...auth.guards], global: fallback, anonymous: auth.anonymous || g.anonymous || own.anonymous, roles: [...g.roles, ...own.roles, ...auth.roles], params: [], apiController: false, grpc: { fields: dto, proofs, mapped: ctx.cite(cf.file, inv) } });
+      }
+    }
 
     // SignalR: app.MapHub<ChatHub>("/chat")
     function mapHub(cf: CsFile, inv: Node, hub: CsClass, full: string, g: { guards: string[]; roles: string[]; anonymous: boolean }) {
@@ -657,16 +881,18 @@ export async function scanCSharp(ctx: Ctx, taken: Set<string>) {
       for (let b = clsByName(hub.bases[0] ?? null); b && chain.length < 5; b = clsByName(b.bases[0] ?? null)) chain.push(b);
       const own = authFrom(chain.flatMap((c) => c.attrs));
       const base = { path: full, handlerCls: hub, global: fallback, apiController: false, method: 'WS' };
-      const conn = hub.methods.get('OnConnectedAsync')?.[0] ?? null;
+      const conn = chain.map((c) => c.methods.get('OnConnectedAsync')?.[0]).find(Boolean) ?? null;
+      const at = normPath(routePath(full)), proofs = earlier(cf, inv, at);
       const guards = [...g.guards, ...own.guards], roles = [...g.roles, ...own.roles];
-      addEndpoint({ ...base, handler: conn, cite: ctx.cite(cf.file, inv), symbol: conn ? `${hub.name}.OnConnectedAsync` : hub.name, guards, roles, anonymous: g.anonymous || own.anonymous, params: [], socket: { event: null } });
+      addEndpoint({ ...base, handler: conn, cite: ctx.cite(cf.file, inv), symbol: conn ? `${hub.name}.OnConnectedAsync` : hub.name, guards, roles, anonymous: g.anonymous || own.anonymous, params: [], socket: { event: null, proofs } });
+      const authn = out.endpoints.find((e) => e.key === `${svc}|WS|${at}`)?.authn;
       for (const c of chain) for (const [name, ms] of c.methods) {
         const mods = ms[0].namedChildren.filter((x) => x.type === 'modifier').map((x) => x.text);
         if (name === '.ctor' || !mods.includes('public') || mods.includes('override') || mods.includes('static')) continue;
         const attrs = attrsOf(ms[0]);
         const auth = authFrom(attrs);
         const event = csLit(attrPos(attrs.find((x) => attrName(x) === 'HubMethodName') ?? ms[0], 0)) ?? name;
-        addEndpoint({ ...base, handlerCls: c, handler: ms[0], cite: ctx.cite(c.file.file, ms[0]), symbol: `${hub.name}.${name}`, guards: [...guards, ...auth.guards], roles: [...roles, ...auth.roles], anonymous: auth.anonymous || (!auth.guards.length && (g.anonymous || own.anonymous)), params: ms[0].childForFieldName('parameters')?.namedChildren.filter((x) => x.type === 'parameter' && !/CancellationToken/.test(x.text)) ?? [], socket: { event } });
+        addEndpoint({ ...base, handlerCls: c, handler: ms[0], cite: ctx.cite(c.file.file, ms[0]), symbol: `${hub.name}.${name}`, guards: [...guards, ...auth.guards], roles: [...roles, ...auth.roles], anonymous: auth.anonymous || (!auth.guards.length && (g.anonymous || own.anonymous)), params: ms[0].childForFieldName('parameters')?.namedChildren.filter((x) => x.type === 'parameter' && !/CancellationToken/.test(x.text)) ?? [], socket: { event, authn } });
       }
     }
 
@@ -705,9 +931,24 @@ export async function scanCSharp(ctx: Ctx, taken: Set<string>) {
         const recvText = recv?.text ?? '';
         // SignalR: Clients.Group(x).SendAsync("Event", ...) in a hub, _hub.Clients.All.SendAsync(...) through IHubContext<T>,
         // or a typed client method: Clients.All.ReceiveMessage(...)
-        const clients = recv ? /^(?:(\w+)\.)?Clients\.(All|Caller|Others|\w+\()/.exec(recvText) : null;
+        // var group = Clients.Group(room); await group.SendAsync(...)
+        const kept = recv?.type === 'identifier' ? localDecl(fnOf(inv), recvText, inv)?.value?.text ?? '' : '';
+        const clients = recv ? /^(?:this\.)?(?:(\w+)\.)?Clients\.(All|Caller|Others|\w+\()/.exec(/Clients\./.test(kept) ? kept : recvText) : null;
+        const sock = socketAt(epKey);
+        // Raw sockets: ws.SendAsync(bytes, ...) to the client that connected, ClientWebSocket to another server
+        if (recv && name === 'ConnectAsync' && /ClientWebSocket/.test(`${typeOf(recv) ?? ''} ${kept}`) && a[0]) {
+          const u = a[0].type === 'identifier' ? localDecl(fnOf(inv), a[0].text, inv)?.value ?? a[0] : a[0];
+          const url = csStr(u.type === 'object_creation_expression' ? u.childForFieldName('arguments')?.namedChildren[0]?.namedChildren.at(-1) : u);
+          steps.push({ kind: 'call', protocol: 'WebSocket', method: 'WS', url, summary: `Connect ${url}`, citation: cite, forwardsAuth: false });
+          continue;
+        }
+        if (recv && sock != null && name === 'SendAsync' && !clients && !/ClientWebSocket/.test(`${typeOf(recv) ?? ''} ${kept}`) && (/^WebSocket\??$/.test(typeOf(recv) ?? '') || /AcceptWebSocketAsync/.test(kept))) {
+          steps.push({ kind: 'publish', protocol: 'WebSocket_Publish', topic: sock, summary: `Push ${sock} to connected clients`, citation: cite, fields: [] });
+          continue;
+        }
+        if (sock != null && /^Deserialize(Object|Async)?$/.test(name) && genericArg(f.text) && !/ /.test(epKey.split('|WS|')[1])) for (const p of clsByName(genericArg(f.text))?.props ?? []) fields.set(`message.${p.name}`, { name: p.name, location: 'message' });
         if (clients) {
-          const ctxType = clients[1] ? (/IHubContext<\s*(\w+)/.exec(cls?.fields.get(clients[1]) ?? '') ?? new RegExp(`IHubContext<\\s*(\\w+)[^()]*?>\\s+${clients[1]}\\b`).exec(fn.text))?.[1] ?? null : null;
+          const ctxType = clients[1] ? baseType((/IHubContext<\s*([\w.]+)/.exec(typeOf({ type: 'identifier', text: clients[1], parent: inv.parent, startIndex: inv.startIndex } as any) ?? cls?.fields.get(clients[1]) ?? '') ?? new RegExp(`IHubContext<\\s*([\\w.]+)[^()]*?>\\s+${clients[1]}\\b`).exec(fn.text))?.[1] ?? '') || null : null;
           const at = ctxType ? hubPaths.get(ctxType) ?? null : clients[1] ? null : socketAt(epKey);
           const event = /^Send(Core)?Async$/.test(name) ? csLit(a[0]) : name;
           if (at && event) {
@@ -826,7 +1067,7 @@ export async function scanCSharp(ctx: Ctx, taken: Set<string>) {
           continue;
         }
         // Recurse
-        const target = resolveCallee(inv);
+        const target = sock != null ? calleeOf(inv) : resolveCallee(inv);
         if (target) underCall(inv, () => walk(target.node, target.cls, epKey, steps, fields, signals, visiting, depth + 1));
       }
       visiting.delete(sig);

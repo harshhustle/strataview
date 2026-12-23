@@ -3,7 +3,7 @@
  * chain collected into execution steps and outbound calls, auth summaries, and the call-chain reach record that
  * binds crypto uses to endpoints.
  */
-import { conditionField, type Ctx, type Node, type Citation } from './common.ts';
+import { callKeys, conditionField, type Ctx, type Node, type Citation } from './common.ts';
 import type { Reach } from '@strataview/schema';
 
 export const SQL_RE = /\b(select\b[\s\S]*?\bfrom|insert\s+into|update|delete\s+from)\s+[`"\[]?([\w.]+)[`"\]]?/i;
@@ -81,6 +81,7 @@ export function emitSteps(svc: string, epKey: string, steps: Step[], stores: Sto
   const exec: any[] = [];
   let order = 1;
   const seen = new Set<string>();
+  const keyFor = callKeys();
   for (const s of steps) {
     if (s.kind === 'db') {
       const ds = stores.get(s.engine!);
@@ -93,9 +94,8 @@ export function emitSteps(svc: string, epKey: string, steps: Step[], stores: Sto
       exec.push({ step_order: order++, step_type: 'DB_Query', target_type: 'datastore', target_ref: `${ds.key}#${container ?? ''}`, operation: s.op, summary: s.summary, citation: s.citation, ...conditionField(s.citation) });
       if (container && !ds.access.some((a: any) => a.endpoint === epKey && a.container === container && a.operation === s.op)) ds.access.push({ endpoint: epKey, container, operation: s.op });
     } else {
-      const ck = `${s.citation.file_path}:${s.citation.line_start}@${epKey}`;
-      if (seen.has(ck)) continue;
-      seen.add(ck);
+      const ck = keyFor(`${s.citation.file_path}:${s.citation.line_start}@${epKey}`, s);
+      if (!ck) continue;
       calls.push({
         key: ck, service: svc, source_endpoint: epKey, step_order: order, protocol: s.protocol, method: s.method, url_template: s.url, topic: s.topic, is_async: s.kind === 'publish' || undefined,
         auth: { identity_propagation: s.forwardsAuth ? 'forwarded_user_token' : 'Unknown', source: 'parser' }, request_fields: s.fields ?? [], citations: [s.citation], ...conditionField(s.citation),

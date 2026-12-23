@@ -138,6 +138,9 @@ details[open] > summary .sv-chev { transform: rotate(90deg); }
 .atlas .f-svc-name   { font-size: min(calc(13px / var(--z)), var(--fsmax)); }
 .atlas .f-svc-stats  { font-size: min(calc(10px / var(--z)), 22px); }
 .atlas .f-out-name   { font-size: min(max(calc(12px / var(--z)), 12px), var(--fsmax)); }
+/* Hundreds of placeholders cost paint time: no text too small to read, and no dashes too fine to see. */
+.atlas[data-lod="0"] .f-out { border-style: solid; }
+.atlas[data-lod="0"] .f-out-name, .atlas[data-lod="0"] .f-out-sub, .atlas[data-lod="1"] .f-out-sub { visibility: hidden; }
 .atlas .f-svc-head   { opacity: clamp(0, calc((var(--z) - 0.52) / 0.15), 1); }
 .atlas .react-flow__node.f-ep { opacity: clamp(0, calc((var(--z) - 0.52) / 0.15), 1); }
 .atlas .f-ep-detail  { opacity: clamp(0, calc((var(--z) - 1.4) / 0.5), 1); }
@@ -165,6 +168,13 @@ details[open] > summary .sv-chev { transform: rotate(90deg); }
 .atlas:not([data-open~="d2"]) .f-dz-2, .atlas:not([data-open~="d3"]) .f-dz-3, .atlas:not([data-open~="d4"]) .f-dz-4 { opacity: 0 !important; pointer-events: none !important; }
 .atlas:not([data-open~="d2"]) .f-dzd-2 .f-dom-sum, .atlas:not([data-open~="d3"]) .f-dzd-3 .f-dom-sum, .atlas:not([data-open~="d4"]) .f-dzd-4 .f-dom-sum { display: flex; }
 .atlas:not([data-open~="d2"]) .f-dzd-2 .f-dom-fill, .atlas:not([data-open~="d3"]) .f-dzd-3 .f-dom-fill, .atlas:not([data-open~="d4"]) .f-dzd-4 .f-dom-fill { opacity: 1; }
+/* A group's hidden cards are out of the tab order too, and its lines end at the group (f-dzc-N) until it opens.
+   React Flow sets visibility on the label itself, so hiding the line needs opacity as well. */
+.atlas:not([data-open~="d2"]) .f-dz-2, .atlas:not([data-open~="d3"]) .f-dz-3, .atlas:not([data-open~="d4"]) .f-dz-4,
+.atlas[data-open~="d2"] .f-dzc-2, .atlas[data-open~="d3"] .f-dzc-3, .atlas[data-open~="d4"] .f-dzc-4 { visibility: hidden !important; opacity: 0 !important; pointer-events: none !important; }
+/* Keyboard focus: a ring that keeps its size on screen at every zoom. */
+.atlas .react-flow__node:focus-visible { outline: calc(3px / var(--z)) solid var(--color-ray-500); outline-offset: calc(2px / var(--z)); border-radius: 8px; }
+.atlas .react-flow__edge:focus-visible .react-flow__edge-path { stroke: var(--color-ray-500) !important; stroke-width: 5px !important; }
 /* Lines stay easy to hit at any zoom: the invisible hit area is ~14px on screen. */
 .atlas .react-flow__edge-interaction { stroke-width: calc(14px / var(--z)) !important; }
 

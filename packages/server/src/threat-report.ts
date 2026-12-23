@@ -39,7 +39,7 @@ const decided = (x: Threat) => !x.decision ? '—' : cell([
 ].filter(Boolean).join('; '));
 
 export function threatReport(t: ThreatModel, review: { signoff?: SignoffRow | null; diff?: Diff | null } = {}): string {
-  const cite = (c: any) => `\`${String(c.file_path).replace(/[`|\r\n]/g, '')}:${c.line_start}\``;
+  const cite = (c: any) => `\`${[c.path_prefix, c.file_path].filter(Boolean).join('/').replace(/[`|\r\n]/g, '')}:${c.line_start}\``;
   const section = (s: ThreatStatus, intro: string) => {
     const mine = t.threats.filter((x) => x.status === s && x.confirmed);
     if (!mine.length) return [];

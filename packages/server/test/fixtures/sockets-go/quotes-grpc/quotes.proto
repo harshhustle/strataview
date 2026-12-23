@@ -1,0 +1,13 @@
+syntax = "proto3";
+package quotes.v1;
+
+service Quotes {
+  rpc Get (QuoteRequest) returns (Quote);
+  rpc Watch (QuoteRequest) returns (stream Quote);
+}
+
+message QuoteRequest {
+  string symbol = 1;
+  int32 depth = 2;
+}
+message Quote { string symbol = 1; }

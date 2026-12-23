@@ -18,6 +18,7 @@ import { isSecurity } from './rules.ts';
 import { cryptoGaps } from './cbom.ts';
 import { TIERS } from '@strataview/schema';
 import { findEndpoints, endpointContext, flowOutline, dataUsage, checkout, checkouts } from './nav.ts';
+import { probableOwnHosts } from './linker.ts';
 import { tableRows } from './tables.ts';
 import { ThreatReview } from './threat-review.ts';
 import { STRIDE } from './threats.ts';
@@ -95,7 +96,7 @@ export const TOOLS = [
   },
   {
     name: 'strataview_list_unresolved_calls',
-    description: 'Outbound calls not traced to an endpoint, with the reason. status: unmapped = an internal service that is not in the map (target names what to upload next); unresolved = host unknown (upsert routing_facts kind env_var/manual, or correct the call); service_only = service known, endpoint not.',
+    description: 'Outbound calls not traced to an endpoint, with the reason. status: unmapped = an internal service that is not in the map (target names what to upload next); unresolved = host unknown (upsert routing_facts kind env_var/manual, or correct the call); service_only = service known, endpoint not. When you correct a call, set url_template: it wins over host and path, so a corrected host next to an old url_template changes nothing. probably_own_api lists public hosts that count as third parties although the calls of browser and mobile apps there match one service of the map: confirm with the code or a person that the host is the organisation\'s own, then upsert the routing fact in fix.manual_fact (or have an admin add the domain to internal_domains in the taxonomy).',
     inputSchema: { type: 'object', properties: { service: { type: 'string' }, limit: { type: 'integer' } } },
   },
   {
@@ -112,7 +113,7 @@ export const TOOLS = [
   {
     name: 'strataview_list_repos',
     description:
-      'Repos in the model and what to check out before reading their code: remote, tracked branch (the only branch that feeds the live model), the commit of the latest scan and the path prefix citations are relative to. Read code at model_commit, never at whatever branch happens to be checked out.',
+      'Repos in the model and what to check out before reading their code: remote, tracked branch (the only branch that feeds the live model), the commit of the latest scan and the path prefix citations are relative to. Read code at model_commit, never at whatever branch happens to be checked out. scans lists every scan folder of each repo with its own commit and report: what the scan could not read (unsupported frameworks and languages with an example, services with route-like code but no endpoints, services only declared, source files outside every service). Work through those by reading the code and upserting what is missing.',
     inputSchema: { type: 'object', properties: {} },
   },
   {
@@ -190,6 +191,20 @@ function docsPath() {
 }
 
 /** Tools that change data; they need the editor role. */
+/** A scan report without the parts only a chart needs; long lists are cut and say so. */
+function compactReport(r: any) {
+  if (!r) return null; // a scan from before reports were sent
+  const cut = (xs: any[] | undefined) => ((xs?.length ?? 0) > 25 ? [...xs!.slice(0, 25), `${xs!.length - 25} more`] : xs ?? []);
+  const at = (c: any) => (c?.file_path ? `${c.file_path}:${c.line_start}` : null);
+  return {
+    could_not_read: cut(r.lines),
+    unsupported: cut((r.unsupported ?? []).map((u: any) => ({ framework: u.label, kind: u.kind, files: u.files, services: u.services, folders: Object.keys(u.folders ?? {}).slice(0, 10), example: at(u.example) }))),
+    languages_without_a_pack: r.languages ?? undefined,
+    silent_services: cut((r.silent_services ?? []).map((s: any) => ({ service: s.service, example: at(s.example) }))),
+    declared_only: cut(r.declared_only),
+    outside_every_service: r.outside ? { files: r.outside.files, by_folder: r.outside.by_folder } : undefined,
+  };
+}
 const WRITES = new Set(['strataview_upsert', 'strataview_set_grouping', 'strataview_add_threat']);
 
 function buildServer(org: string, store: Store, cache: ModelCache, role: Role, who: string) {
@@ -279,8 +294,10 @@ function buildServer(org: string, store: Store, cache: ModelCache, role: Role, w
       }
       case 'strataview_list_unresolved_calls': {
         const rows = m.edges.filter((e) => (e.status === 'unresolved' || e.status === 'service_only' || e.status === 'unmapped') && (!a.service || e.from_service === a.service));
+        const own = probableOwnHosts(m).filter((h) => !a.service || h.service === a.service || h.apps.includes(a.service));
         return text({
           total: rows.length,
+          ...(own.length ? { probably_own_api: own.map((h) => ({ ...h, evidence: h.evidence.slice(0, 10).map((x) => ({ call: x.call, endpoint: x.endpoint, app: x.app, call_key: x.call_key, at: x.citations[0] ? place(x.citations[0]) : null })) })) } : {}),
           columns: ['call_key', 'status', 'target', 'reason'],
           rows: rows.slice(0, a.limit ?? 100).map((e) => [e.call_key, e.status, e.to_service ?? e.target_host ?? null, e.resolution.at(-1)]),
         });
@@ -312,13 +329,14 @@ function buildServer(org: string, store: Store, cache: ModelCache, role: Role, w
       case 'strataview_list_repos': {
         const svcCount = new Map<string, number>();
         for (const sv of m.services.values()) if (sv.data.repo) svcCount.set(sv.data.repo, (svcCount.get(sv.data.repo) ?? 0) + 1);
-        const names = [...new Set([...m.repos.keys(), ...svcCount.keys()])].sort();
+        const names = [...new Set([...m.repos.keys(), ...m.scans.map((s) => s.repo), ...svcCount.keys()])].sort();
         return text({
           columns: ['repo', 'remote_url', 'tracked_branch', 'model_commit', 'model_branch', 'path_prefix', 'scanned_at', 'services', 'note'],
           rows: names.map((n) => {
             const c: any = checkout(m, n);
             return [n, c.remote_url ?? null, c.tracked_branch ?? null, c.model_commit ?? null, c.model_branch ?? null, c.path_prefix ?? null, c.scanned_at ?? null, svcCount.get(n) ?? 0, c.note ?? null];
           }),
+          scans: m.scans.map((s) => ({ repo: s.repo, path_prefix: s.path_prefix ?? null, model_commit: s.commit_sha ?? null, scanned_at: s.scanned_at, report: compactReport(s.report) })),
         });
       }
       case 'strataview_find_endpoints':

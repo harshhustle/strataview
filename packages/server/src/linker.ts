@@ -8,10 +8,14 @@
  *  3. hostnames:     service names, service aliases, compose_service facts, app_name facts
  *  4. topics:        publish topic == consumer endpoint topic, both resolved through env/config, shared constants
  *                    (constant facts, e.g. a Topics class in a library repo) and queue URLs / ARNs cut to their name
- *  5. manual:        manual facts map a hostname (or url prefix) to a service
+ *  5. manual:        manual facts map a hostname (or the host of a URL) to a service, and win over deployment facts. One
+ *                    with a path ("https://api.acme.com/billing") covers the calls below that path only, the longest first
  *  6. path only:     a browser or mobile app's call whose host says nothing (a same-origin path such as "/api/users",
  *                    localhost, a base URL that could not be resolved) is matched on method and path against every
- *                    service's endpoints; it links only when one service matches
+ *                    service's endpoints; it links only when one service matches. The same goes for a host listed in
+ *                    the taxonomy's `internal_domains`, which someone declared to be the organisation's own, and for a
+ *                    gateway under one (api.acme.com); billing.acme.com names a service, which is then missing. A public
+ *                    host is never linked this way: probableOwnHosts reports it for a person or an agent to decide
  *  7. sockets:       a WebSocket or socket.io client call is matched on server path (or namespace) and event name, only
  *                    against WebSocket endpoints; a push to connected clients goes to the browser apps in the map that
  *                    hold that socket open and listen for the event
@@ -69,6 +73,12 @@ export function normalizeHost(h: string): string {
     .trim();
 }
 
+/** The host in what a person typed for one: "https://api.acme.com/v1", "*.acme.com" and ".acme.com" are fine too. */
+export const hostOf = (typed: string) => normalizeHost(typed.trim().replace(/^[a-z][a-z0-9+.-]*:\/\//i, '').replace(/[/?#].*$/, '').replace(/^.*@/, '')).replace(/^\*?\.+/, '');
+
+/** Parts of a host name that say "the front door" or an environment, not which service answers. */
+const GATEWAY_LABEL = /^(apis?|gateway|gw|www|web|app|public|edge|proxy|bff|backend|rest|v\d+|dev|development|test|qa|uat|int|stage|staging|sandbox|preview|preprod|prod|production|live)\d*$/;
+
 /** Common generic TLDs; any two-letter label is taken as a country TLD. Anything else (prod, corp, lan, ...) is private. */
 const PUBLIC_TLD = new Set('com net org io ai dev app cloud co biz info gov edu mil int xyz tech online site me tv us uk eu de fr in jp cn au ca'.split(' '));
 const PRIVATE_SUFFIX = /\.(local|localdomain|internal|intranet|corp|lan|home|svc|cluster|consul|private)$/;
@@ -78,7 +88,7 @@ const PRIVATE_IP = /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/;
  * Where an unknown host points. Returns the target's name for an internal service that is not in the model,
  * 'external' for a public host, or 'unknown' for a placeholder or the caller itself (localhost).
  */
-export function classifyHost(raw: string, internalDomains: string[], knownInternal: Set<string>): { kind: 'unmapped' | 'external' | 'unknown'; name: string; why: string } {
+export function classifyHost(raw: string, internalDomains: string[], knownInternal: Set<string>): { kind: 'unmapped' | 'external' | 'unknown'; name: string; why: string; /** The internal domain it is in, when the host does not say which service answers there. */ domain?: string } {
   const host = raw.toLowerCase().replace(/:\d+$/, '').replace(/\.$/, '');
   if (/^\[?::1\]?(:\d+)?$/.test(raw.trim())) return { kind: 'unknown', name: '::1', why: 'host "::1" is the caller itself' };
   const h = normalizeHost(raw);
@@ -88,10 +98,11 @@ export function classifyHost(raw: string, internalDomains: string[], knownIntern
   const first = h.split('.')[0];
   if (cluster) return { kind: 'unmapped', name: first, why: `cluster service "${first}" is not in the map` };
   if (knownInternal.has(h)) return { kind: 'unmapped', name: h, why: `service "${h}" (named in deployment facts) is not in the map` };
-  const dom = internalDomains.map((d) => d.toLowerCase().replace(/^\.+/, '')).find((d) => h === d || h.endsWith(`.${d}`));
+  // The closest one: a host listed itself says more than its parent domain.
+  const dom = internalDomains.map(hostOf).filter((d) => d && (h === d || h.endsWith(`.${d}`))).sort((a, b) => b.length - a.length)[0];
   if (dom) {
     const name = h === dom ? h : h.slice(0, -dom.length - 1);
-    return { kind: 'unmapped', name, why: `"${h}" is in internal domain ${dom}; service not in the map` };
+    return { kind: 'unmapped', name, why: `"${h}" is in internal domain ${dom}; service not in the map`, ...(h === dom || name.split(/[.-]/).every((l) => GATEWAY_LABEL.test(l)) ? { domain: dom } : {}) };
   }
   if (/^\d+(\.\d+){3}$/.test(h)) return PRIVATE_IP.test(h) ? { kind: 'unmapped', name: h, why: `private address ${h} is not in the map` } : { kind: 'external', name: h, why: `external address ${h}` };
   if (!h.includes('.')) return { kind: 'unmapped', name: h, why: `service "${h}" is not in the map` };
@@ -111,6 +122,8 @@ export function splitUrl(u: string): { scheme: string | null; host: string | nul
 export function segs(p: string): string[] {
   return p.split('?')[0].split('/').filter(Boolean);
 }
+/** What a caller sends as the path. A SOAP endpoint's path is "<address> <operation>": the operation travels in the body. */
+export const addressOf = (d: { protocol?: string | null; path: string }): string => (d.protocol === 'SOAP' ? d.path.split(' ')[0] : d.path);
 /** Score how well a call path matches an endpoint path; -1 = no match. A wildcard scores just below the same match spelled out. */
 export function pathScore(callPath: string, epPath: string): number {
   const a = segs(callPath);
@@ -172,7 +185,7 @@ export function matchSocket(m: Model, c: any, callPath: string, service: string 
     if (service ? ep.service !== service : ep.service === c.service || clientApp(m.services.get(ep.service))) continue;
     const d = ep.data;
     if (!isSocket(d.protocol)) {
-      const score = !want.event && segs(want.path).length && (d.method === 'GET' || d.method === 'ANY') ? pathScore(want.path, d.path) : -1;
+      const score = !want.event && segs(want.path).length && (d.method === 'GET' || d.method === 'ANY') ? pathScore(want.path, addressOf(d)) : -1;
       if (score >= 3) hits.push({ key: ep.key, service: ep.service, rank: 4, score, how: `matched ${d.method} ${d.path} (a WebSocket handshake is a GET request)` });
       continue;
     }
@@ -211,7 +224,7 @@ export function matchByPath(m: Model, c: any, callPath: string, baseKnown: boole
     const own = ep.service === c.service;
     if (method === 'N/A' || (own ? !sameOrigin : clientApp(m.services.get(ep.service)))) continue;
     if (c.method && method && c.method !== method && method !== 'ANY') continue;
-    const have = segs(ep.data.path);
+    const have = segs(addressOf(ep.data));
     const tries: [number, string[], string[], string][] = [[own ? -1 : 0, want, have, `matched ${ep.data.path}`]];
     if (own) tries.length = 1;
     else if (!baseKnown && have.length > want.length) tries.push([1, want, have.slice(-want.length), `matched the end of ${ep.data.path} (base URL unknown)`]);
@@ -231,6 +244,72 @@ export function matchByPath(m: Model, c: any, callPath: string, baseKnown: boole
   return { key: top[0].key, service: top[0].service, how: top[0].how, exact: top[0].rank <= 0, ties: top.length - 1 };
 }
 
+/** Paths every other service has: a match on one says nothing about who answers. */
+const genericPath = (p: string) => /^\/(api\/)?(v\d+\/)?(actuator\/)?(health\w*|healthz|livez?|liveness|readyz?|readiness|alive|ping|pong|status|heartbeat|metrics|info|version|favicon\.ico|robots\.txt)?(\/(live|ready|liveness|readiness))?\/?$/i.test(p.split('?')[0]);
+
+export interface OwnHost {
+  host: string;
+  service: string;
+  /** Client apps that call the host. */
+  apps: string[];
+  /** Distinct calls (method and path) to the host, paths like /health left out; and how many are endpoints of the service. */
+  calls: number;
+  matched: number;
+  evidence: { call: string; endpoint: string; app: string; call_key: string; citations: any[] }[];
+  summary: string;
+  /** Either one links the calls. */
+  fix: { internal_domain: string; manual_fact: { key: string; kind: 'manual'; scope: null; name: string; value: string } };
+}
+const OWN_HOST_MIN = 3;
+/**
+ * Public hosts that are probably the organisation's own API: calls of its browser and mobile apps match endpoints of
+ * one service there, method and path alike. Only reported, never linked: a wrong link would hide data that really goes
+ * to a third party. The bar:
+ *  - a call matches when the method is known and equal and the paths are the same segment for segment, a {placeholder}
+ *    only against a {placeholder}, with a literal in it; "/", /health and the like do not count;
+ *  - three distinct calls on at least two paths: one or two shared paths (POST /login, GET /users) are common between
+ *    unrelated APIs, three with their methods on one service hardly ever;
+ *  - at least half of the calls to the host match, so that a large third-party API that happens to share a few does not;
+ *  - no other service matches a call this one does not, and none matches all the same calls.
+ */
+export function probableOwnHosts(m: Model): OwnHost[] {
+  const shape = (p: string) => segs(p).map((s) => (s.includes('{') ? '{}' : s.toLowerCase()));
+  const usable = (method: string | null | undefined, p: string | null | undefined): p is string => !!method && !/^(ANY|N\/A)$/i.test(method) && !!p && !p.includes('*') && !genericPath(p) && shape(p).some((s) => s !== '{}');
+  const id = (method: string, p: string) => `${method.toUpperCase()} /${shape(p).join('/')}`;
+  const eps = new Map<string, Map<string, string>>(); // "GET /users/{}" -> service -> endpoint key
+  for (const ep of m.endpoints.values()) {
+    if (!usable(ep.data.method, ep.data.path) || clientApp(m.services.get(ep.service)) || /Consumer|WebSocket|SOAP|gRPC/i.test(ep.data.protocol ?? '')) continue;
+    const k = id(ep.data.method, ep.data.path);
+    (eps.get(k) ?? eps.set(k, new Map()).get(k)!).set(ep.service, ep.key);
+  }
+  const hosts = new Map<string, { calls: Map<string, Edge>; apps: Set<string> }>();
+  for (const e of m.edges) {
+    if (e.status !== 'external' || !e.target_host || isSocket(e.protocol) || isSocketPush(e.protocol) || !clientApp(m.services.get(e.from_service))) continue;
+    const x = hosts.get(e.target_host) ?? hosts.set(e.target_host, { calls: new Map(), apps: new Set() }).get(e.target_host)!;
+    x.apps.add(e.from_service);
+    if (e.path && !genericPath(e.path)) {
+      const k = usable(e.method, e.path) ? id(e.method!, e.path) : `? ${e.method} ${e.path}`;
+      if (!x.calls.has(k)) x.calls.set(k, e);
+    }
+  }
+  const out: OwnHost[] = [];
+  for (const [host, { calls, apps }] of hosts) {
+    const by = new Map<string, string[]>(); // service -> calls it has an endpoint for
+    for (const k of calls.keys()) for (const svc of eps.get(k)?.keys() ?? []) by.set(svc, [...(by.get(svc) ?? []), k]);
+    const [best, ...rest] = [...by].sort((a, b) => b[1].length - a[1].length);
+    if (!best || best[1].length < OWN_HOST_MIN || new Set(best[1].map((k) => k.slice(k.indexOf(' ')))).size < 2 || best[1].length * 2 < calls.size) continue;
+    if (rest.some(([, ks]) => ks.length === best[1].length || ks.some((k) => !best[1].includes(k)))) continue;
+    const service = best[0];
+    out.push({
+      host, service, apps: [...apps].sort(), calls: calls.size, matched: best[1].length,
+      evidence: best[1].map((k) => { const e = calls.get(k)!; return { call: `${e.method} ${e.path}`, endpoint: eps.get(k)!.get(service)!, app: e.from_service, call_key: e.call_key, citations: e.citations }; }),
+      summary: `${host} is probably your own API: ${best[1].length} of ${calls.size} distinct calls of ${[...apps].sort().join(', ')} match endpoints of ${service} on method and path, but it is on a public domain and so counts as a third party. If it is yours, add ${host} to internal_domains in the taxonomy, or map it to ${service} with a manual fact.`,
+      fix: { internal_domain: host, manual_fact: { key: `manual||${host}`, kind: 'manual', scope: null, name: host, value: service } },
+    });
+  }
+  return out.sort((a, b) => b.matched - a.matched || a.host.localeCompare(b.host));
+}
+
 export function link(m: Model): Edge[] {
   const hostIdx = new Map<string, { svc: string; how: string }>();
   for (const s of m.services.values()) hostIdx.set(s.name.toLowerCase(), { svc: s.name, how: 'service name' });
@@ -238,10 +317,17 @@ export function link(m: Model): Edge[] {
   for (const s of m.services.values())
     for (const a of s.data.aliases ?? []) if (!hostIdx.has(normalizeHost(a))) hostIdx.set(normalizeHost(a), { svc: s.name, how: 'service alias' });
   const { env, cfg } = factValues(m);
-  for (const f of m.facts) {
-    if ((f.kind === 'compose_service' || f.kind === 'app_name' || f.kind === 'manual') && f.value && m.services.has(f.value))
-      hostIdx.set(normalizeHost(f.name), { svc: f.value, how: `${f.kind} fact` });
-  }
+  /** Manual facts for part of a host only, longest path first. */
+  const pathIdx: { host: string; at: string[]; svc: string; name: string }[] = [];
+  // What a person or an agent mapped by hand comes last, so it wins.
+  for (const manual of [false, true])
+    for (const f of m.facts)
+      if ((manual ? f.kind === 'manual' : f.kind === 'compose_service' || f.kind === 'app_name') && f.name && f.value && m.services.has(f.value)) {
+        const at = manual ? segs(splitUrl(String(f.name).trim().replace(/[?#].*$/, '')).path.replace(/\/\*+$/, '')) : [];
+        if (at.length) pathIdx.push({ host: hostOf(String(f.name)), at, svc: f.value, name: String(f.name) });
+        else hostIdx.set(manual ? hostOf(String(f.name)) : normalizeHost(f.name), { svc: f.value, how: `${f.kind} fact` });
+      }
+  pathIdx.sort((a, b) => b.at.length - a.at.length);
   const consts = new Map<string, Set<string>>(); // constant name (qualified and bare), and "service|name" for one in a service's folder -> values
   for (const f of m.facts)
     if (f.kind === 'constant' && f.value != null)
@@ -344,10 +430,14 @@ export function link(m: Model): Edge[] {
       continue;
     }
     const h = normalizeHost(host);
-    const hit = hostIdx.get(h) ?? hostIdx.get(h.split('.')[0]);
+    const parts = segs(path);
+    const below = pathIdx.find((x) => x.host === h && x.at.every((s, i) => s.includes('{') ? i < parts.length : s.toLowerCase() === parts[i]?.toLowerCase()));
+    const hit = below ? { svc: below.svc, how: `manual fact for ${below.name}` } : hostIdx.get(h) ?? hostIdx.get(h.split('.')[0]);
     if (!hit) {
       const t = classifyHost(host, internalDomains, knownInternal);
       if (t.kind === 'unknown' && pathOnly(t.why, !host.includes('{'))) continue;
+      // The organisation's own domain, but which service answers there is only in its gateway or DNS. A path every service has proves nothing.
+      if (t.domain && !genericPath(path) && pathOnly(`"${h}" is in internal domain ${t.domain}`, true)) continue;
       if (t.kind === 'external') edges.push(base('external', { tls, path, external_name: t.name, target_host: t.name, confidence: 'Medium', resolution: [...trace, t.why] }));
       else if (t.kind === 'unmapped') edges.push(base('unmapped', { tls, path, target_host: t.name, confidence: 'Medium', resolution: [...trace, t.why] }));
       else edges.push(base('unresolved', { tls, resolution: [...trace, t.why] }));
@@ -363,19 +453,26 @@ export function link(m: Model): Edge[] {
     }
     let best: { k: string; s: number } | null = null;
     let ties = 0;
-    for (const k of target.endpoint_keys) {
-      const ep = m.endpoints.get(k)!;
-      if (c.method && ep.data.method && ep.data.method !== 'N/A' && c.method !== ep.data.method && ep.data.method !== 'ANY') continue;
-      const s = pathScore(path, ep.data.path);
-      if (s < 0) continue;
-      if (!best || s > best.s) {
-        best = { k, s };
-        ties = 0;
-      } else if (s === best.s) ties++;
+    // A gateway that sends /billing to one service often strips that part.
+    const stripped = below ? `/${parts.slice(below.at.length).join('/')}` : null;
+    let short = false;
+    for (const p of stripped ? [path, stripped] : [path]) {
+      if (best) break;
+      short = p !== path;
+      for (const k of target.endpoint_keys) {
+        const ep = m.endpoints.get(k)!;
+        if (c.method && ep.data.method && ep.data.method !== 'N/A' && c.method !== ep.data.method && ep.data.method !== 'ANY') continue;
+        const s = pathScore(p, addressOf(ep.data));
+        if (s < 0) continue;
+        if (!best || s > best.s) {
+          best = { k, s };
+          ties = 0;
+        } else if (s === best.s) ties++;
+      }
     }
     if (best) {
-      trace.push(`${c.method ?? ''} ${path} matched ${m.endpoints.get(best.k)!.data.path}${ties ? ` (${ties} other equal matches)` : ''}`);
-      edges.push(base('linked', { tls, path, to_service: hit.svc, to_endpoint: best.k, confidence: ties ? 'Medium' : 'High', resolution: trace }));
+      trace.push(`${c.method ?? ''} ${path} matched ${m.endpoints.get(best.k)!.data.path}${short ? ` without /${below!.at.join('/')}` : ''}${ties ? ` (${ties} other equal matches)` : ''}`);
+      edges.push(base('linked', { tls, path, to_service: hit.svc, to_endpoint: best.k, confidence: ties || short ? 'Medium' : 'High', resolution: trace }));
     } else {
       trace.push(`no endpoint of ${hit.svc} matches ${c.method ?? ''} ${path}`);
       edges.push(base('service_only', { tls, path, to_service: hit.svc, confidence: 'Medium', resolution: trace }));

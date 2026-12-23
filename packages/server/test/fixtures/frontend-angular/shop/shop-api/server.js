@@ -1,0 +1,14 @@
+const express = require('express');
+const app = express();
+app.get('/api/products', (req, res) => res.json([]));
+app.get('/api/products/:id', (req, res) => res.json({}));
+app.post('/api/products/:id/reviews', (req, res) => res.json({ stars: req.body.stars }));
+app.get('/api/orders', (req, res) => res.json([]));
+app.post('/api/orders', (req, res) => res.json({ sku: req.body.sku }));
+app.delete('/api/orders/:id', (req, res) => res.sendStatus(204));
+app.get('/api/customers', (req, res) => res.json([]));
+app.get('/api/customers/:id', (req, res) => res.json({}));
+app.post('/api/auth/login', (req, res) => res.json({ token: 'x' }));
+app.get('/api/stock/:sku', (req, res) => res.json({}));
+app.get('/api/reports/daily', (req, res) => res.json({}));
+app.listen(3000);
