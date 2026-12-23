@@ -4,7 +4,8 @@
  * R08 (crown-jewel reach) is no longer a finding of its own: it is folded into R01 / R03 as impact and severity.
  */
 import type { Model } from './model.ts';
-import { sensitiveFields } from './model.ts';
+import { sensitiveFields, mutates } from './model.ts';
+import { isSocket, isSocketPush } from './linker.ts';
 import { buildFlow } from './flows.ts';
 import { assess, PQC_TIMELINE, endpointOf } from './pqc.ts';
 import { explain, type Confidence, type Ctx, type Explanation } from './explain.ts';
@@ -200,6 +201,18 @@ export function cryptoReasons(a: any, now = new Date()): Record<string, { severi
 const isPublic = (v: string) => v === 'Public_Internet' || v === 'Partner_External';
 const unknown = (x: any) => x == null || x === 'Unknown';
 const WRITE = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+/**
+ * Endpoints people use before they have an account or a session: they cannot ask for a login. The path has to say it is
+ * about the caller's own account, so /devices/register and /users/{id}/reset-password are not among them, and a new
+ * password counts only when the request also carries the one-time code that earned it.
+ */
+function signsIn(d: any): boolean {
+  const at = /^(.*)\/(log-?in|sign-?in|sign-?up|register|registration|forgot-?password|reset-?password|refresh-?token)\/?$/i.exec(d.path);
+  if (!at || d.method !== 'POST' || /[{]|admin/i.test(d.path)) return false;
+  const parent = at[1].split('/').pop()!;
+  if (/^(sign-?up|regist)/i.test(at[2]) && !/^(|api|v\d+|auth\w*|accounts?|users?|members?|customers?|identity|public|sessions?)$/i.test(parent)) return false;
+  return !/^reset/i.test(at[2]) || (d.request_schema ?? []).some((f: any) => /token|code|otp|nonce/i.test(f.name));
+}
 
 export function runRules(m: Model, triage: Map<string, any>): Finding[] {
   const out: Finding[] = [];
@@ -226,14 +239,17 @@ export function runRules(m: Model, triage: Map<string, any>): Finding[] {
     const model = d.authz?.model;
     const admin = /admin/i.test(d.path);
     const cites = [...(d.authn?.citations ?? []), ...(d.citations ?? [])].slice(0, 3);
+    const socket = isSocket(d.protocol);
     if (pub && mech === 'None') {
+      const signIn = signsIn(d);
       add('R01', {
-        severity: admin || WRITE.has(d.method) ? 'High' : 'Medium', target_type: 'endpoint', target_key: ep.key, service: ep.service,
-        description: `${d.method} ${d.path} is reachable from the internet (${ep.exposure ?? ep.visibility}) and requires no authentication.${d.authn?.notes ? ' ' + d.authn.notes : ''}`,
+        severity: signIn ? 'Low' : admin || mutates(m, ep) ? 'High' : 'Medium', target_type: 'endpoint', target_key: ep.key, service: ep.service,
+        description: `${d.method} ${d.path} is reachable from the internet (${ep.exposure ?? ep.visibility}) and requires no authentication.${signIn ? ' Its name says it signs people in or up, which has to work before login; what it needs is a limit on attempts.' : ''}${d.authn?.notes ? ' ' + d.authn.notes : ''}`,
         citations: cites, related: [],
-      }, { ep, leaked: sensitiveFields(d.response_schema, ['Secret', 'PCI', 'PII']) });
+      }, { ep, signIn, leaked: sensitiveFields(d.response_schema, ['Secret', 'PCI', 'PII']) });
     }
-    if (pub && mech && mech !== 'None' && (model === 'None' || model === 'Authenticated_Only' || unknown(model))) {
+    // Opening a socket is not an operation to authorize; its messages are, and each is an endpoint of its own.
+    if (pub && !d.handshake && mech && mech !== 'None' && (model === 'None' || model === 'Authenticated_Only' || unknown(model))) {
       add('R02', {
         severity: admin ? 'High' : unknown(model) ? 'Low' : 'Medium', target_type: 'endpoint', target_key: ep.key, service: ep.service,
         description: `${d.method} ${d.path} authenticates callers (${mech}) but ${unknown(model) ? 'its authorization model is unknown' : 'any authenticated user is allowed'}${admin ? ' — and it looks like an admin operation' : ''}.`,
@@ -250,12 +266,13 @@ export function runRules(m: Model, triage: Map<string, any>): Finding[] {
         citations: confirmed ? [...(d.authz?.citations ?? []), ...cites].slice(0, 3) : cites, related: [],
       }, { ep, idParams });
     }
-    const hasBody = (d.request_schema ?? []).some((f: any) => (f.location ?? 'body') === 'body') && WRITE.has(d.method);
+    const hasBody = socket ? (d.request_schema ?? []).some((f: any) => f.location === 'message') : (d.request_schema ?? []).some((f: any) => (f.location ?? 'body') === 'body') && WRITE.has(d.method);
     const lib = d.input_validation?.library;
     if (hasBody && (lib === 'None' || unknown(lib))) {
       add('R04', {
+        ...(socket ? { title: 'Socket message without input validation' } : {}),
         severity: pub ? 'Medium' : 'Low', target_type: 'endpoint', target_key: ep.key, service: ep.service,
-        description: `${d.method} ${d.path} accepts a request body with ${lib === 'None' ? 'no' : 'no detected'} validation.`,
+        description: `${d.method} ${d.path} accepts ${socket ? 'a message from the client' : 'a request body'} with ${lib === 'None' ? 'no' : 'no detected'} validation.`,
         citations: [...(d.input_validation?.citations ?? []), ...cites].slice(0, 3), related: [],
       }, { ep });
     }
@@ -277,7 +294,8 @@ export function runRules(m: Model, triage: Map<string, any>): Finding[] {
       unresolvedBySvc.set(e.from_service, [...(unresolvedBySvc.get(e.from_service) ?? []), e]);
       continue;
     }
-    if (e.tls === false && (e.crosses_trust_boundary || e.status === 'external' || (e.highest_sensitivity && ['PII', 'PCI', 'Secret'].includes(e.highest_sensitivity)))) {
+    // A push uses the connection the client opened, which is judged on the client's own edge.
+    if (e.tls === false && !isSocketPush(e.protocol) && (e.crosses_trust_boundary || e.status === 'external' || (e.highest_sensitivity && ['PII', 'PCI', 'Secret'].includes(e.highest_sensitivity)))) {
       add('R06', {
         severity: e.status === 'external' || e.highest_sensitivity === 'PCI' || e.highest_sensitivity === 'Secret' ? 'High' : 'Medium',
         target_type: 'edge', target_key: e.key, service: e.from_service,
@@ -293,7 +311,7 @@ export function runRules(m: Model, triage: Map<string, any>): Finding[] {
       }, { edge: e, target });
     }
     // R11: sensitive data published to a less-trusted consumer
-    if (e.is_async && target && e.highest_sensitivity && ['PII', 'PCI', 'Secret'].includes(e.highest_sensitivity)) {
+    if (e.is_async && !isSocketPush(e.protocol) && target && e.highest_sensitivity && ['PII', 'PCI', 'Secret'].includes(e.highest_sensitivity)) {
       const from = m.services.get(e.from_service)!;
       if (target.boundary_rank < from.boundary_rank || target.data.is_shared_infra) {
         add('R11', {
@@ -413,14 +431,17 @@ export function runRules(m: Model, triage: Map<string, any>): Finding[] {
   // Coverage
   for (const s of m.services.values()) {
     const cov = s.data.coverage;
-    if (!cov?.expected_endpoints) continue;
+    // "unknown": the scanner knows there is code it could not read, whatever the counts say.
+    const blind = cov?.status === 'unknown';
+    if (!cov || (!cov.expected_endpoints && !blind)) continue;
     const extracted = cov.extracted_endpoints ?? s.endpoint_keys.length;
     const unknownKeys = s.endpoint_keys.filter((k) => unknown(m.endpoints.get(k)!.data.authn?.mechanism));
     const unknownAuth = unknownKeys.length;
-    if (extracted / cov.expected_endpoints < 0.95 || unknownAuth > 0) {
+    const ratio = cov.expected_endpoints ? extracted / cov.expected_endpoints : 0;
+    if (blind || ratio < 0.95 || unknownAuth > 0) {
       add('R13', {
-        severity: extracted / cov.expected_endpoints < 0.8 ? 'Medium' : 'Info', target_type: 'service', target_key: s.name, service: s.name,
-        description: `${extracted}/${cov.expected_endpoints} endpoints extracted${cov.estimated ? ' (count estimated)' : ''}; ${unknownAuth} endpoint(s) have unknown authentication.`,
+        severity: ratio < 0.8 ? 'Medium' : 'Info', target_type: 'service', target_key: s.name, service: s.name,
+        description: `${extracted}/${cov.expected_endpoints ?? 0} endpoints extracted${cov.estimated ? ' (count estimated)' : ''}; ${unknownAuth} endpoint(s) have unknown authentication.${cov.notes ? ` Coverage note: ${String(cov.notes).replace(/\.$/, '')}.` : ''}`,
         citations: [], related: [],
       }, { svc: s, unknownAuth: unknownKeys.map((k) => { const d = m.endpoints.get(k)!.data; return `${d.method} ${d.path}`; }) });
     }
@@ -447,6 +468,9 @@ export function runRules(m: Model, triage: Map<string, any>): Finding[] {
     const hits = reach.get(f.target_key)!;
     if (!hits.length) continue;
     f.explanation.impact.push(`Through this endpoint a caller can reach crown-jewel data: ${hits.slice(0, 6).join('; ')}${hits.length > 6 ? '…' : ''}.`);
+    // A sign-in endpoint reads the user table by design.
+    const at = m.endpoints.get(f.target_key)!.data;
+    if (f.rule === 'R01' && signsIn(at)) continue;
     const floor = f.rule === 'R01' ? 'Critical' : 'High';
     if (rank[floor] < rank[f.severity]) f.severity = floor;
   }

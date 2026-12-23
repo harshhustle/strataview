@@ -40,7 +40,7 @@ were drawn. StrataView builds the model from the code instead, and keeps it curr
 | **Estate map** | Zoomable map from tiers (Frontend → Gateway/BFF → Backend → Data) to business domains, services, endpoints and their controls. Click a link to see the calls behind it. |
 | **Endpoint passports** | Per-endpoint view of authentication, authorization, ownership checks, input validation, sensitive fields and execution steps, each with citations. |
 | **Request flows** | End-to-end flow of a request across services, queues and data stores, starting from an HTTP route, a consumer or a scheduled job, exportable as a Markdown security dossier. Each hop shows what kind of service it reaches (crypto, auth, notification, payment…), the header, flag or config value it only runs under, and which other services read the tables it writes. A data protection table follows every sensitive field: cleartext, protected, or protected only under a condition. |
-| **Cross-repo linker** | Resolves outbound calls to target endpoints using routing facts: env vars, Spring config, Docker Compose and nginx gateway routes. |
+| **Cross-repo linker** | Resolves outbound calls to target endpoints using routing facts: env vars, Spring config, Docker Compose and nginx gateway routes. Same-origin calls from a browser app are matched on path. |
 | **Findings** | Deterministic rules (IDOR/BOLA, missing auth, confused deputy, static secrets…) grouped into categories with OWASP API / CWE tags. Every finding has a stable ID (`SV-12-3`) and its own page explaining the attack scenario, reach path, evidence, confidence and a stack-specific fix. A sortable, filterable table lists them; triage persists across re-scans. |
 | **Cryptography (CBOM)** | A crypto inventory (algorithms, protocols, certificates, key material) tied to the service and, where known, the endpoint, call or store that uses them. Built-in Java, Node.js, Python, Go and C# detectors, CBOM import from CBOMkit and cdxgen, rules R15–R21, R23 and R24, a post-quantum migration order and CycloneDX 1.6 CBOM export. |
 | **Threat model** | A data-flow diagram and STRIDE threats for a flow, a service or the whole estate, generated from the scanned code. Each threat is open, mitigated or unknown, and every mitigated one cites the code that shows the control. Record decisions, sign off, and see what changed since. Exports to Markdown, OWASP Threat Dragon and Threagile. |
@@ -68,14 +68,40 @@ were drawn. StrataView builds the model from the code instead, and keeps it curr
 
 | Language pack | Frameworks and sources |
 |---|---|
-| Java | Spring Boot / Spring MVC, Spring Security (`HttpSecurity`, `@PreAuthorize`), Bean Validation, RestTemplate / WebClient / Feign, JPA, MongoDB, Redis, Cassandra, Spring Cloud Gateway |
-| Node.js | Express, auth middleware and JWT handling, joi / zod / express-validator, HTTP clients, MySQL / PostgreSQL / MongoDB / Redis, Kafka and RabbitMQ producers |
-| Python | Flask, FastAPI (routers, `Depends`), Django and Django REST framework (urlpatterns, routers, viewsets, permission classes), Pydantic, SQLAlchemy / Django ORM, requests / httpx, MongoDB, Redis, Kafka and RabbitMQ |
-| Go | net/http (Go 1.22 patterns), gin, echo, chi, gorilla/mux, fiber, httprouter; middleware groups, binding / validate tags, database/sql, GORM, pgx, MongoDB, go-redis, Kafka and RabbitMQ |
-| C# | ASP.NET Core controllers and minimal APIs (`MapGroup`, `RequireAuthorization`), JWT / Entra ID / cookie schemes, DataAnnotations and FluentValidation, HttpClient, EF Core, Dapper, MongoDB, StackExchange.Redis, Kafka, RabbitMQ and MassTransit |
+| Java | Spring Boot / Spring MVC, JAX-RS / Jersey (`javax` and `jakarta`), servlets (`@WebServlet` and `web.xml`), WebSocket endpoints (`@ServerEndpoint`, `@MessageMapping`); Spring Security (`HttpSecurity`, `@PreAuthorize`), `ContainerRequestFilter`s, servlet filters, `web.xml` security constraints, `@RolesAllowed`; Bean Validation, RestTemplate / WebClient / Feign / JAX-RS client, Spring Data, JPA / Hibernate, JDBC, MongoDB, Redis, Cassandra, Spring Cloud Gateway |
+| Node.js | Express, socket.io, ws, express-ws, Fastify sockets and NestJS gateways, auth middleware and JWT handling, joi / zod / express-validator, HTTP clients, MySQL / PostgreSQL / MongoDB / Redis, Kafka and RabbitMQ producers |
+| Python | Flask, FastAPI (routers, `Depends`, WebSockets), Flask-SocketIO, python-socketio, websockets, Django and Django REST framework (urlpatterns, routers, viewsets, permission classes), Pydantic, SQLAlchemy / Django ORM, requests / httpx, MongoDB, Redis, Kafka and RabbitMQ |
+| Go | net/http (Go 1.22 patterns), gin, echo, chi, gorilla/mux, fiber, httprouter, gorilla/websocket; middleware groups, binding / validate tags, database/sql, GORM, pgx, MongoDB, go-redis, Kafka and RabbitMQ |
+| C# | ASP.NET Core controllers and minimal APIs (`MapGroup`, `RequireAuthorization`), SignalR hubs, JWT / Entra ID / cookie schemes, DataAnnotations and FluentValidation, HttpClient, EF Core, Dapper, MongoDB, StackExchange.Redis, Kafka, RabbitMQ and MassTransit |
+| React | Vite, Create React App, Next.js and React Native apps, mapped as Frontend services; Next.js API routes (`pages/api`, `app/**/route.ts`) are endpoints of the app. Calls made with fetch, axios and ky (instances and their base URLs), local request wrappers, SWR, RTK Query, GraphQL clients, WebSocket, socket.io-client and EventSource |
 | Infrastructure | Docker Compose, `.env` files, nginx gateway routes |
 
-For other languages, an agent can supply the model directly through the [MCP tools](#agent-extraction-mcp) or the
+A browser app usually calls a same-origin path such as `/api/users`, or a base URL that only exists at build time. The
+linker matches those calls to endpoints on method and path, and links one only when a single service matches. A base
+URL on a public domain is treated as a third party until that domain is listed in the taxonomy's `internal_domains`
+or mapped with a manual fact. An endpoint that a browser app calls counts as reachable from the internet, and the endpoint
+says which app exposes it. Set the visibility yourself to override this. A React app and an Express server that share one
+`package.json` become two services when the React code has a folder of its own.
+
+**Java services.** Spring Boot apps, war modules, projects with a `WEB-INF/web.xml` and jars with web resources that no
+other service depends on. Parent poms and library modules are not services; a handler is followed into the libraries its
+service packages. Filters are followed for each endpoint, so paths and methods they let through show as open, and a
+condition that cannot be read shows as `Unknown`.
+
+**WebSockets.** Each connection path is an endpoint, and so is each named event or hub method (`/chat chat:send`). A second
+server on the same path is named after its port (`/ (port 8082)`). Messages inherit the login check made when the socket
+connects. In Node and Python handshake code, a check counts only when the code verifies a token, key or session and refuses
+other callers; loading a session or checking the `Origin` header does not count. Middleware from outside the repository is
+judged by its name.
+
+Not read yet:
+
+- Spring Security configured in XML (authentication shows as `Unknown`), filters registered through
+  `FilterRegistrationBean`, Struts actions, and Java calls made with `HttpURLConnection` or Apache HttpClient;
+- the context root of a war, unless a server descriptor such as `jboss-web.xml` in the repo states it;
+- Django Channels, aiohttp WebSockets and raw ASP.NET WebSockets.
+
+The scan says which code it [could not read](#what-a-scan-could-not-read). For other languages, an agent can supply the model directly through the [MCP tools](#agent-extraction-mcp) or the
 ingest API.
 
 ## Quick start
@@ -98,6 +124,93 @@ Scan a repository and push the result:
 npm run scan -- /path/to/repo --out skeleton.json --repo my-org/my-repo
 npm run push -- skeleton.json --org my-org
 ```
+
+| `scan` option | |
+|---|---|
+| `--out <file>` | Where to write the bundle. Default: `.strataview/skeleton.json` in the scanned folder |
+| `--repo <name>` | Repo name on the server. Default: the folder name |
+| `--branch <name>` | Branch, when git and the CI variables do not tell |
+| `--since <commit>\|model` | Send only services changed since a commit; see [incremental scans](#incremental-scans-and-stale-facts) |
+| `--service-prefix <p>` | Put `<p>` before every service name. Run a full scan after changing it, not `--since` |
+| `--explain` (or `--dry-run`) | Write nothing; list what is and is not a service |
+
+### Why a folder is or is not a service
+
+```bash
+npm run scan -- /path/to/repo --explain
+```
+
+```
+passed   admin  Gemfile: no pack reads Ruby
+service  node  payments (express): package.json depends on express
+passed   platform  pom.xml packaging=pom (parent)
+passed   platform/core  library that is part of service orders-war
+service  platform/orders-war  orders-war (JAX-RS): pom.xml packaging=war
+```
+
+It lists every folder with a build file or source code. The same reason is stored on each service as `detected_by`.
+
+A folder with a generic name (`node`, `api`, `server`, `app`, ...) takes the name in its `package.json`, `pom.xml`,
+`.csproj`, `go.mod` or `pyproject.toml`. If two services still end up with one name, the scan stops and names both folders.
+
+### Declaring services by hand
+
+Put a `.strataview.yml` in the folder you scan when the scanner misses a service, names it badly or picks up code that
+should stay off the map:
+
+```yaml
+service_prefix: shop-            # optional; --service-prefix wins over it
+ignore: [legacy/old-admin]       # optional, folders to leave out
+services:
+  - name: orders                 # required
+    path: services/orders/api    # required, relative to this file
+    framework: Spring Boot       # the rest is optional
+    tier: Backend
+    language: Java
+    trust_boundary: Internal_Core
+    consumer_type: Internal_Service
+    domain: Order
+```
+
+A service found at a declared path takes the declared name and values. You can also declare the folder above it, if that
+folder holds no other code. A declared folder that no language pack recognises still appears on the map, with unknown
+coverage, so an agent can fill it in; what an agent enters there survives later scans. An unknown key, a service path that
+does not exist or a service inside an ignored folder stops the scan.
+
+Ignoring a folder does not remove a service that was pushed before.
+
+### What a scan could not read
+
+Each scan prints what it had to skip:
+
+```
+note: 2 files use Ruby on Rails; no pack handles them (admin 2)
+note: 2 source files outside every service: admin (Ruby 2)
+note: 1 routing fact belongs to no service (constants in shared code, .env files outside every service)
+```
+
+It also names services that have route-like code but no endpoints. The report is in the bundle under
+`source.scan_report`, and the server keeps the latest one per scanned folder (`GET /api/v1/orgs/:org/repos`, field `scans`).
+Affected services have `coverage.status: "unknown"`: their endpoint count is a lower bound, and the Coverage page lists them
+with the reason. Routing facts that belong to no service carry `unattached: true`.
+
+### Scanning a monorepo in several pushes
+
+A large repo can be scanned and pushed folder by folder under one `--repo` name:
+
+```bash
+npm run scan -- /path/to/mono/team-a --repo my-org/mono --out a.json && npm run push -- a.json --org my-org
+npm run scan -- /path/to/mono/team-b --repo my-org/mono --out b.json && npm run push -- b.json --org my-org
+```
+
+- The scan records each folder's path inside the git repo (`path_prefix`). A push replaces only the services and facts of its
+  own folder; the others stay.
+- Service names must be unique across the folders. When two folders hold a service of the same name, use
+  `--service-prefix` or give them names in `.strataview.yml`. The server warns when a push replaces a service that came from
+  another folder.
+- `--since model` uses the last commit scanned for that folder.
+- Scan a git checkout. Without git information (a source tarball, a Docker build context) the server cannot tell the folders
+  apart, so it keeps the old entry of a renamed service and warns about it.
 
 ## Agent extraction (MCP)
 
@@ -150,7 +263,8 @@ services.
 - Agent upserts whose citations point at a different commit than the repo's latest full scan get a warning. With
   `strict_commits: true` on the repo they are rejected.
 - MCP tools return a `checkout` (remote, tracked branch, model commit, path prefix) so the agent reads code at the
-  commit the model describes.
+  commit the model describes. For a monorepo [pushed folder by folder](#scanning-a-monorepo-in-several-pushes), each folder
+  has its own.
 
 ### Incremental scans and stale facts
 
@@ -335,7 +449,7 @@ Findings are grouped into categories, and each rule is tagged with the matching
 
 Crown-jewel reachability is not a separate rule: when a public endpoint with R01 or R03 reaches PII, PCI or secret
 data downstream, that path is added to the finding's impact and raises its severity (R01 to Critical, R03 to at
-least High).
+least High). A missing login on a sign-in or self-registration endpoint is rated Low, since it has to be open.
 
 Crypto thresholds live in one table (`CRYPTO_THRESHOLDS` in `packages/server/src/rules.ts`) with their sources:
 NIST SP 800-131A Rev. 2, SP 800-57, SP 800-52 Rev. 2, IR 8547, RFC 7518 and the OWASP Password Storage Cheat Sheet.
@@ -359,7 +473,7 @@ severity, service and confidence, sorting, bulk triage). Each row opens the find
 Each finding can be triaged as `Open`, `Accepted_Risk`, `False_Positive` or `Fixed`; triage survives re-scans.
 
 **Coverage gaps** (R13 incomplete extraction coverage, R14 unresolved outbound calls) say where the model could not
-see. They are not vulnerabilities and are listed on the Coverage page instead of with the findings.
+see, including services with code no language pack reads. They are not vulnerabilities and are listed on the Coverage page instead of with the findings.
 
 ## Configuration
 
@@ -396,7 +510,7 @@ one organization and a lower role.
 ```
 packages/schema   TypeBox ingest schema and default taxonomy
 packages/server   Fastify API, MCP endpoint, store (merge, locks, revisions), linker, rules, flows
-packages/cli      tree-sitter scanner (Java, Node.js, Python, Go, C#, infrastructure) and push client
+packages/cli      tree-sitter scanner (Java, Node.js, Python, Go, C#, React, infrastructure) and push client
 packages/web      React UI: map, findings, services, endpoints, flows, coverage, settings
 skill/            Agent extraction skill (also served over MCP)
 docs/             Guides

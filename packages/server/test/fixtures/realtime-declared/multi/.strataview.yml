@@ -1,0 +1,4 @@
+services:
+  - { name: relay-worker, path: jobs/relay }
+  - { name: push-server, path: cmd/push }
+  - { name: gate, path: tools/gate }

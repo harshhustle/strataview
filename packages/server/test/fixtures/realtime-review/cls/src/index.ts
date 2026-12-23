@@ -1,0 +1,10 @@
+import express from 'express';
+import http from 'http';
+import { Feed } from './feed';
+import { Hub } from './hub';
+const app = express();
+app.get('/health', (_req, res) => res.json({ ok: true }));
+const server = http.createServer(app);
+new Feed(server);
+new Hub(server);
+server.listen(3000);

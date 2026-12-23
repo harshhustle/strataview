@@ -4,7 +4,8 @@
  * the service actually uses. Everything here is derived from the model; nothing is guessed.
  */
 import type { Model, Ep, Svc } from './model.ts';
-import type { Edge } from './linker.ts';
+import { isSocket, socketParts, type Edge } from './linker.ts';
+import { mutates } from './model.ts';
 import { PQC_TIMELINE } from './pqc.ts';
 
 export type Confidence = 'confirmed' | 'agent' | 'scanner' | 'unassessed';
@@ -21,6 +22,8 @@ export interface Explanation {
 export interface Ctx {
   ep?: Ep;
   idParams?: string[];
+  /** R01 on an endpoint that signs people in or up. */
+  signIn?: boolean;
   leaked?: { path: string; tag: string }[];
   edge?: Edge;
   target?: Svc | null;
@@ -56,7 +59,7 @@ function confidenceOf(value: any, source: string | null | undefined, what: strin
 const stack = (m: Model, service: string) => {
   const d = m.services.get(service)?.data ?? {};
   const s = `${d.framework ?? ''} ${d.language ?? ''}`;
-  return /spring|java|kotlin/i.test(s) ? 'spring'
+  return /spring|\bjava\b|kotlin/i.test(s) ? 'spring'
     : /flask|django|fastapi|starlette|python/i.test(s) ? 'python'
       : /asp\.net|c#|csharp|\.net\b/i.test(s) ? 'dotnet'
         : /\bgo\b|golang|\bgin\b|\becho\b|\bchi\b|fiber|gorilla|net\/http/i.test(s) ? 'go'
@@ -119,6 +122,47 @@ function stackFix(rule: string, st: string, ctx: Ctx): Snip | null {
         `password = os.environ["DB_PASSWORD"]  # no default`,
         `password, ok := os.LookupEnv("DB_PASSWORD")\nif !ok { log.Fatal("DB_PASSWORD not set") }`,
         `// appsettings.json: no password; set ConnectionStrings__Default from Key Vault / user-secrets\nbuilder.Configuration.AddAzureKeyVault(vaultUri, new DefaultAzureCredential());`);
+  }
+  return null;
+}
+/** Fixes for WebSocket endpoints (R01-R04): the check sits on the handshake or in the message handler, not on a route. */
+function socketFix(rule: string, st: string, ctx: Ctx): Fix | null {
+  const d = ctx.ep!.data;
+  const { path: ns, event } = socketParts(d.path);
+  const fs = inputFields(d);
+  const f0 = fs[0] ?? 'field';
+  const ent = entityOf(ctx.idParams?.[0] ?? 'id');
+  const id = ctx.idParams?.[0] ?? 'id';
+  const io = !!event || !!d.handshake; // named events: socket.io, Flask-SocketIO, SignalR
+  const fix = (summary: string, by: Record<string, [string, string] | undefined>): Fix => (by[st] ? { summary, lang: by[st]![0], snippet: by[st]![1] } : { summary });
+  switch (rule) {
+    case 'R01':
+      return fix('Check who is connecting before the socket is accepted, and refuse the handshake otherwise. Browsers cannot set headers on a WebSocket, so take a short-lived token or a session cookie, and check the Origin header if you rely on cookies.', {
+        node: ['js', io ? `io.of('${ns}').use((socket, next) => {\n  try { socket.user = jwt.verify(socket.handshake.auth.token, key, { algorithms: ['RS256'] }); next(); }\n  catch { next(new Error('unauthorized')); }\n});` : `new WebSocketServer({ path: '${ns}', verifyClient: ({ req, origin }, done) => done(isAllowed(origin) && isSignedIn(req), 401) });`],
+        python: ['python', io ? `@socketio.on("connect", namespace="${ns}")\ndef connect(auth):\n    if not current_user.is_authenticated:\n        return False  # refuses the connection` : `@app.websocket("${ns}")\nasync def ws(websocket: WebSocket, user = Depends(get_current_user_ws)):  # raise WebSocketException(1008) when invalid\n    await websocket.accept()`],
+        go: ['go', `user, err := authenticate(r) // before the upgrade\nif err != nil { http.Error(w, "unauthorized", http.StatusUnauthorized); return }\nconn, err := upgrader.Upgrade(w, r, nil) // keep CheckOrigin strict`],
+        dotnet: ['csharp', `[Authorize]\npublic class ${d.handler?.symbol?.split('.')[0] ?? 'ChatHub'} : Hub { ... } // or app.MapHub<...>("${ns}").RequireAuthorization()`],
+      });
+    case 'R02':
+      return fix('Check in the message handler that this user may do this. The handshake only proves who they are.', {
+        node: ['js', io ? `socket.on('${event}', (msg) => {\n  if (!can(socket.user, '${event}', msg)) return socket.emit('error', 'forbidden');\n  ...\n});` : `ws.on('message', (data) => {\n  if (!can(ws.user, data)) return ws.close(1008);\n  ...\n});`],
+        python: ['python', io ? `@socketio.on("${event}", namespace="${ns}")\ndef handler(data):\n    if not can(current_user, "${event}", data):\n        return {"error": "forbidden"}` : `if not can(user, message):\n    await websocket.close(code=1008)`],
+        go: ['go', 'if !can(user, msg) {\n\tconn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(1008, "forbidden"), deadline)\n\treturn\n}'],
+        dotnet: ['csharp', `[Authorize(Policy = "...")]\npublic Task ${event ?? 'Send'}(...)`],
+      });
+    case 'R03':
+      return fix(`Check that the ${ent} belongs to the connected user before joining them to it or acting on their messages, and close the socket otherwise.`, {
+        node: ['js', `const ${ent} = await repo.findById(req.params.${id});\nif (!${ent} || ${ent}.userId !== req.user.id) return ws.close(1008);`],
+        python: ['python', `${ent} = await repo.get(${id})\nif ${ent} is None or ${ent}.user_id != user.id:\n    await websocket.close(code=1008)`],
+        go: ['go', `${ent}, err := repo.Find(r.Context(), ${id})\nif err != nil || ${ent}.UserID != user.ID { http.NotFound(w, r); return } // before the upgrade`],
+      });
+    case 'R04':
+      return fix('Validate every message against a schema, drop the ones that do not match, and cap the message size.', {
+        node: ['js', `const Message = z.object({ ${(fs.length ? fs : ['field']).slice(0, 3).map((f: string) => `${f}: z.string().max(64)`).join(', ')} }).strict();\nconst msg = Message.safeParse(${io ? 'payload' : 'JSON.parse(data)'});\nif (!msg.success) return;${io ? '' : ' // and set maxPayload on the server'}`],
+        python: ['python', `class Message(BaseModel):  # pydantic\n    model_config = ConfigDict(extra="forbid")\n    ${f0}: constr(max_length=64)\n\nmsg = Message.model_validate(data)`],
+        go: ['go', 'conn.SetReadLimit(4096)\nif err := validate.Struct(msg); err != nil { continue } // go-playground/validator'],
+        dotnet: ['csharp', `Validator.ValidateObject(${f0}, new ValidationContext(${f0}), true); // hubs do not run [ApiController] validation\n// AddSignalR(o => o.MaximumReceiveMessageSize = 4096)`],
+      });
   }
   return null;
 }
@@ -329,7 +373,8 @@ function explainCrypto(m: Model, rule: string, ctx: Ctx, ex: Explanation, st: st
 }
 const CRYPTO_BROKEN_CIPHERS = new Set(['DES', '3DES', 'RC4', 'RC2', 'Blowfish', 'IDEA']);
 
-const bodyFields = (d: any) => (d.request_schema ?? []).filter((f: any) => (f.location ?? 'body') === 'body').map((f: any) => f.name);
+/** What the caller sends: body fields, or the message payload on a socket. */
+const inputFields = (d: any): string[] => (d.request_schema ?? []).filter((f: any) => (f.location ?? 'body') === (isSocket(d.protocol) ? 'message' : 'body')).map((f: any) => f.name);
 
 export function explain(m: Model, rule: string, ctx: Ctx, generic: string): { confidence: Confidence; explanation: Explanation } {
   const ep = ctx.ep;
@@ -347,8 +392,12 @@ export function explain(m: Model, rule: string, ctx: Ctx, generic: string): { co
       ex.path = endpointPath(m, ep!);
       ex.scenario = admin
         ? `Anyone on the internet can call the admin operation ${code(op)} without logging in.`
-        : WRITE.has(d.method)
-          ? `Anyone on the internet can call ${code(op)} without logging in and change data through it${bodyFields(d).length ? ` (${list(bodyFields(d), 5)})` : ''}.`
+        : ctx.signIn
+          ? `${code(op)} is open so that people can sign in or sign up. Without a limit on attempts, someone can try stolen passwords or create accounts in bulk.`
+        : mutates(m, ep!)
+          ? `Anyone on the internet can call ${code(op)} without logging in and change data through it${inputFields(d).length ? ` (${list(inputFields(d), 5)})` : ''}.`
+        : isSocket(d.protocol)
+          ? `Anyone on the internet, and any web page a user visits, can open ${code(socketParts(d.path).path)} without logging in${socketParts(d.path).event ? ` and send ${code(socketParts(d.path).event!)}` : ' and receive what the server pushes on it'}.`
           : `Anyone on the internet can call ${code(op)} without logging in and read what it returns${leaked.length ? `, including ${list(leaked.map((l) => `${l.path} (${l.tag})`), 4)}` : ''}.`;
       conf = confidenceOf(d.authn?.mechanism, d.authn?.source, 'The absence of authentication');
       ex.fix = st === 'spring'
@@ -379,7 +428,7 @@ export function explain(m: Model, rule: string, ctx: Ctx, generic: string): { co
       const p = ps[0] ?? 'id';
       const ent = entityOf(p);
       const who = d.authn?.mechanism === 'None' ? 'Anyone' : 'Any logged-in user';
-      const act = d.method === 'DELETE' ? `delete another user's ${ent}` : WRITE.has(d.method) ? `change another user's ${ent}` : `read another user's ${ent}`;
+      const act = d.method === 'DELETE' ? `delete another user's ${ent}` : WRITE.has(d.method) ? `change another user's ${ent}` : isSocket(d.protocol) ? `listen or write to another user's ${ent}` : `read another user's ${ent}`;
       ex.facts = [{ text: `Takes ${ps.map((x) => code(`{${x}}`)).join(', ')} from the URL, so the caller chooses which object to act on.` }, ...epFacts(ep!, ['handler', 'ownership', 'authz', 'authn', 'exposure'])];
       ex.path = endpointPath(m, ep!);
       ex.scenario = `${who} can put a different ${code(p)} into ${code(op)} and ${act}. Ids that are sequential or appear in other responses make this easy to try.`;
@@ -394,8 +443,8 @@ export function explain(m: Model, rule: string, ctx: Ctx, generic: string): { co
       break;
     }
     case 'R04': {
-      const fs = bodyFields(d);
-      ex.facts = [{ text: `Accepts a request body with ${fs.length} field(s): ${list(fs, 8)}.` }, ...epFacts(ep!, ['validation', 'handler', 'exposure'])];
+      const fs = inputFields(d);
+      ex.facts = [{ text: `Accepts ${isSocket(d.protocol) ? 'a message' : 'a request body'} with ${fs.length} field(s): ${list(fs, 8)}.` }, ...epFacts(ep!, ['validation', 'handler', 'exposure'])];
       ex.path = endpointPath(m, ep!);
       ex.scenario = `A caller can send wrong types, oversized strings or unexpected fields to ${code(op)}. Without validation they reach business logic and queries as sent, which is where injection and mass-assignment bugs start.`;
       conf = confidenceOf(d.input_validation?.library, d.input_validation?.source, 'The missing validation');
@@ -523,7 +572,9 @@ export function explain(m: Model, rule: string, ctx: Ctx, generic: string): { co
       const s = ctx.svc!;
       const cov = s.data.coverage;
       const ua = ctx.unknownAuth ?? [];
-      ex.facts = [{ text: `${cov.extracted_endpoints ?? s.endpoint_keys.length} of ${cov.expected_endpoints} expected endpoints were extracted${cov.estimated ? ' (expected count is estimated)' : ''}.` }];
+      const blind = cov.status === 'unknown';
+      ex.facts = [{ text: `${cov.extracted_endpoints ?? s.endpoint_keys.length} of ${cov.expected_endpoints ?? 0} expected endpoints were extracted${blind ? ' (the expected count is a lower bound: part of the code could not be read)' : cov.estimated ? ' (expected count is estimated)' : ''}.` }];
+      if (cov.notes) ex.facts.push({ text: `Coverage note: ${String(cov.notes).replace(/\.$/, '')}.` });
       if (ua.length) ex.facts.push({ text: `${ua.length} endpoint(s) have unknown authentication: ${list(ua, 6)}.` });
       ex.path = [s.name];
       ex.scenario = 'Rules only see what was extracted. Problems in missing endpoints, or in endpoints whose authentication is unknown, are invisible here.';
@@ -565,6 +616,8 @@ export function explain(m: Model, rule: string, ctx: Ctx, generic: string): { co
     }
   }
   if ((st === 'python' || st === 'go' || st === 'dotnet') && !/^R1[5-9]$|^R2[0134]$/.test(rule)) ex.fix = stackFix(rule, st, ctx) ?? ex.fix;
+  if (d && isSocket(d.protocol) && /^R0[1-4]$/.test(rule)) ex.fix = socketFix(rule, st, ctx) ?? ex.fix;
+  if (ctx.signIn) ex.fix = { summary: 'Leave it open, and limit attempts per account and per address (rate limiting, lockout or a challenge after repeated failures). Mark the finding as accepted once that is in place.' };
   ex.confidence_reason = conf.reason;
   // Show each piece of evidence once: a later fact that cites the same lines keeps its text but drops the citation.
   const seen = new Set<string>();

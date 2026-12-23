@@ -9,7 +9,8 @@
  * hop cut off by the depth limit carries `truncated` with the number of steps not shown.
  */
 import type { Model } from './model.ts';
-import { sensitiveFields } from './model.ts';
+import { sensitiveFields, viaApp } from './model.ts';
+import { clientApp, isSocket, isSocketPush } from './linker.ts';
 import { tableOf, isRead } from './tables.ts';
 import { endpointCrypto, PURPOSE } from './crypto-view.ts';
 
@@ -31,6 +32,8 @@ export interface Hop {
   truncated?: number;
   /** What the model does not cover at this hop (not uploaded, unresolved, third party). Not a security warning. */
   note?: string;
+  /** A message to clients already connected over a socket: it ends here by design, nothing is missing. */
+  push?: boolean;
   /** Before the entry: a caller, gateway or origin. Its depth is minus its distance to the entry. */
   upstream?: boolean;
   passport: {
@@ -87,6 +90,8 @@ export interface Flow {
 
 const fmtAuthz = (a: any) => (a ? `${a.model}${a.rules?.length ? `: ${a.rules.slice(0, 2).join('; ')}` : ''}` : 'Unknown');
 
+const transportOf = (e: any) => (e.tls === true ? 'TLS' : e.tls === false ? (isSocket(e.protocol) || isSocketPush(e.protocol) ? 'Plain WebSocket (ws)' : 'Plain HTTP') : 'Unknown');
+
 const NO_PASSPORT = { transport: '—', authn: '—', identity: '—', authz: '—', validation: '—', at_rest: '—' };
 
 export function buildFlow(m: Model, entryKey: string, maxDepth = 10, opts: { upstream?: boolean } = {}): Flow {
@@ -120,7 +125,7 @@ export function buildFlow(m: Model, entryKey: string, maxDepth = 10, opts: { ups
       endpoint_key: key,
       edge_key: edge?.key,
       passport: {
-        transport: !edge ? (ep.exposure ? `Internet → ${ep.exposure}` : ep.visibility) : edge.tls === true ? 'TLS' : edge.tls === false ? 'Plain HTTP' : 'Unknown',
+        transport: !edge ? (ep.exposure ? `Internet → ${ep.exposure}` : ep.visibility) : transportOf(edge),
         authn: d.authn?.mechanism ?? 'Unknown',
         identity: !edge ? (ep.visibility === 'Public_Internet' ? 'End user' : 'Unknown') : edge.auth?.identity_propagation ?? 'Unknown',
         authz: fmtAuthz(d.authz),
@@ -228,13 +233,15 @@ export function buildFlow(m: Model, entryKey: string, maxDepth = 10, opts: { ups
   const leafHop = (e: any, parent: Hop, depth: number, order: number, cond: Condition[] | undefined, before: Protector[]): Hop => {
     const kind: Hop['kind'] = e.status === 'external' ? 'external' : e.status === 'unmapped' ? 'unmapped' : e.status === 'service_only' ? 'service' : 'unresolved';
     // Past this call the receiving side is unknown; what the caller sends is still known.
-    const beyond = kind === 'unmapped' ? 'Not in map' : kind === 'external' ? 'Third party' : 'Unknown';
+    const push = isSocketPush(e.protocol);
+    const beyond = push ? 'Connected client' : kind === 'unmapped' ? 'Not in map' : kind === 'external' ? 'Third party' : 'Unknown';
     const call = m.calls.get(e.call_key);
     const warnings: string[] = [];
     if (e.tls === false && (e.status === 'external' || e.crosses_trust_boundary || ['PII', 'PCI', 'Secret'].includes(e.highest_sensitivity)))
       warnings.push(`Plain-text transport${e.highest_sensitivity ? ` carrying ${e.highest_sensitivity} data` : ''}`);
     const note =
-      kind === 'unmapped' ? `${e.target_host} is not in the map: upload it to trace this call further. Controls on the receiving side are unknown.`
+      push ? (e.to_service ? `Pushed to ${e.to_service} over the socket it opened` : `Pushed to connected clients: ${e.resolution.at(-1)}`)
+      : kind === 'unmapped' ? `${e.target_host} is not in the map: upload it to trace this call further. Controls on the receiving side are unknown.`
       : kind === 'external' ? `External service ${e.external_name}`
       : kind === 'service' ? `${e.to_service} is in the map, but no endpoint matches this call`
       : `Unresolved call: ${e.resolution.at(-1)}`;
@@ -243,11 +250,11 @@ export function buildFlow(m: Model, entryKey: string, maxDepth = 10, opts: { ups
       service: e.to_service ?? e.target_host ?? e.external_name ?? '?',
       title: `${e.method ?? ''} ${e.path ?? ''}`.trim() || e.protocol, edge_key: e.key,
       passport: {
-        transport: e.tls === true ? 'TLS' : e.tls === false ? 'Plain HTTP' : 'Unknown', authn: beyond, identity: e.auth?.identity_propagation ?? 'Unknown',
+        transport: transportOf(e), authn: beyond, identity: e.auth?.identity_propagation ?? 'Unknown',
         authz: beyond, validation: beyond, at_rest: '—',
       },
       request_fields: call?.request_fields ?? [], response_fields: call?.response_fields ?? [],
-      warnings, note,
+      warnings, note, ...(push ? { push } : {}),
       ...(e.categories?.length ? { categories: e.categories } : {}),
       ...(cond?.length ? { condition: cond } : {}),
       ...(before.length ? { protected_by: before } : {}),
@@ -276,7 +283,7 @@ export function buildFlow(m: Model, entryKey: string, maxDepth = 10, opts: { ups
       upstream: up.length,
       origins: up.filter((h) => h.kind === 'origin').length,
       leaves_map: hops.filter((h) => h.kind === 'unmapped').length,
-      unresolved: hops.filter((h) => h.kind === 'unresolved' || h.kind === 'service').length,
+      unresolved: hops.filter((h) => h.kind === 'unresolved' || (h.kind === 'service' && !h.push)).length,
       truncated: hops.reduce((a, h) => a + (h.truncated ?? 0), 0),
     },
     data_protection: fieldTrails(hops),
@@ -404,7 +411,7 @@ function upstream(m: Model, entryKey: string, root: Hop, epHop: (key: string, pa
       if (gw) {
         const [g] = node(`route|${gw[1]}|${gw[2]}`, () => mk('gateway', gw[1], `route ${gw[2]}`, { passport: { ...NO_PASSPORT, transport: 'Internet' } }));
         if (g) { link(g, to); if (origin) link(origin, g); }
-      } else if (origin) link(origin, to);
+      } else if (origin && !inbound.some((e) => !e.from_endpoint && e.from_service === viaApp(ep))) link(origin, to); // else the user comes in through the app below
     } else if (/Webhook/i.test(ep.data.protocol ?? '')) {
       const [o] = node('origin|webhook', () => mk('origin', 'External system', 'Webhook sender'));
       if (o) link(o, to);
@@ -423,10 +430,11 @@ function upstream(m: Model, entryKey: string, root: Hop, epHop: (key: string, pa
       } else {
         // The call is known only at service level (no source endpoint extracted): a UI, job or listener.
         const svc = m.services.get(e.from_service);
-        const [h, created] = node(`svc|${e.from_service}`, () => mk('service', e.from_service, 'caller (source endpoint not identified)', {
-          passport: { ...NO_PASSPORT, transport: e.tls === true ? 'TLS' : e.tls === false ? 'Plain HTTP' : 'Unknown', identity: e.auth?.identity_propagation ?? 'Unknown' },
+        const app = clientApp(svc) && m.calls.get(e.call_key)?.runs_on !== 'server';
+        const [h, created] = node(`svc|${e.from_service}`, () => mk('service', e.from_service, app ? `${svc!.data.runtime.platform.toLowerCase()} app` : 'caller (source endpoint not identified)', {
+          passport: { ...NO_PASSPORT, transport: transportOf(e), identity: e.auth?.identity_propagation ?? 'Unknown' },
           request_fields: m.calls.get(e.call_key)?.request_fields ?? [],
-          warnings: ['Which code in this service makes the call is not in the model'],
+          warnings: app ? [] : ['Which code in this service makes the call is not in the model'],
         }));
         if (!h) continue;
         link(h, target, e);

@@ -45,12 +45,21 @@ cites everything, but it cannot judge intent. Your job is the judgment, with evi
    (`npm run scan -- <repoDir> --out skeleton.json && npm run push -- skeleton.json --org <org>` from the StrataView checkout), or ask the user to.
    The scan records the branch, commit, remote and path prefix; the server refuses a scan from a branch other than the
    tracked one, because it would overwrite the live model.
+   Read what the scan prints: its `note:` lines (also `source.scan_report` in the skeleton) list the code no pack could
+   read. That list is your work: see *Code the scanner could not read*. If services look wrong (missing, misnamed,
+   two with one name), run `npm run scan -- <repoDir> --explain` to see why each folder was or was not taken as a service.
 3. Skim the design documents and diagrams available for this repo (see below) to get the intended architecture
    before reading code; they tell you where to look.
 4. `strataview_get_service {name}` for each service in this repo. Look at what is `Unknown`, `None` or missing.
 5. `strataview_list_unresolved_calls {service}`: outbound calls whose target could not be resolved. Read the call
    site, work out the target host/path (config, env, service discovery, client wrapper), and send back the call with
-   `host: {kind: "literal"|"env"|"config"|"service_name", value}` and `path`.
+   `host: {kind: "literal"|"env"|"config"|"service_name", value}` and `path`. If the call already has a `url_template`,
+   correct that instead: it wins over `host`.
+   Never drop a call because its target is not in StrataView; the map shows where it leaves:
+   - host known, service not uploaded: send the call with that host. It shows as "not in map" and names what to upload next.
+     An internal host on a public domain shows as a third party until the taxonomy's `internal_domains` lists the domain: tell the user.
+   - third party: send the real host (`api.stripe.com`), not the SDK or product name.
+   - cannot be determined: leave it unresolved, do not guess a host, and put what you tried in the call's `notes`.
 6. Judge what the parser cannot. Spend tokens here, in this order:
    - **Ownership / IDOR** (`authz.ownership_check`): for endpoints taking an object id, does the code check that the
      object belongs to the caller (e.g. `order.accountId.equals(principal.id)`, a `WHERE user_id = ?` from the token)?
@@ -68,6 +77,32 @@ cites everything, but it cannot judge intent. Your job is the judgment, with evi
 7. `strataview_upsert` the partial bundle. Then `strataview_list_findings {service}` and spot-check that the findings
    now match what you saw in code. If a finding is wrong because the model is wrong, fix the model; do not argue
    with the finding.
+
+## Code the scanner could not read
+
+The scanner reads Java (Spring, JAX-RS / Jersey, servlets), Node.js, Python, Go, C# and React apps. Everything else,
+and anything it only half understood, is left for you, and it says so:
+
+- **Scan notes** (`note: 180 files use <framework>; no pack handles them`, `source files outside every service`): each
+  names folders. Decide whether a folder is a service. If it is, add it (below); if it is a library or tooling, leave it.
+- **`coverage.status: "unknown"`** on a service in `strataview_get_service`, with a reason: its endpoint count is a lower
+  bound. Find the routes the parser missed (the reason names the framework or marker) and upsert them as endpoints.
+- **A service the scanner cannot see** (unsupported language, unusual layout): ask the user to declare it in
+  `.strataview.yml` at the scan root (`services: [{name, path, framework, tier}]`), rescan and push. It then appears with
+  unknown coverage. Fill in its endpoints, calls and data stores with `strataview_upsert`; what you enter survives later
+  scans. Declare it rather than upserting a service on your own, so that the scan and you agree on its name and folder.
+  A wrong or generic service name is fixed the same way (`name` in the yml, or `--service-prefix`), never by renaming keys.
+- **Frontends** (React, Next.js, React Native) are services with tier `Frontend` and no endpoints. Their outbound calls have
+  `source_endpoint: null`; keep it null when you add or correct one. A same-origin path (`/api/users`) is linked on
+  method and path, so correct the `url_template` path and method rather than inventing a host. For a frontend the scanner
+  does not read (Angular, Vue, Svelte), declare it, then upsert its calls the same way.
+- **WebSockets and other non-HTTP entry points** are endpoints with `protocol: "WebSocket"`, `method: "WS"` and the
+  connection path, plus the event or hub method after a space when there is one: `svc|WS|/chat chat:send`. Message
+  consumers and scheduled jobs keep `method: "N/A"` and the topic or job name as the path. Never key one by file and line.
+- **Java auth the parser could not follow** shows as `Unknown` with a note (Spring Security XML, a filter whose
+  exemptions it could not read, `@RolesAllowed` without the Jersey feature that enforces it). Read the filter or config,
+  then set `authn` / `authz` per endpoint with citations. A filter that lets some paths through is the usual gap: check
+  every path it covers, not the filter as a whole.
 
 ## Cryptography
 

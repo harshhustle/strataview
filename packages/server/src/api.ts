@@ -19,6 +19,7 @@ import { cryptoInventory, cryptoAssetDetail, endpointCrypto, datastoreCrypto, se
 import { cbomToBundle } from './cbom-import.ts';
 import { tableRows, tableKey } from './tables.ts';
 import { categoryDefs } from './categories.ts';
+import { clientSide, outsideTargets } from './atlas-targets.ts';
 
 const searchCache = new WeakMap<Model, { type: string; label: string; sub: string; key: string; service: string }[]>();
 function searchIndex(m: Model) {
@@ -368,7 +369,7 @@ export function registerApi(app: FastifyInstance, store: Store, cache: ModelCach
       if (!e.to_service || e.to_service === e.from_service) continue;
       links.push({
         kind: e.is_async ? 'async' : 'call', from: e.from_service, to: e.to_service, from_ep: e.from_endpoint, to_ep: e.to_endpoint,
-        from_label: label(e.from_endpoint), to_label: label(e.to_endpoint) ?? (e.method || e.path ? `${e.method ?? ''} ${e.path ?? ''}`.trim() : e.protocol),
+        from_label: label(e.from_endpoint) ?? clientSide(m, e.from_service), to_label: label(e.to_endpoint) ?? (e.method || e.path ? `${e.method ?? ''} ${e.path ?? ''}`.trim() : e.protocol),
         identity: e.auth?.identity_propagation ?? 'Unknown', tls: e.tls, sensitivity: e.highest_sensitivity, status: e.status,
       });
     }
@@ -398,7 +399,7 @@ export function registerApi(app: FastifyInstance, store: Store, cache: ModelCach
     const present = new Set(services.map((s) => s.tier));
     const known = TIERS.filter((t) => present.has(t) || ['Frontend', 'Gateway / BFF', 'Backend'].includes(t));
     const extra = [...present].filter((t) => !TIERS.includes(t)).sort();
-    return { tiers: [...known, ...extra, 'Data'], services, stores, links, domain_depth: depthMap(m), domain_color: colorMap(m) };
+    return { tiers: [...known, ...extra, 'Data'], services, stores, links, outside: outsideTargets(m), domain_depth: depthMap(m), domain_color: colorMap(m) };
   });
   // Grouping: the agent-facing context, and human overrides (source 'human', never replaced by an agent).
   app.get<Q>(`${P}/grouping`, async (req) => groupingContext(await model(req.params.org), { limit: 500 }));
@@ -424,8 +425,9 @@ export function registerApi(app: FastifyInstance, store: Store, cache: ModelCach
   });
   // Repos: remote, tracked branch and the commit the model is at. PUT sets the tracked branch (null = automatic) and strict_commits.
   app.get<Q>(`${P}/repos`, async (req) => {
-    const m = await model(req.params.org);
-    return [...m.repos.values()].map((r) => ({ ...r, effective_tracked_branch: trackedBranch(r) }));
+    const [m, scans] = await Promise.all([model(req.params.org), store.listScans(req.params.org)]);
+    // scans: the latest full scan per scanned folder (path_prefix), with its report of what could not be read.
+    return [...m.repos.values()].map((r) => ({ ...r, effective_tracked_branch: trackedBranch(r), scans: scans.filter((s) => s.repo === r.repo) }));
   });
   app.put<Q & { Body: { repo: string; tracked_branch?: string | null; strict_commits?: boolean } }>(`${P}/repos`, async (req, reply) => {
     const b = req.body ?? ({} as any);

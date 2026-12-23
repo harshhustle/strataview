@@ -171,7 +171,7 @@ export function ServicePage({ org, name }: { org: string; name: string }) {
           <Stat label="Endpoints" value={sm.endpoints} sub={`${sm.public_endpoints} reachable from the internet`} />
           <Stat label="Called by" value={sm.inbound} sub="calls from other services" />
           <Stat label="Calls out" value={sm.outbound} sub="calls to other services" />
-          <Stat label="Coverage" value={sm.coverage ? `${sm.coverage.extracted_endpoints}/${sm.coverage.expected_endpoints}` : '—'} sub={sm.coverage ? (sm.coverage.estimated ? 'endpoints, estimated' : 'endpoints described') : 'not measured'} />
+          <Stat label="Coverage" value={sm.coverage?.status === 'unknown' ? 'Unknown' : sm.coverage ? `${sm.coverage.extracted_endpoints}/${sm.coverage.expected_endpoints}` : '—'} sub={sm.coverage?.status === 'unknown' ? `${sm.endpoints} described; ${sm.coverage.notes ?? 'part of the code could not be read'}` : sm.coverage ? (sm.coverage.estimated ? 'endpoints, estimated' : 'endpoints described') : 'not measured'} />
         </Stats>
       </div>
       <Tabs value={tab} onChange={setTab} tabs={[
@@ -571,7 +571,7 @@ export function Coverage({ org, editable }: { org: string; editable: boolean }) 
   const runs = useApi<any[]>(`${O(org)}/runs`);
   const gaps = useApi<any[]>(`${O(org)}/findings?bucket=coverage&status=Open`);
   const [gapSel, setGapSel] = useState<string | null>(null);
-  const low = useMemo(() => (s.data ?? []).filter((x) => x.coverage && x.coverage.expected_endpoints > x.coverage.extracted_endpoints), [s.data]);
+  const low = useMemo(() => (s.data ?? []).filter((x) => x.coverage && (x.coverage.status === 'unknown' || x.coverage.expected_endpoints > x.coverage.extracted_endpoints)), [s.data]);
   const [tab, setTab] = useTab(org, 'coverage', {}, 'gaps');
   const gap = gaps.data?.find((x) => x.id === gapSel);
   const measured = (s.data ?? []).filter((x) => x.coverage);
@@ -641,14 +641,15 @@ export function Coverage({ org, editable }: { org: string; editable: boolean }) 
           )}
           {tab === 'endpoints' && (
             <>
-              <p className="max-w-[80ch] text-zinc-500">Services where the scanner counted more routes than it could describe.</p>
+              <p className="max-w-[80ch] text-zinc-500">Services where the scanner counted more routes than it could describe, or found code it cannot read. For those the count is a lower bound.</p>
               {!s.data ? <Loading error={s.error} /> : !low.length ? <Panel><Empty>Every service has all the endpoints the scanner expected.</Empty></Panel> : (
                 <Panel>
-                  <Table head={['Service', 'Described', 'Missing']}>
+                  <Table head={['Service', 'Described', 'Missing', 'Why']}>
                     {low.map((x) => (
                       <tr key={x.name}><td><a className="font-medium text-zinc-950 hover:underline" href={href(org, 'service', { name: x.name })}>{x.name}</a></td>
-                        <td className="tabular-nums">{x.coverage.extracted_endpoints} of {x.coverage.expected_endpoints}{x.coverage.estimated && <span className="text-zinc-500"> (estimated)</span>}</td>
-                        <td className="tabular-nums">{x.coverage.expected_endpoints - x.coverage.extracted_endpoints}</td></tr>
+                        <td className="tabular-nums">{x.coverage.extracted_endpoints} of {x.coverage.expected_endpoints}{x.coverage.status === 'unknown' ? <span className="text-zinc-500"> or more</span> : x.coverage.estimated && <span className="text-zinc-500"> (estimated)</span>}</td>
+                        <td className="tabular-nums">{x.coverage.status === 'unknown' ? 'Unknown' : x.coverage.expected_endpoints - x.coverage.extracted_endpoints}</td>
+                        <td className="max-w-[60ch] text-[13px] text-zinc-600">{x.coverage.notes}</td></tr>
                     ))}
                   </Table>
                 </Panel>

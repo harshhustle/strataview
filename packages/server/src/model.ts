@@ -5,10 +5,10 @@
  * a few milliseconds and keeps every query simple.
  */
 import { SENSITIVITY_RANK, type Field, type Taxonomy } from '@strataview/schema';
-import type { Store, EntityRow, GroupingEntry, RepoRow } from './store.ts';
+import type { Store, EntityRow, GroupingEntry, RepoRow, RepoScan } from './store.ts';
 
 export type GroupSource = 'human' | 'llm' | 'bundle' | 'rule' | 'heuristic';
-import { link, type Edge } from './linker.ts';
+import { link, clientApp, isSocket, socketParts, type Edge } from './linker.ts';
 import { runRules, type Finding } from './rules.ts';
 import { categorize } from './categories.ts';
 import { buildTables, type Table } from './tables.ts';
@@ -65,6 +65,8 @@ export interface Model {
   findings: Finding[];
   /** Per repo: remote, tracked branch and the commit the model was last scanned at. */
   repos: Map<string, RepoRow>;
+  /** Latest full scan per repo and scan folder: folders of a monorepo can be at different commits. */
+  scans: RepoScan[];
   builtAt: string;
 }
 
@@ -89,6 +91,17 @@ export function tagFields(fields: Field[] | undefined, tag: (n: string) => strin
 }
 /** Entry points started by a message or a schedule rather than a request. */
 export const isTriggered = (protocol: string | null | undefined): boolean => /Consumer|Scheduled/i.test(protocol ?? '');
+
+const WRITE = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+/** Can change something: a writing HTTP method, or a socket message whose handler writes, publishes or calls a writing endpoint. */
+export function mutates(m: Model, ep: Ep): boolean {
+  const d = ep.data;
+  if (!isSocket(d.protocol)) return WRITE.has(d.method);
+  return (d.execution_steps ?? []).some((s: any) => s.step_type === 'DB_Query' && s.operation && !/^(read|select|find|get)/i.test(s.operation)) ||
+    (m.edgesByEndpoint.get(ep.key) ?? []).some((e) => WRITE.has(e.method ?? '') || (e.is_async && e.protocol !== 'WebSocket_Publish'));
+}
+/** The app an endpoint is exposed through, when a browser or mobile app calls it. */
+export const viaApp = (ep: { exposure: string | null }): string | null => /^via (?:browser|mobile) app (\S+)/.exec(ep.exposure ?? '')?.[1] ?? null;
 
 export function highestSensitivity(fields: Field[] | undefined): string | null {
   let best: string | null = null;
@@ -150,7 +163,7 @@ function heuristicTier(s: Svc): string {
   return 'Backend';
 }
 
-export function buildModel(org: string, version: number, taxonomy: Taxonomy, rows: EntityRow[], triage: Map<string, any>, grouping: Map<string, GroupingEntry> = new Map(), repos: RepoRow[] = []): Model {
+export function buildModel(org: string, version: number, taxonomy: Taxonomy, rows: EntityRow[], triage: Map<string, any>, grouping: Map<string, GroupingEntry> = new Map(), repos: RepoRow[] = [], scans: RepoScan[] = []): Model {
   const tag = makeTagger(taxonomy);
   const rank = new Map(taxonomy.trust_boundaries.map((b) => [b.id, b.rank]));
   const rules = (taxonomy.assignment_rules ?? []).map((r) => ({ ...r, re: new RegExp(r.pattern, 'i') }));
@@ -212,6 +225,15 @@ export function buildModel(org: string, version: number, taxonomy: Taxonomy, row
       ensureSvc(d.service)!.crypto_keys.push(r.key);
     }
   }
+  // A browser or mobile app runs on the user's device, whatever its name suggests. One that also has endpoints
+  // (Next.js API routes) has a server at the edge.
+  const outermost = [...taxonomy.trust_boundaries].sort((a, b) => a.rank - b.rank);
+  for (const s of services.values()) {
+    if (!clientApp(s) || s.data.trust_boundary || !outermost.length) continue;
+    const own = s.endpoint_keys.length ? 'DMZ_Edge' : 'Public_Internet';
+    s.trust_boundary = rank.has(own) ? own : outermost[0].id;
+    s.boundary_rank = rank.get(s.trust_boundary)!;
+  }
   // Grouping precedence per field: stored grouping (human, then llm) > bundle value > taxonomy rule > naming heuristic.
   const derived = deriveDomains([...services.keys()]);
   for (const s of services.values()) {
@@ -232,10 +254,8 @@ export function buildModel(org: string, version: number, taxonomy: Taxonomy, row
 
   // Derived visibility: explicit value wins; else exposure through an edge-zone gateway route; else the service's own zone.
   const hostToService = new Map<string, string>();
-  for (const s of services.values()) {
-    hostToService.set(s.name.toLowerCase(), s.name);
-    for (const a of s.data.aliases ?? []) hostToService.set(String(a).toLowerCase(), s.name);
-  }
+  for (const s of services.values()) hostToService.set(s.name.toLowerCase(), s.name);
+  for (const s of services.values()) for (const a of s.data.aliases ?? []) if (!hostToService.has(String(a).toLowerCase())) hostToService.set(String(a).toLowerCase(), s.name);
   const gatewayRoutes = facts
     .filter((f) => f.kind === 'gateway_route' && f.scope && services.get(f.scope))
     .map((f) => ({ f, target: hostToService.get(String(f.value ?? '').toLowerCase().replace(/^\w+:\/\//, '').split(/[:/]/)[0]) }))
@@ -250,7 +270,7 @@ export function buildModel(org: string, version: number, taxonomy: Taxonomy, row
       ep.exposure = `service is in ${svc.trust_boundary}`;
       continue;
     }
-    const gw = gatewayRoutes.find((g) => g.target === ep.service && antMatch(g.f.name, ep.data.path));
+    const gw = gatewayRoutes.find((g) => g.target === ep.service && antMatch(g.f.name, isSocket(ep.data.protocol) ? socketParts(ep.data.path).path : ep.data.path));
     if (gw) {
       const gsvc = services.get(gw.f.scope)!;
       ep.visibility = gsvc.boundary_rank <= 1 ? 'Public_Internet' : 'Internal_Mesh';
@@ -261,9 +281,25 @@ export function buildModel(org: string, version: number, taxonomy: Taxonomy, row
   const model: Model = {
     org, version, taxonomy, services, endpoints, calls, datastores, crypto, facts,
     edges: [], edgesByEndpoint: new Map(), inboundByEndpoint: new Map(), inboundByService: new Map(), tables: new Map(),
-    findings: [], repos: new Map(repos.map((r) => [r.repo, r])), builtAt: new Date().toISOString(),
+    findings: [], repos: new Map(repos.map((r) => [r.repo, r])), scans, builtAt: new Date().toISOString(),
   };
   model.edges = link(model);
+  // An endpoint a browser or mobile app calls is reachable by anyone, since the call leaves from the user's device.
+  for (const e of model.edges) {
+    const from = services.get(e.from_service)!;
+    const to = e.to_endpoint ? endpoints.get(e.to_endpoint) : null;
+    if (!to || !clientApp(from) || e.from_endpoint || from.boundary_rank > 1 || calls.get(e.call_key)?.runs_on === 'server') continue;
+    const exposure = `via ${from.data.runtime.platform === 'Mobile' ? 'mobile' : 'browser'} app ${from.name}${e.confidence === 'Low' ? ' (matched on path only)' : ''}`;
+    // One connection carries every event of its namespace.
+    const at = isSocket(to.data.protocol) ? socketParts(to.data.path) : null;
+    const sameSocket = (p: string) => { const x = socketParts(p); return x.path === at!.path && x.server === at!.server; };
+    for (const ep of at ? services.get(to.service)!.endpoint_keys.map((k) => endpoints.get(k)!) : [to]) {
+      if (ep.data.visibility || ep.visibility === 'Public_Internet' || isTriggered(ep.data.protocol)) continue;
+      if (at && !(isSocket(ep.data.protocol) && sameSocket(ep.data.path))) continue;
+      ep.visibility = 'Public_Internet';
+      ep.exposure = exposure;
+    }
+  }
   // Conditions sit on the call, or on the execution step that makes it.
   const stepCond = new Map<string, any[]>();
   for (const ep of endpoints.values()) for (const st of ep.data.execution_steps ?? []) if (st.condition?.length && st.target_ref) stepCond.set(st.target_ref, st.condition);
@@ -294,10 +330,10 @@ export class ModelCache {
     const hit = this.cache.get(org);
     // Certificate expiry and migration dates move with the calendar, so a model lasts one day at most.
     if (hit && hit.version === v && hit.builtAt.slice(0, 10) === new Date().toISOString().slice(0, 10)) return hit;
-    const [tax, rows, triage, grouping, repos] = await Promise.all([
-      this.store.getTaxonomy(org), this.store.loadEntities(org), this.store.triage(org), this.store.getGrouping(org), this.store.listRepos(org),
+    const [tax, rows, triage, grouping, repos, scans] = await Promise.all([
+      this.store.getTaxonomy(org), this.store.loadEntities(org), this.store.triage(org), this.store.getGrouping(org), this.store.listRepos(org), this.store.listScans(org),
     ]);
-    const m = buildModel(org, v, tax, rows, triage, grouping, repos);
+    const m = buildModel(org, v, tax, rows, triage, grouping, repos, scans);
     const refs = await this.store.findingRefs(org, m.findings.map((f) => ({ id: f.id, group_key: `${f.rule}|${f.service}` })));
     for (const f of m.findings) {
       const r = refs.get(f.id)!;

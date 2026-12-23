@@ -88,3 +88,18 @@ test('hops cut by the depth limit carry how many steps they hide', () => {
   assert.equal(f.summary.truncated, 1);
   assert.equal(f.hops.some((h) => h.service === 'warehouse'), false);
 });
+
+test('hosts: credentials, a trailing dot and the IPv6 loopback do not change where a call goes', () => {
+  const rows = [
+    row('service', 'orders', { name: 'orders' }), row('service', 'stock', { name: 'stock' }), ep('orders', 'POST', '/orders'), ep('stock', 'POST', '/reserve'),
+    call('orders', 1, 'orders|POST|/orders', 'http://svc:s3cret@stock/reserve'),
+    call('orders', 2, 'orders|POST|/orders', 'https://tok123@api.stripe.com./v1/charges'),
+    call('orders', 3, 'orders|POST|/orders', 'http://[::1]:9000/x'),
+  ];
+  const by = Object.fromEntries(buildModel('t', 1, DEFAULT_TAXONOMY, rows, new Map()).edges.map((e) => [e.call_key, e]));
+  assert.equal(by['orders|call|1'].to_endpoint, 'stock|POST|/reserve');
+  assert.deepEqual([by['orders|call|2'].status, by['orders|call|2'].external_name], ['external', 'api.stripe.com']);
+  assert.equal(by['orders|call|3'].status, 'unresolved');
+  assert.equal(classifyHost('api.stripe.com.', [], new Set()).kind, 'external');
+  for (const e of Object.values(by)) assert.doesNotMatch(JSON.stringify([e.target_host, e.external_name, e.resolution]), /s3cret|tok123/);
+});

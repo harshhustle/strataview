@@ -137,6 +137,7 @@ details[open] > summary .sv-chev { transform: rotate(90deg); }
 .atlas .f-svc-big    { opacity: min(clamp(0, calc((var(--z) - 0.07) / 0.05), 1), clamp(0, calc((0.6 - var(--z)) / 0.12), 1)); }
 .atlas .f-svc-name   { font-size: min(calc(13px / var(--z)), var(--fsmax)); }
 .atlas .f-svc-stats  { font-size: min(calc(10px / var(--z)), 22px); }
+.atlas .f-out-name   { font-size: min(max(calc(12px / var(--z)), 12px), var(--fsmax)); }
 .atlas .f-svc-head   { opacity: clamp(0, calc((var(--z) - 0.52) / 0.15), 1); }
 .atlas .react-flow__node.f-ep { opacity: clamp(0, calc((var(--z) - 0.52) / 0.15), 1); }
 .atlas .f-ep-detail  { opacity: clamp(0, calc((var(--z) - 1.4) / 0.5), 1); }

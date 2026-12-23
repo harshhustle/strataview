@@ -1,0 +1,1 @@
+{ "name": "cls", "dependencies": { "express": "^4", "ws": "^8", "pg": "^8", "socket.io": "^4", "jsonwebtoken": "^9" } }

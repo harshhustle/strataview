@@ -17,14 +17,19 @@ import { groupingContext, setGrouping, domainsInUse } from './grouping.ts';
 import { isSecurity } from './rules.ts';
 import { cryptoGaps } from './cbom.ts';
 import { TIERS } from '@strataview/schema';
-import { findEndpoints, endpointContext, flowOutline, dataUsage, checkout } from './nav.ts';
+import { findEndpoints, endpointContext, flowOutline, dataUsage, checkout, checkouts } from './nav.ts';
 import { tableRows } from './tables.ts';
 import { ThreatReview } from './threat-review.ts';
 import { STRIDE } from './threats.ts';
 
-const strip = (s: any): any => JSON.parse(JSON.stringify(s, (k, v) => (k === 'additionalProperties' || k === '$id' ? undefined : v)));
+/**
+ * The ingest schema as a tool input schema. Tuples become plain arrays (minItems / maxItems keep the length): the
+ * array form of `items` is rejected by the Anthropic API, and a client then drops the whole tool.
+ */
+export const strip = (s: any): any =>
+  JSON.parse(JSON.stringify(s, (k, v) => (k === 'additionalProperties' || k === 'additionalItems' || k === '$id' ? undefined : k === 'items' && Array.isArray(v) ? v[0] ?? {} : v)));
 
-const TOOLS = [
+export const TOOLS = [
   {
     name: 'strataview_get_org_schema',
     description: 'Taxonomy (trust boundaries, sensitivity tags, consumer types) and the compact service catalog. Call first to align names.',
@@ -244,7 +249,7 @@ function buildServer(org: string, store: Store, cache: ModelCache, role: Role, w
         if (!s) return text({ error: `unknown service ${a.name}` });
         const st = (o: any) => (!o || o.mechanism === 'Unknown' || o.model === 'Unknown' || o.library === 'Unknown' ? 'unknown' : o.source ?? 'parser');
         return text({
-          name: s.name, repo: s.data.repo, checkout: checkout(m, s.data.repo), coverage: s.data.coverage,
+          name: s.name, repo: s.data.repo, checkout: checkout(m, s.data.repo, s.data.path_prefix), coverage: s.data.coverage,
           stale_facts: (await store.listStale(org, s.name, 500)).length,
           crypto: (() => {
             const all = [...m.crypto.values()].filter((c) => c.service === s.name);
@@ -261,7 +266,7 @@ function buildServer(org: string, store: Store, cache: ModelCache, role: Role, w
         const rows = cryptoGaps(m, a.service).filter((g) => !a.missing || g.missing.includes(a.missing));
         return text({
           total: rows.length,
-          checkouts: Object.fromEntries([...new Set(rows.map((g) => m.services.get(g.service)?.data.repo).filter(Boolean))].map((repo) => [repo, checkout(m, repo)])),
+          checkouts: checkouts(m, rows.map((g) => g.service)),
           columns: ['key', 'missing', 'asset_type', 'primitive', 'algorithm', 'key_size', 'purpose', 'library', 'source', 'locations'],
           rows: rows.slice(0, Math.min(a.limit ?? 100, 500)).map((g) => [g.key, g.missing, g.asset_type, g.primitive, g.algorithm, g.key_size, g.purpose, g.library, g.source, g.locations]),
         });
@@ -298,7 +303,7 @@ function buildServer(org: string, store: Store, cache: ModelCache, role: Role, w
         const rows: any[] = await store.listStale(org, a.service, Math.min(a.limit ?? 100, 500));
         return text({
           total: rows.length,
-          checkouts: Object.fromEntries([...new Set(rows.map((r) => m.services.get(r.service)?.data.repo).filter(Boolean))].map((repo) => [repo, checkout(m, repo)])),
+          checkouts: checkouts(m, rows.map((r) => r.service)),
           columns: ['kind', 'key', 'pointer', 'source', 'reason', 'old_location', 'old_snippet', 'changed_in'],
           rows: rows.map((r) => [r.kind, r.key, r.pointer, r.source, r.reason, `${r.file}:${r.line_start}${r.line_end !== r.line_start ? `-${r.line_end}` : ''}`, r.snippet,
             `${String(r.base_commit).slice(0, 7)}..${String(r.head_commit).slice(0, 7)}`]),
@@ -348,7 +353,7 @@ function buildServer(org: string, store: Store, cache: ModelCache, role: Role, w
         for (const x of all) by.set(`${x.template} ${x.title}`, (by.get(`${x.template} ${x.title}`) ?? 0) + 1);
         return text({
           total: rows.length, by_template: Object.fromEntries(by),
-          checkouts: Object.fromEntries([...new Set(shown.map((x) => m.services.get(x.service)?.data.repo).filter(Boolean))].map((repo) => [repo, checkout(m, repo)])),
+          checkouts: checkouts(m, shown.map((x) => x.service)),
           columns: ['id', 'title', 'target_kind', 'target_key', 'reason', 'needs', 'locations'],
           rows: shown.map((x) => [x.id, x.title, x.target.kind, x.target.key, x.reason, x.needs, (x.citations.length ? x.citations : x.at).map(place)]),
         });

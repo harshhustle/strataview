@@ -1,0 +1,1 @@
+{ "name": "nick", "dependencies": { "express": "^4", "socket.io": "^4", "pg": "^8", "jsonwebtoken": "^9" } }

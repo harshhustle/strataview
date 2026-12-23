@@ -95,6 +95,8 @@ export const Coverage = Open({
   expected_endpoints: Type.Optional(Type.Integer()),
   extracted_endpoints: Type.Optional(Type.Integer()),
   estimated: OptBool,
+  /** "unknown": part of the service's code was not understood, so the counts are a lower bound even when they match. */
+  status: OptStr,
   notes: OptStr,
 });
 
@@ -132,6 +134,9 @@ export const Service = Open({
   rate_limiting: Type.Optional(ServiceControl), // incoming requests per caller
   audit_logging: Type.Optional(ServiceControl), // who changed what
   coverage: Type.Optional(Coverage),
+  detected_by: OptStr, // why the scanner took this folder for a service, e.g. "package.json depends on express"
+  renamed_from: OptStr, // name before a generic folder name was replaced, a declaration or a prefix applied
+  path_prefix: OptStr, // scan root of the push that owns the service, inside the git repo (null = the repo root)
   citations: Cites,
 });
 export type Service = Static<typeof Service>;
@@ -139,9 +144,16 @@ export type Service = Static<typeof Service>;
 export const Endpoint = Open({
   key: Str,
   service: Str,
-  protocol: Type.Optional(Str), // REST | gRPC | GraphQL | Kafka_Consumer | RabbitMQ_Consumer | SQS_Consumer | Webhook
-  method: Str, // GET | POST | ... | N/A
-  path: Str, // normalized with {param} placeholders, or topic/queue name
+  protocol: Type.Optional(Str), // REST | gRPC | GraphQL | WebSocket | Kafka_Consumer | RabbitMQ_Consumer | SQS_Consumer | Webhook
+  method: Str, // GET | POST | ... | WS | N/A
+  /**
+   * Normalized with {param} placeholders, or topic/queue name. "/x/**" takes everything below /x. WebSocket: the
+   * connection path, then the event after a space ("/chat chat:send"); a second server on the same path is told apart
+   * by its port or name ("/ (port 8082)").
+   */
+  path: Str,
+  any_path: OptBool, // WebSocket: the server sets no path, so it accepts connections on any
+  handshake: OptBool, // WebSocket: the connection itself, not one of its messages
   visibility: OptStr, // Public_Internet | Partner_External | BFF_Only | Internal_Mesh | Admin_Internal (derived when absent)
   handler: Type.Optional(Open({ file: OptStr, symbol: OptStr })),
   authn: Type.Optional(AuthN),
@@ -167,13 +179,15 @@ export const OutboundCall = Open({
   service: Str,
   source_endpoint: OptStr, // endpoint key whose handler makes this call (null = background job)
   step_order: Type.Optional(Type.Integer()),
-  protocol: Str, // REST | gRPC | GraphQL | Kafka_Produce | RabbitMQ_Publish | SQS_Publish | Webhook_Outbound
+  protocol: Str, // REST | gRPC | GraphQL | WebSocket | SSE | WebSocket_Publish (push to connected clients) | Kafka_Produce | RabbitMQ_Publish | SQS_Publish | Webhook_Outbound
   method: OptStr,
   url_template: OptStr, // e.g. "http://${env:PAYMENT_HOST}/api/v1/pay/{id}"
   host: Type.Optional(HostRef),
   path: OptStr,
   topic: OptStr,
   is_async: OptBool,
+  listens: Type.Optional(Type.Union([Type.Array(Str), Type.Null()])), // WebSocket: events the client handles on this connection
+  runs_on: OptStr, // "server": code of a browser app that runs on its server (Next.js)
   auth: Type.Optional(
     Open({
       mechanism: OptStr,
@@ -235,6 +249,7 @@ export const RoutingFact = Open({
   scope: OptStr, // service the fact belongs to (env var scope), or null for global
   name: Str, // env var name, hostname, route pattern
   value: OptStr, // env var value, target hostname/service
+  unattached: OptBool, // belongs to no service of the scan: the cited file is in none, or the compose container is none
   citations: Cites,
 });
 export type RoutingFact = Static<typeof RoutingFact>;
@@ -310,6 +325,10 @@ export const IngestBundle = Open({
     default_branch: OptStr, // the remote's default branch (origin/HEAD)
     dirty: OptBool, // working tree had uncommitted changes when scanned
     path_prefix: OptStr, // scan root inside the git repo; git path = path_prefix + "/" + citation file_path
+    /** Incremental scans: names of all services in the scan folder, to notice names the map does not have. */
+    service_names: Type.Optional(Type.Union([Type.Array(Str), Type.Null()])),
+    /** What the scan could not read: code no language pack handles, files outside every service, facts without an owner. */
+    scan_report: Type.Optional(Type.Union([Open({ lines: Type.Optional(Type.Array(Str)) }), Type.Null()])),
   }),
   /** full: entities of the listed services missing from the bundle are marked removed. partial: merge only. */
   mode: Type.Optional(Type.Union([Type.Literal('full'), Type.Literal('partial')])),

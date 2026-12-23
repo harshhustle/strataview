@@ -1,0 +1,1 @@
+{ "name": "redis-chat", "version": "1.0.0", "dependencies": { "express": "^4.19.0", "redis": "^4.6.0", "ws": "^8.17.0" } }

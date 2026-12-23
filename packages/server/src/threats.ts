@@ -15,8 +15,8 @@
  * (https://github.com/Threagile/threagile, MIT) that covers the same threat; no text or code was copied from it.
  */
 import type { Model, Ep, Svc } from './model.ts';
-import { highestSensitivity, isTriggered, sensitiveFields } from './model.ts';
-import type { Edge } from './linker.ts';
+import { highestSensitivity, isTriggered, sensitiveFields, viaApp } from './model.ts';
+import { clientApp, isSocket, isSocketPush, type Edge } from './linker.ts';
 import type { Finding } from './rules.ts';
 import { buildFlow } from './flows.ts';
 import { assess } from './pqc.ts';
@@ -84,6 +84,8 @@ function controlOf(c: any): { state: 'all' | 'some' | 'none' | 'unknown'; what: 
   const what = c?.library ? nice(c.library) : 'a control';
   return { state: c?.detected === true ? (c.coverage === 'all' ? 'all' : 'some') : c?.detected === false ? 'none' : 'unknown', what, citations: c?.citations ?? [] };
 }
+/** What an outside caller goes through first: a gateway or the app that makes the call; null when nothing in the map. */
+const frontOf = (ep: Ep): string | null => viaRoute(ep)?.[1] ?? viaApp(ep);
 const viaRoute = (ep: Ep) => /^via (\S+) route (.+)$/.exec(ep.exposure ?? '');
 
 /** Transport security of a call: its TLS flag, overruled by a TLS weakness (R19) bound to the same call. */
@@ -156,18 +158,20 @@ export const CATALOGUE: Template[] = [
     cwe: ['CWE-20'], capec: 'CAPEC-153', rules: ['R04'], threagile: null,
     check: (_m, { ep }) => {
       const d = ep.data;
-      if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(d.method) || !(d.request_schema ?? []).some((f: any) => (f.location ?? 'body') === 'body')) return null;
+      const socket = isSocket(d.protocol);
+      if (!(socket || ['POST', 'PUT', 'PATCH', 'DELETE'].includes(d.method)) || !(d.request_schema ?? []).some((f: any) => (f.location ?? 'body') === (socket ? 'message' : 'body'))) return null;
       const v = d.input_validation;
-      if (unknown(v?.library)) return { status: 'unknown', reason: 'Whether the body is validated is not known', needs: 'input_validation.library on the endpoint' };
-      if (v.library === 'None') return { status: 'open', reason: 'The request body is not validated', citations: [...(v.citations ?? []), ...(d.citations ?? [])] };
-      return { status: 'mitigated', reason: `The request is validated with ${nice(v.library)}${v.constraints_summary ? ` (${v.constraints_summary})` : ''}`, citations: v.citations };
+      if (unknown(v?.library)) return { status: 'unknown', reason: `Whether the ${socket ? 'message' : 'body'} is validated is not known`, needs: 'input_validation.library on the endpoint' };
+      if (v.library === 'None') return { status: 'open', reason: `The ${socket ? 'socket message' : 'request body'} is not validated`, citations: [...(v.citations ?? []), ...(d.citations ?? [])] };
+      return { status: 'mitigated', reason: `The ${socket ? 'message' : 'request'} is validated with ${nice(v.library)}${v.constraints_summary ? ` (${v.constraints_summary})` : ''}`, citations: v.citations };
     },
   }),
   def({
     id: 'TM-T-02', stride: 'Tampering', target: 'edge', title: 'Traffic changed on the way across a trust boundary',
     threat: 'Someone on the network path alters requests or responses.', mitigation: 'Use TLS or mTLS on the connection.',
     cwe: ['CWE-319'], capec: 'CAPEC-94', rules: ['R06', 'R19'], threagile: 'unencrypted-communication',
-    check: (m, { edge: e }) => (e.crosses_trust_boundary || e.status === 'external' ? transport(m, e) : null),
+    // A push uses the connection its client opened; that connection is assessed on the client's edge.
+    check: (m, { edge: e }) => (isSocketPush(e.protocol) ? null : e.crosses_trust_boundary || e.status === 'external' ? transport(m, e) : null),
   }),
   def({
     id: 'TM-R-01', stride: 'Repudiation', target: 'service', title: 'No record of who changed sensitive data',
@@ -198,7 +202,7 @@ export const CATALOGUE: Template[] = [
     id: 'TM-I-02', stride: 'Information disclosure', target: 'edge', title: 'Sensitive data read in transit',
     threat: 'Someone on the network path reads the data this call carries.', mitigation: 'Use TLS or mTLS on the connection.',
     cwe: ['CWE-319'], capec: 'CAPEC-157', rules: ['R06', 'R19'], threagile: 'unencrypted-communication',
-    check: (m, { edge: e }) => (SENSITIVE.includes(e.highest_sensitivity ?? '') ? transport(m, e) : null),
+    check: (m, { edge: e }) => (!isSocketPush(e.protocol) && SENSITIVE.includes(e.highest_sensitivity ?? '') ? transport(m, e) : null),
   }),
   def({
     id: 'TM-I-03', stride: 'Information disclosure', target: 'edge', title: 'Sensitive data published to a less trusted consumer',
@@ -283,7 +287,8 @@ export const CATALOGUE: Template[] = [
     cwe: ['CWE-862'], capec: 'CAPEC-122', rules: ['R02'], threagile: null,
     check: (_m, { ep }) => {
       const mech = ep.data.authn?.mechanism;
-      if (isTriggered(ep.data.protocol) || mech === 'None') return null; // no login at all is TM-S-01
+      // No login at all is TM-S-01. Opening a socket is not a function to authorize; its messages are.
+      if (isTriggered(ep.data.protocol) || mech === 'None' || ep.data.handshake) return null;
       const z = ep.data.authz;
       if (unknown(z?.model)) return { status: 'unknown', reason: 'What callers are allowed to do is not known', needs: 'authz.model on the endpoint' };
       if (z.model === 'None' || z.model === 'Authenticated_Only') return { status: 'open', reason: z.model === 'None' ? 'No authorization check' : 'Any signed-in caller is allowed', citations: [...(z.citations ?? []), ...(ep.data.citations ?? [])] };
@@ -525,12 +530,12 @@ class Builder {
   edge(e: Edge, inScopeTarget: boolean): string {
     const from = this.process(e.from_service, false);
     const to = e.to_service ? this.process(e.to_service, inScopeTarget)
-      : e.status === 'external' ? this.external(`third-party|${e.external_name}`, String(e.external_name), 'third party')
+      : e.status === 'external' ? this.external(`third-party|${e.external_name}`, String(e.external_name), isSocketPush(e.protocol) ? 'connected clients' : 'third party')
       : e.status === 'unmapped' ? this.external(`unmapped|${e.target_host}`, String(e.target_host), 'not in the map')
       : this.external(`unresolved|${e.from_service}`, 'Unresolved target', 'target not known');
     if (e.status === 'unmapped') this.gaps.add(`${e.target_host} is called but not in the map, so its own controls are not assessed`);
     if (e.status === 'unresolved') this.gaps.add(`${e.from_service}: a call could not be linked to a target (${e.resolution.at(-1)})`);
-    if (e.status === 'service_only') this.gaps.add(`${edgeLabel(e)}: no endpoint of ${e.to_service} matches this call`);
+    if (e.status === 'service_only' && !isSocketPush(e.protocol)) this.gaps.add(`${edgeLabel(e)}: no endpoint of ${e.to_service} matches this call`);
     return this.flow(from, to, { label: e.is_async ? 'async' : e.protocol, tls: e.tls, data: SENSITIVE.includes(e.highest_sensitivity ?? '') ? [e.highest_sensitivity!] : [], edge: e.key });
   }
   target(t: Target, element: string, label: string) { this.targets.set(`${t.kind}|${t.key}`, { t, element, label }); }
@@ -666,11 +671,14 @@ export function serviceThreats(m: Model, name: string): ThreatModel | null {
     if (!isPublic(ep)) continue;
     const caller = ep.visibility === 'Partner_External' ? 'Partner' : 'Internet user';
     const who = b.external(`origin|${caller}`, caller);
-    const gw = /^via (\S+) route /.exec(ep.exposure ?? '')?.[1];
+    const gw = viaRoute(ep)?.[1];
+    // The app's calls are drawn with the other edges; the user sits in front of the app.
+    const app = viaApp(ep);
     const tags = [highestSensitivity(ep.data.request_schema), highestSensitivity(ep.data.response_schema)].filter((t): t is string => SENSITIVE.includes(t ?? ''));
     if (gw && gw !== name) { const g = b.process(gw, false); b.flow(who, g, { label: '', tls: null, data: tags }); b.flow(g, self, { label: 'route', tls: null, data: tags }); }
-    else b.flow(who, self, { label: '', tls: null, data: tags });
+    else b.flow(who, app ? b.process(app, false) : self, { label: '', tls: null, data: tags });
   }
+  if (clientApp(svc)) b.flow(b.external('origin|Internet user', 'Internet user'), self, { label: '', tls: null, data: [] });
   for (const e of m.edges) if (e.from_service === name || e.to_service === name) b.target({ kind: 'edge', key: e.key, edge: e }, b.edge(e, false), edgeLabel(e));
   for (const ds of m.datastores.values()) {
     const mine = (ds.access ?? []).filter((a: any) => m.endpoints.get(a.endpoint)?.service === name);
@@ -701,7 +709,7 @@ export function estateThreats(m: Model): ThreatModel {
     b.endpointTargets(ep.key);
     if (!isPublic(ep)) continue;
     const caller = ep.visibility === 'Partner_External' ? 'Partner' : 'Internet user';
-    b.flow(b.external(`origin|${caller}`, caller), b.process(viaRoute(ep)?.[1] ?? ep.service, true), { label: '', tls: null, data: [] });
+    b.flow(b.external(`origin|${caller}`, caller), b.process(frontOf(ep) ?? ep.service, true), { label: '', tls: null, data: [] });
   }
   for (const e of m.edges) b.target({ kind: 'edge', key: e.key, edge: e }, b.edge(e, true), edgeLabel(e));
   for (const f of m.facts) if (f.kind === 'gateway_route' && m.services.has(f.scope)) {

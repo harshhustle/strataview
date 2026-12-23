@@ -1,0 +1,11 @@
+const express = require('express');
+const pg = require('pg');
+const db = new pg.Pool();
+const app = express();
+app.put('/api/users/:id/reset-password', async (req, res) => res.json(await db.query('UPDATE users SET password=$1 WHERE id=$2', [req.body.password, req.params.id])));
+app.post('/api/devices/register', async (req, res) => res.json(await db.query('INSERT INTO devices (serial) VALUES ($1)', [req.body.serial])));
+app.post('/api/auth/register', async (req, res) => res.json(await db.query('INSERT INTO users (email) VALUES ($1)', [req.body.email])));
+app.post('/api/register', async (req, res) => res.json(await db.query('INSERT INTO users (email) VALUES ($1)', [req.body.email])));
+app.post('/api/login', async (req, res) => res.json(await db.query('SELECT * FROM users WHERE email=$1', [req.body.email])));
+app.post('/api/reset-password', async (req, res) => res.json(await db.query('UPDATE users SET password=$1', [req.body.password])));
+app.listen(3000);

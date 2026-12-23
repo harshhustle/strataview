@@ -6,6 +6,10 @@
  *   Services  cards inside a domain
  *   Endpoints rows inside a service, then their controls and fields
  *
+ * After Data comes "Outside the map": where calls go when they leave the services we have (a service not uploaded, a
+ * third party, an unknown target). It is laid out as one more tier with a group per kind, so its lines bundle, route
+ * and fade like all others, but it is drawn as gaps (gray, dashed) and never counted as services.
+ *
  * Links never fan out all at once. Between domains, calls are bundled into one line per domain pair and routed
  * orthogonally by ELK. Inside a domain, service-to-service lines are routed by that domain's layout. Lines between
  * services in different domains, and between endpoints, are drawn only for the service or endpoint you hover or
@@ -17,13 +21,13 @@
 import { homecomingView, landHome, openFlowFromMap } from './transition.ts';
 
 /** Last laid-out map, reused when the atlas has not changed (coming back from a flow redraws at once). */
-let atlasCache: { org: string; text: string; L: Layout } | null = null;
+let atlasCache: { org: string; text: string; outside: boolean; L: Layout } | null = null;
 import { createContext, memo, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { ReactFlow, ReactFlowProvider, Background, Controls, MiniMap, Handle, Position, BaseEdge, MarkerType, useReactFlow, useViewportStore, type Node, type Edge, type Viewport, type EdgeProps } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
 import ELK from 'elkjs/lib/elk.bundled.js';
 import { api, go, href, useApi } from './api.ts';
-import { cx, tone } from './ui.tsx';
+import { Cite, cx, tone } from './ui.tsx';
 
 const elk = new ELK();
 const SW = 340; // service card width (world units)
@@ -32,6 +36,8 @@ const ROW = 46;
 const PAD = 12;
 const STW = 300; // store width
 const STH = 54;
+const OUT = '__outside'; // tier id of the placeholders; not a name a person can give a tier by accident
+const OUT_LABEL = 'Outside the map';
 
 const svcHeight = (s: any) => Math.max(150, HEAD + s.endpoint_rows.length * ROW + PAD);
 const lodOf = (z: number) => (z < 0.12 ? 0 : z < 0.52 ? 1 : z < 1.4 ? 2 : 3);
@@ -42,6 +48,21 @@ const KIND: Record<string, { stroke: string; dash?: string; label: string }> = {
   route: { stroke: '#0284c7', dash: '2 6', label: 'ingress routes' },
   db: { stroke: '#c026d3', dash: '6 4', label: 'data access' },
 };
+/** Lines that leave the map share one quiet style: they show where our knowledge ends, not a kind of traffic. */
+const LEAVES = { stroke: '#71717a', dash: '4 4', label: 'leaves the map' };
+/** Placeholder kinds, in reading order. `card` tells them apart: dashed = should be in the map, solid = a real third party, dotted = unknown. */
+const OUTSIDE: Record<string, { group: string; one: string; many: string; tag: string; card: string; hint: string }> = {
+  unmapped: { group: 'Not in map', one: 'host', many: 'hosts', tag: 'not in map', card: 'border-2 border-dashed border-zinc-400 bg-white', hint: 'An internal service that was not uploaded. Upload it to trace these calls further.' },
+  external: { group: 'Third parties', one: 'host', many: 'hosts', tag: 'third party', card: 'border border-solid border-zinc-300 bg-zinc-100', hint: 'A service on a public domain, run by someone else.' },
+  topic: { group: 'Topics', one: 'topic', many: 'topics', tag: 'topic, no consumer in map', card: 'border-2 border-dashed border-violet-300 bg-white', hint: 'Nothing in the map consumes this topic. Its consumer is probably a service that was not uploaded.' },
+  clients: { group: 'Connected clients', one: 'group', many: 'groups', tag: 'connected clients', card: 'border border-solid border-violet-200 bg-zinc-50', hint: 'Messages pushed to WebSocket clients. No app in the map listens for them.' },
+  unknown: { group: 'Unknown targets', one: 'caller', many: 'callers', tag: 'unknown target', card: 'border-2 border-dotted border-zinc-400 bg-zinc-50', hint: 'The target could not be worked out from the code. The reason is under each call.' },
+};
+const outsideTitle = (t: any) => (t.folded ? `${t.name} (${OUTSIDE[t.kind].group.toLowerCase()})` : t.kind === 'unknown' ? `Unknown target of ${t.name}` : t.kind === 'clients' ? `Clients of ${t.name}` : t.name);
+const outsideName = (l: any) => (l.target_kind === 'unknown' ? 'unknown target' : l.target_kind === 'clients' ? 'connected clients' : l.rest?.hosts ? `${l.to_name} (${OUTSIDE[l.target_kind].group.toLowerCase()})` : l.to_name);
+/** Calls a set of links stands for: a placeholder link can stand for several. */
+const callCount = (ls: any[]) => ls.reduce((n, l) => n + (l.calls ?? 1), 0);
+const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 const SENSITIVE = new Set(['PII', 'PCI', 'Secret', 'PHI']);
 const SEV_RING: Record<string, string> = { critical: 'border-red-500', high: 'border-orange-400', none: 'border-zinc-300' };
 /** Domain identity colours: even lightness and chroma, hues spread round the wheel. Red, orange and amber are left
@@ -95,6 +116,9 @@ const BandNode = memo(({ data }: { data: any }) => (
 /** What the map colours by: every finding, or cryptography only. Kept while you visit other pages. */
 type Lens = 'all' | 'crypto';
 let lastLens: Lens = 'all';
+/** Whether the "Outside the map" column is drawn. Kept the same way. */
+let lastOutside = true;
+const NO_OUTSIDE = { targets: [], links: [] };
 const LensMode = createContext<Lens>('all');
 /** Crypto lens: colour, word and swatch for a service's worst open crypto finding. */
 const CRYPTO_LENS: Record<string, { ring: string; text: string; swatch: string; label: string }> = {
@@ -126,7 +150,7 @@ const DomainNode = memo(({ data }: { data: any }) => {
       <div className="f-dom-fill pointer-events-none absolute inset-0 rounded-[28px]" />
       {/* collapsed (opening depth not reached yet): a summary instead of the cards */}
       <div className="f-dom-sum pointer-events-none absolute inset-0 flex-col items-center justify-center text-center font-semibold text-zinc-900">
-        <div>{data.count} {data.data ? (data.count === 1 ? "store" : "stores") : data.count === 1 ? "service" : "services"}</div>
+        <div>{data.count} {data.outside ? data.unit : data.data ? (data.count === 1 ? "store" : "stores") : data.count === 1 ? "service" : "services"}</div>
         <div className="text-[0.7em] font-normal text-zinc-700">zoom in to open</div>
       </div>
       {/* opening-depth stepper (grouping mode): constant on-screen size, top-right of the group */}
@@ -227,7 +251,21 @@ const StoreNode = memo(({ data }: { data: any }) => {
   );
 });
 
-const nodeTypes = { band: BandNode, domain: DomainNode, svc: ServiceNode, ep: EndpointNode, store: StoreNode };
+/** A place calls go that the map does not hold. The name comes from scanned code: rendered as text only. */
+const OutsideNode = memo(({ data }: { data: any }) => {
+  const t = data.t;
+  const k = OUTSIDE[t.kind];
+  const title = outsideTitle(t);
+  return (
+    <div className={cx('flex h-full w-full cursor-pointer flex-col justify-center rounded-lg px-2.5 text-zinc-600', k.card)} title={`${title}: ${k.hint}`}>
+      <Handles />
+      <div className="f-out-name truncate font-semibold leading-tight" style={{ ['--fsmax' as any]: `${Math.max(12, Math.min(22, (STW - 24) / (title.length * 0.6)))}px` }}>{title}</div>
+      <div className="truncate text-[10px] text-zinc-500">{k.tag} · {plural(t.calls, 'call')}{t.kind === 'unknown' || t.kind === 'clients' ? '' : ` from ${plural(t.services, 'service')}`}</div>
+    </div>
+  );
+});
+
+const nodeTypes = { band: BandNode, domain: DomainNode, svc: ServiceNode, ep: EndpointNode, store: StoreNode, out: OutsideNode };
 
 // ------------------------------------------------------------------ edges
 
@@ -290,15 +328,16 @@ const sectionPoints = (e: any, dx: number, dy: number) => {
 function bundleStyle(links: any[], base: number) {
   const kinds = new Set(links.map((l) => l.kind));
   const kind = kinds.size === 1 ? [...kinds][0] : kinds.has('call') ? 'call' : [...kinds][0];
-  const k = KIND[kind];
+  const k = links.every((l) => l.target_kind) ? LEAVES : KIND[kind];
+  const total = callCount(links);
   const sens = links.some((l) => SENSITIVE.has(l.sensitivity));
   const b0 = kind === 'route' ? base * 0.6 : base; // ingress is context, calls are the story
-  const w = b0 + Math.log2(links.length + 1) * b0 * 0.6;
+  const w = b0 + Math.log2(total + 1) * b0 * 0.6;
   return {
     style: { stroke: k.stroke, strokeWidth: w, strokeDasharray: k.dash },
     markerEnd: { type: MarkerType.ArrowClosed, color: k.stroke, width: 14, height: 14, markerUnits: 'userSpaceOnUse' } as any,
-    text: `${links.length}${sens ? ' · PII' : ''}`,
-    tip: `${links.length} ${links.length === 1 ? 'connection' : 'connections'}${[...kinds].map((x) => ` · ${KIND[x].label}`).join('')}${sens ? ' · carries PII' : ''} (click for details)`,
+    text: `${total}${sens ? ' · PII' : ''}`,
+    tip: `${plural(total, 'connection')}${[...kinds].map((x) => ` · ${KIND[x].label}`).join('')}${k === LEAVES ? ' · leaves the map' : ''}${sens ? ' · carries PII' : ''} (click for details)`,
   };
 }
 
@@ -307,19 +346,21 @@ function bundleStyle(links: any[], base: number) {
 type Box = { x: number; y: number; w: number; h: number };
 type Layout = { nodes: Node[]; edges: Edge[]; abs: Map<string, Box> };
 
-async function layoutAtlas(a: any, org: string): Promise<Layout> {
+async function layoutAtlas(a: any, org: string, withOutside: boolean): Promise<Layout> {
   const services: any[] = a.services;
-  const tiers: string[] = a.tiers;
+  const targets: any[] = withOutside ? a.outside?.targets ?? [] : [];
+  const tiers: string[] = [...a.tiers, OUT];
   const domOf = new Map<string, string>(); // service name or `store:key` -> domain id
-  const domains = new Map<string, { id: string; tier: string; label: string; svcs: any[]; stores: any[] }>();
+  const domains = new Map<string, { id: string; tier: string; label: string; svcs: any[]; stores: any[]; outs: any[] }>();
   const dom = (tier: string, label: string) => {
     const id = `d:${tier}:${label}`;
-    if (!domains.has(id)) domains.set(id, { id, tier, label, svcs: [], stores: [] });
+    if (!domains.has(id)) domains.set(id, { id, tier, label, svcs: [], stores: [], outs: [] });
     return domains.get(id)!;
   };
   for (const s of services) { const d = dom(s.tier, s.domain_cluster); d.svcs.push(s); domOf.set(s.name, d.id); }
   for (const st of a.stores) { const d = dom('Data', st.domain); d.stores.push(st); domOf.set(`store:${st.key}`, d.id); }
-  const links: any[] = a.links.filter((l: any) => domOf.has(l.from) && domOf.has(l.to));
+  for (const t of targets) { const d = dom(OUT, t.kind); d.outs.push(t); domOf.set(t.id, d.id); }
+  const links: any[] = [...a.links, ...(targets.length ? a.outside.links : [])].filter((l: any) => domOf.has(l.from) && domOf.has(l.to));
   const bucket = (m: Map<string, any[]>, k: string, v: any) => (m.get(k) ?? m.set(k, []).get(k)!).push(v);
 
   // Pass 1: each domain on its own. Services left-to-right by the calls between them (orthogonal routes);
@@ -334,10 +375,11 @@ async function layoutAtlas(a: any, org: string): Promise<Layout> {
         id: d.id,
         layoutOptions: pairs.length
           ? { 'elk.algorithm': 'layered', 'elk.direction': 'RIGHT', 'elk.edgeRouting': 'ORTHOGONAL', 'elk.padding': '[top=40,left=40,bottom=40,right=40]', 'elk.spacing.nodeNode': '50', 'elk.layered.spacing.nodeNodeBetweenLayers': '110', 'elk.spacing.edgeNode': '30', 'elk.spacing.edgeEdge': '16' }
-          : { 'elk.algorithm': 'rectpacking', 'elk.aspectRatio': d.stores.length ? '0.5' : '1.3', 'elk.padding': '[top=40,left=40,bottom=40,right=40]', 'elk.spacing.nodeNode': d.stores.length ? '20' : '50' },
+          : { 'elk.algorithm': 'rectpacking', 'elk.aspectRatio': d.stores.length ? '0.5' : '1.3', 'elk.padding': '[top=40,left=40,bottom=40,right=40]', 'elk.spacing.nodeNode': d.svcs.length ? '50' : '20' },
         children: [
           ...d.svcs.map((s) => ({ id: s.name, width: SW, height: svcHeight(s) })),
           ...d.stores.map((s) => ({ id: `store:${s.key}`, width: STW, height: STH })),
+          ...d.outs.map((t) => ({ id: t.id, width: STW, height: STH })),
         ],
         edges: pairs.map((k, i) => ({ id: `${d.id}#${i}`, sources: [k.split('>')[0]], targets: [k.split('>')[1]] })),
       });
@@ -352,7 +394,7 @@ async function layoutAtlas(a: any, org: string): Promise<Layout> {
   // A tier with one or two domains would be a sliver at far zoom; give it room for its label.
   const perTier = new Map<string, number>();
   for (const d of domains.values()) perTier.set(d.tier, (perTier.get(d.tier) ?? 0) + 1);
-  const minW = (d: { tier: string }) => ((perTier.get(d.tier) ?? 0) <= 2 ? 1800 : 0);
+  const minW = (d: { tier: string }) => (d.tier === OUT ? 1100 : (perTier.get(d.tier) ?? 0) <= 2 ? 1800 : 0);
   const root = await elk.layout({
     id: 'root',
     layoutOptions: {
@@ -385,8 +427,8 @@ async function layoutAtlas(a: any, org: string): Promise<Layout> {
     if (!nd.length) continue;
     const ps = nd.map((d) => domPos.get(d.id)!);
     const x = Math.min(...ps.map((p) => p.x)) - 110, w = Math.max(...ps.map((p) => p.x + p.w)) + 110 - x;
-    const sub = t === 'Data' ? `${nd.reduce((n, d) => n + d.stores.length, 0)} stores` : `${nd.reduce((n, d) => n + d.svcs.length, 0)} services · ${nd.length} domains`;
-    nodes.push({ id: `t:${t}`, type: 'band', position: { x, y: minY }, style: { width: w, height: maxY - minY }, data: { label: t, sub, w }, zIndex: -20 });
+    const sub = t === OUT ? `${plural(targets.reduce((n, x) => n + (x.folded ?? 1), 0), 'target')}, not services` : t === 'Data' ? `${nd.reduce((n, d) => n + d.stores.length, 0)} stores` : `${nd.reduce((n, d) => n + d.svcs.length, 0)} services · ${nd.length} domains`;
+    nodes.push({ id: `t:${t}`, type: 'band', position: { x, y: minY }, style: { width: w, height: maxY - minY }, data: { label: t === OUT ? OUT_LABEL : t, sub, w }, zIndex: -20 });
     abs.set(`t:${t}`, { x, y: minY, w, h: maxY - minY });
   }
 
@@ -395,7 +437,7 @@ async function layoutAtlas(a: any, org: string): Promise<Layout> {
   // free one. One name keeps one hue across tiers, and "Order data" takes Order's hue.
   const hueOf = new Map<string, string>();
   const near = (a: Box, b: Box, m = 500) => a.x - m < b.x + b.w && b.x - m < a.x + a.w && a.y - m < b.y + b.h && b.y - m < a.y + a.h;
-  const apps = [...domains.values()].filter((d) => d.tier !== 'Data');
+  const apps = [...domains.values()].filter((d) => d.tier !== 'Data' && d.tier !== OUT);
   const boxesOf = new Map<string, Box[]>();
   for (const d of apps) (boxesOf.get(d.label) ?? boxesOf.set(d.label, []).get(d.label)!).push(domPos.get(d.id)!);
   const hash = (t: string) => [...t].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 7);
@@ -416,17 +458,19 @@ async function layoutAtlas(a: any, org: string): Promise<Layout> {
     }
     labelHue.set(label, pick);
   }
-  for (const d of domains.values()) hueOf.set(d.id, labelHue.get(d.label) ?? 'oklch(0.6 0.015 255)');
+  for (const d of domains.values()) hueOf.set(d.id, (d.tier === OUT ? null : labelHue.get(d.label)) ?? 'oklch(0.6 0.015 255)');
 
+  const nameOf = (d: { tier: string; label: string }) => (d.tier === OUT ? OUTSIDE[d.label].group : d.tier === 'Data' ? `${d.label} data` : d.label);
   const depthOf = (label: string) => Math.min(4, Math.max(1, Number(a.domain_depth?.[label] ?? 1)));
   for (const d of domains.values()) {
     const p = domPos.get(d.id)!;
     abs.set(d.id, p);
     const crit = d.svcs.reduce((n, s) => n + s.findings.critical, 0);
     const cryptoBad = d.svcs.reduce((n, s) => n + (s.crypto?.critical ?? 0) + (s.crypto?.high ?? 0), 0);
-    const depth = depthOf(d.label);
+    const out = d.tier === OUT ? OUTSIDE[d.label] : null;
+    const depth = out ? 1 : depthOf(d.label);
     const dz = depth > 1 ? `f-dz-${depth}` : '';
-    nodes.push({ id: d.id, type: 'domain', className: depth > 1 ? `f-dzd-${depth}` : undefined, position: { x: p.x, y: p.y }, style: { width: p.w, height: p.h }, data: { label: d.tier === 'Data' ? `${d.label} data` : d.label, domain: d.label, depth, count: d.tier === 'Data' ? d.stores.length : d.svcs.length, crit, cryptoBad, data: d.tier === 'Data', color: hueOf.get(d.id) }, zIndex: -10 });
+    nodes.push({ id: d.id, type: 'domain', className: depth > 1 ? `f-dzd-${depth}` : undefined, position: { x: p.x, y: p.y }, style: { width: p.w, height: p.h }, data: { label: nameOf(d), domain: d.label, depth, count: out ? d.outs.length : d.tier === 'Data' ? d.stores.length : d.svcs.length, unit: out && (d.outs.length === 1 ? out.one : out.many), outside: !!out, crit, cryptoBad, data: d.tier === 'Data' || !!out, color: hueOf.get(d.id) }, zIndex: -10 });
     const { res, pairs } = inner.get(d.id)!;
     const dx = (p.w - res.width) / 2; // centered when the block was widened
     for (const c of res.children ?? []) {
@@ -434,6 +478,11 @@ async function layoutAtlas(a: any, org: string): Promise<Layout> {
       abs.set(c.id, { x, y, w: c.width, h: c.height });
       if (c.id.startsWith('store:')) {
         nodes.push({ id: c.id, type: 'store', className: dz || undefined, position: { x, y }, style: { width: c.width, height: c.height }, data: { d: d.stores.find((s) => `store:${s.key}` === c.id) }, zIndex: 1 });
+        continue;
+      }
+      const t = out && d.outs.find((o) => o.id === c.id);
+      if (t) {
+        nodes.push({ id: c.id, type: 'out', position: { x, y }, style: { width: c.width, height: c.height }, data: { t }, zIndex: 1 });
         continue;
       }
       const s = d.svcs.find((x2) => x2.name === c.id);
@@ -464,13 +513,15 @@ async function layoutAtlas(a: any, org: string): Promise<Layout> {
     const ls = domPair.get(k)!;
     const b = bundleStyle(ls, 1.8);
     const [fa, fb] = k.split('>');
-    const name = (id: string) => (id.startsWith('d:Data:') ? `${domains.get(id)!.label} data` : domains.get(id)!.label);
+    const name = (id: string) => nameOf(domains.get(id)!);
     edges.push({ id: `dd:${k}`, type: 'routed', source: fa, target: fb, className: 'f-dom-edge', zIndex: -15, style: b.style, data: { points: pts, text: '', tip: `${name(fa)} → ${name(fb)}: ${b.tip}`, links: ls, title: `${name(fa)} → ${name(fb)}` } });
   });
   return { nodes, edges, abs };
 }
 
 // ------------------------------------------------------------------ page
+
+const HOVERS = new Set(['svc', 'ep', 'out']);
 
 export function MapPage({ org, focus }: { org: string; focus?: string | null }) {
   return (
@@ -482,7 +533,9 @@ export function MapPage({ org, focus }: { org: string; focus?: string | null }) 
 
 function AtlasCanvas({ org, focus }: { org: string; focus?: string | null }) {
   const a = useApi(`/orgs/${encodeURIComponent(org)}/atlas`);
-  const [L, setL] = useState<Layout | null>(() => (atlasCache?.org === org ? atlasCache.L : null));
+  const [showOut, setShowOut] = useState(lastOutside);
+  const outside: { targets: any[]; links: any[] } = a.data?.outside ?? NO_OUTSIDE;
+  const [L, setL] = useState<Layout | null>(() => (atlasCache?.org === org && atlasCache.outside === lastOutside ? atlasCache.L : null));
   // Back from a flow: draw at the view you left, hidden, while the flow's cards glide home; then fade in.
   const homeView = useMemo(() => homecomingView(org), [org]);
   const [homing, setHoming] = useState(!!homeView);
@@ -505,6 +558,7 @@ function AtlasCanvas({ org, focus }: { org: string; focus?: string | null }) {
   const press = useRef<{ timer: number; x: number; y: number; svc: string } | null>(null);
   const keepView = useRef<string | null>(null);
   const swallowClick = useRef(false);
+  const anchor = useRef<{ id: string; x: number; y: number } | null>(null);
   const svcOf = useMemo(() => {
     const m = new Map<string, any>();
     for (const s of a.data?.services ?? []) m.set(s.name, s);
@@ -529,11 +583,13 @@ function AtlasCanvas({ org, focus }: { org: string; focus?: string | null }) {
       if (n?.type === 'domain') {
         const rest = id.slice(2);
         const tier = rest.slice(0, rest.indexOf(':'));
+        if (tier === OUT) return { kind: 'invalid', nodeId: id, why: NOT_OURS };
         if (tier === 'Data') return { kind: 'invalid', nodeId: id, why: 'Data holds data stores only' };
         return { kind: 'domain', tier, domain: rest.slice(rest.indexOf(':') + 1), nodeId: id };
       }
       if (n?.type === 'band') {
         const tier = id.slice(2);
+        if (tier === OUT) return { kind: 'invalid', nodeId: id, why: NOT_OURS };
         if (tier === 'Data') return { kind: 'invalid', nodeId: id, why: 'Data holds data stores only' };
         return { kind: 'tier', tier, nodeId: id };
       }
@@ -652,14 +708,14 @@ function AtlasCanvas({ org, focus }: { org: string; focus?: string | null }) {
   useEffect(() => {
     if (!a.data) return;
     const text = JSON.stringify(a.data);
-    if (atlasCache && atlasCache.org === org && atlasCache.text === text) return setL(atlasCache.L);
+    if (atlasCache && atlasCache.org === org && atlasCache.outside === showOut && atlasCache.text === text) return setL(atlasCache.L);
     let live = true;
-    layoutAtlas(a.data, org).then((l) => {
-      atlasCache = { org, text, L: l };
+    layoutAtlas(a.data, org, showOut).then((l) => {
+      atlasCache = { org, text, outside: showOut, L: l };
       if (live) setL(l);
     });
     return () => { live = false; };
-  }, [a.data, org]);
+  }, [a.data, org, showOut]);
 
   useEffect(() => {
     if (!L || !homing) return;
@@ -694,6 +750,11 @@ function AtlasCanvas({ org, focus }: { org: string; focus?: string | null }) {
   );
   useEffect(() => {
     if (!L) return;
+    // The column came or went and blocks moved: put the group you were looking at back where it was on screen.
+    const hold = anchor.current;
+    anchor.current = null;
+    const held = hold && L.abs.get(hold.id);
+    if (held) { const { zoom } = rf.getViewport(); rf.setViewport({ x: hold.x - held.x * zoom, y: hold.y - held.y * zoom, zoom }); }
     const keep = keepView.current;
     if (keep === '__stay') keepView.current = null;
     else if (keep) {
@@ -707,19 +768,44 @@ function AtlasCanvas({ org, focus }: { org: string; focus?: string | null }) {
     }
   }, [L, focus, fitAll]);
 
+  // Once per focus: a later layout (the column toggled, data refreshed) must not take the view or the selection back.
+  const focused = useRef<string | null>(null);
   useEffect(() => {
-    if (!L || !focus) return;
+    if (!L || !focus || focused.current === focus) return;
     const id = L.abs.has(`e:${focus}`) ? `e:${focus}` : focus;
+    if (L.abs.has(id)) focused.current = focus;
     setTimeout(() => flyTo(id, id.startsWith('e:') ? 1.9 : 0.9), 250);
     setPinned(id);
   }, [L, focus, flyTo]);
+
+  const toggleOutside = () => {
+    const el = wrap.current;
+    if (L && el) {
+      const { x, y, zoom } = rf.getViewport();
+      const cx0 = (el.clientWidth / 2 - x) / zoom, cy0 = (el.clientHeight / 2 - y) / zoom;
+      const off = (b: Box) => Math.hypot(Math.max(b.x - cx0, 0, cx0 - b.x - b.w), Math.max(b.y - cy0, 0, cy0 - b.y - b.h));
+      const near = [...L.abs].filter(([id]) => id.startsWith('d:') && !id.startsWith(`d:${OUT}:`)).sort((p, q) => off(p[1]) - off(q[1]))[0];
+      if (near) anchor.current = { id: near[0], x: near[1].x * zoom + x, y: near[1].y * zoom + y };
+    }
+    lastOutside = !showOut;
+    setShowOut(lastOutside);
+    setPanel(null);
+    setHover(null);
+    if (pinned?.startsWith('x:')) setPinned(null);
+  };
 
   // Lines for the selected service / endpoint only: never the whole mesh at once.
   const focusEdges = useMemo<Edge[]>(() => {
     if (!L || !sel || !a.data) return [];
     const isEp = sel.startsWith('e:');
     const key = isEp ? sel.slice(2) : sel;
-    const mine = a.data.links.filter((l: any) => (isEp ? l.from_ep === key || l.to_ep === key : l.from === key || l.to === key));
+    // Calls without a row of their own still name their endpoint: cut that link down to this endpoint's share.
+    const mine = [...a.data.links, ...(showOut ? outside.links : [])].flatMap((l: any) => {
+      if (!isEp) return l.from === key || l.to === key ? [l] : [];
+      const own = l.rest?.eps.find((x: any) => x[0] === key);
+      if (own) return [{ ...l, from_ep: key, calls: own[1], sensitivity: own[2], rest: { eps: [own], hosts: 0, names: [] } }];
+      return l.from_ep === key || l.to_ep === key ? [l] : [];
+    });
     const groups = new Map<string, any[]>();
     for (const l of mine) {
       const src = isEp && l.from_ep && L.abs.has(`e:${l.from_ep}`) ? `e:${l.from_ep}` : l.from;
@@ -731,14 +817,15 @@ function AtlasCanvas({ org, focus }: { org: string; focus?: string | null }) {
     return [...groups.entries()].map(([k, ls]) => {
       const b = bundleStyle(ls, isEp ? 1.6 : 2);
       const [s, t] = k.split('>');
+      const folded = outside.targets.find((x) => x.id === t && x.folded); // stands for many targets: name it, not one of them
       return {
         id: `f:${k}`, source: s, target: t, type: 'smoothstep', pathOptions: { borderRadius: 18, offset: 30 }, className: 'f-focus-edge', zIndex: 2000,
-        style: { ...b.style, stroke: '#0284c7' }, markerEnd: { ...b.markerEnd, color: '#0284c7' }, label: ls.length > 1 ? b.text : undefined,
+        style: { ...b.style, stroke: '#0284c7' }, markerEnd: { ...b.markerEnd, color: '#0284c7' }, label: callCount(ls) > 1 ? b.text : undefined,
         labelStyle: { fontSize: 12, fill: '#0369a1' }, labelBgStyle: { fill: '#f0f9ff' },
-        data: { links: ls, title: `${ls[0].from} → ${String(ls[0].to).replace(/^store:/, '')}` },
+        data: { links: ls, title: `${ls[0].from} → ${folded ? outsideTitle(folded) : ls[0].target_kind ? outsideName(ls[0]) : String(ls[0].to).replace(/^store:/, '')}` },
       } as Edge;
     });
-  }, [L, sel, a.data]);
+  }, [L, sel, a.data, showOut]);
 
   // Highlight by CSS, never by replacing node objects (that drops React Flow's measurements and hides the node).
   const selCss = sel ? `.atlas .react-flow__node[data-id="${CSS.escape(sel)}"] > div { box-shadow: 0 0 0 calc(3px / var(--z)) #38bdf8; }` : '';
@@ -753,9 +840,18 @@ function AtlasCanvas({ org, focus }: { org: string; focus?: string | null }) {
       else if (n.type === 'domain') { setPinned(null); flyTo(n.id, undefined, DEPTH_Z[(n.data as any).depth ?? 1] * 1.15); }
       else if (n.type === 'svc') { setPinned(n.id); if (z < 0.55) flyTo(n.id, 0.9); }
       else if (n.type === 'ep') { setPinned(n.id); if (z < 1.4) flyTo(n.id, 1.9); }
+      else if (n.type === 'out') {
+        const t = (n.data as any).t;
+        setPinned(n.id);
+        setPanel({ title: outsideTitle(t), links: outside.links.filter((l) => l.to === n.id) });
+        // This column is at the right edge, where the panel opens: bring the card to the middle of what stays free.
+        const zoom = Math.max(z, 0.6);
+        const b = L?.abs.get(n.id);
+        if (b) rf.setCenter(b.x + b.w / 2 + 206 / zoom, b.y + b.h / 2, { zoom, duration: 800 });
+      }
       else setPinned(null);
     },
-    [rf, flyTo],
+    [rf, flyTo, L, outside],
   );
 
   const onEdgeClick = useCallback(
@@ -763,7 +859,8 @@ function AtlasCanvas({ org, focus }: { org: string; focus?: string | null }) {
       ev.stopPropagation();
       const ls: any[] = (e.data as any)?.links ?? [];
       const keys = [...new Set(ls.map(flowKey).filter(Boolean))];
-      if (keys.length === 1) {
+      // A line that leaves the map says why in the panel; a flow alone would not.
+      if (keys.length === 1 && !ls.some((l) => l.target_kind)) {
         const k = keys[0]!;
         if (wrap.current) openFlowFromMap(wrap.current, org, k, { x: ev.clientX, y: ev.clientY }, e.id, rf.getViewport(), () => go(org, 'flow', { key: k }));
         else go(org, 'flow', { key: k });
@@ -787,6 +884,12 @@ function AtlasCanvas({ org, focus }: { org: string; focus?: string | null }) {
               <option value="crypto">Cryptography</option>
             </select>
           </label>
+          {outside.targets.length > 0 && (
+            <label className="flex items-center gap-1.5 text-zinc-600" title="Calls to services that were not uploaded, to third parties and to unknown targets">
+              <input type="checkbox" checked={showOut} onChange={toggleOutside} />
+              Outside the map
+            </label>
+          )}
           {pinned && <button onClick={() => setPinned(null)} className="rounded-md border px-2 py-1">Clear selection</button>}
           <button
             role="switch"
@@ -828,8 +931,8 @@ function AtlasCanvas({ org, focus }: { org: string; focus?: string | null }) {
             onNodeClick={onNodeClick}
             onEdgeClick={onEdgeClick}
             onPaneClick={() => { if (swallowClick.current) return; setPinned(null); setPanel(null); }}
-            onNodeMouseEnter={(_, n) => !drag && (n.type === 'ep' || n.type === 'svc') && setHover(n.id)}
-            onNodeMouseLeave={(_, n) => (n.type === 'ep' || n.type === 'svc') && setHover(null)}
+            onNodeMouseEnter={(_, n) => !drag && HOVERS.has(n.type!) && setHover(n.id)}
+            onNodeMouseLeave={(_, n) => HOVERS.has(n.type!) && setHover(null)}
             defaultViewport={homeView ?? undefined}
             onInit={(inst) => setZoom(inst.getViewport())}
             onMove={(_, vp) => setZoom(vp)}
@@ -899,13 +1002,19 @@ function AtlasCanvas({ org, focus }: { org: string; focus?: string | null }) {
         <div className="pointer-events-none absolute bottom-3 left-14 flex flex-col gap-1 rounded-md border border-zinc-200 bg-white/90 px-2 py-1 text-[11px] text-zinc-500 shadow-sm">
           <div><span className="lod-tag lod-0">Tiers</span> → <span className="lod-tag lod-1">Domains &amp; services</span> → <span className="lod-tag lod-2">Endpoints</span> → <span className="lod-tag lod-3">Controls &amp; fields</span></div>
           <div className="flex gap-3">
-            {Object.entries(KIND).map(([k, v]) => (
+            {Object.entries({ ...KIND, ...(showOut && outside.targets.length ? { leaves: LEAVES } : {}) }).map(([k, v]) => (
               <span key={k} className="flex items-center gap-1">
                 <svg width="22" height="6"><line x1="0" y1="3" x2="22" y2="3" stroke={v.stroke} strokeWidth="2.5" strokeDasharray={v.dash ? v.dash.split(' ').map((x) => Number(x) / 2).join(' ') : undefined} /></svg>
                 {v.label}
               </span>
             ))}
           </div>
+          {showOut && outside.targets.length > 0 && (
+            <div className="flex flex-wrap gap-x-3 border-t border-zinc-200 pt-1">
+              <span className="text-zinc-700">{OUT_LABEL}:</span>
+              {Object.entries(OUTSIDE).filter(([k]) => outside.targets.some((t) => t.kind === k)).map(([k, v]) => <span key={k} className="flex items-center gap-1"><span className={cx('inline-block h-2.5 w-4 rounded-sm', v.card)} />{v.tag}</span>)}
+            </div>
+          )}
           {lens === 'crypto' && (
             <div className="flex flex-wrap gap-x-3 border-t border-zinc-200 pt-1" title="The number on a group counts its critical and high crypto findings">
               <span className="text-zinc-700">Worst crypto finding:</span>
@@ -927,6 +1036,7 @@ type DropTarget =
   | { kind: 'tier'; tier: string; nodeId: string }
   | { kind: 'invalid'; nodeId: string; why: string };
 
+const NOT_OURS = 'This column holds calls that leave the map';
 const nameTok = (n: string) => n.toLowerCase().replace(/^(ts|svc|ms)[-_]/, '').replace(/[-_](service|svc|api|server|app)$/, '').split(/[-_]/).map((t) => t.replace(/\d+$/, '')).filter(Boolean);
 const capW = (t: string) => t.charAt(0).toUpperCase() + t.slice(1);
 /** Shared name token if any ("ts-food-service" + "ts-train-food-service" -> Food), else "A & B". */
@@ -1040,9 +1150,15 @@ function GroupEditor({ p, color, current, domains, onSave, onCancel }: {
 
 /** What a bundled line stands for: every call in it, each opening its flow. */
 function LinksPanel({ org, panel, onClose, onFlow }: { org: string; panel: { title: string; links: any[] }; onClose: () => void; onFlow: (key: string, at: { x: number; y: number }) => void }) {
+  // A bundle over a large estate can hold thousands of rows; draw them in steps.
+  const [shown, setShown] = useState(200);
+  useEffect(() => setShown(200), [panel]);
+  const kinds = new Set(panel.links.map((l) => l.target_kind));
+  const hint = kinds.size === 1 ? OUTSIDE[[...kinds][0]]?.hint : null;
+  const total = callCount(panel.links);
   const byPair = new Map<string, any[]>();
-  for (const l of panel.links) {
-    const k = `${l.from} → ${String(l.to).replace(/^store:([^|]*)\|.*$/, '$1 store')}`;
+  for (const l of panel.links.slice(0, shown)) {
+    const k = `${l.from} → ${l.target_kind ? outsideName(l) : String(l.to).replace(/^store:([^|]*)\|.*$/, '$1 store')}`;
     (byPair.get(k) ?? byPair.set(k, []).get(k)!).push(l);
   }
   return (
@@ -1050,7 +1166,8 @@ function LinksPanel({ org, panel, onClose, onFlow }: { org: string; panel: { tit
       <div className="flex items-start justify-between gap-2 border-b border-zinc-100 px-4 py-3">
         <div>
           <div className="font-semibold">{panel.title}</div>
-          <div className="text-[12px] text-zinc-500">{panel.links.length} connections · click one to open its flow</div>
+          <div className="text-[12px] text-zinc-500">{plural(total, 'connection')} · click one to open its flow</div>
+          {hint && <div className="mt-1 text-[12px] text-zinc-600">{hint}</div>}
         </div>
         <button onClick={onClose} className="text-zinc-400 hover:text-zinc-700">✕</button>
       </div>
@@ -1059,9 +1176,11 @@ function LinksPanel({ org, panel, onClose, onFlow }: { org: string; panel: { tit
           <div key={pair} className="mb-3">
             <div className="px-2 pb-1 text-[11px] font-semibold uppercase tracking-wide text-zinc-400">{pair}</div>
             {ls.map((l, i) => {
+              if (l.rest) return <RestNote key={i} org={org} l={l} alone={ls.length === 1} />;
               const k = flowKey(l);
               return (
-                <a key={i} href={k ? href(org, 'flow', { key: k }) : href(org, 'service', { name: l.from })} onClick={(ev) => {
+                <div key={i}>
+                <a href={k ? href(org, 'flow', { key: k }) : href(org, 'service', { name: l.from })} onClick={(ev) => {
                   if (!k || ev.ctrlKey || ev.metaKey) return;
                   ev.preventDefault();
                   onFlow(k, { x: ev.clientX, y: ev.clientY });
@@ -1076,14 +1195,39 @@ function LinksPanel({ org, panel, onClose, onFlow }: { org: string; panel: { tit
                     {l.kind !== 'route' && l.kind !== 'db' && <span className={cx('rounded px-1', l.identity === 'none' ? 'bg-amber-100 text-amber-800' : 'bg-zinc-100')}>identity: {l.identity}</span>}
                     {l.tls === false && <span className="rounded bg-red-100 px-1 text-red-700">plain</span>}
                     {SENSITIVE.has(l.sensitivity) && <span className="rounded bg-fuchsia-100 px-1 text-fuchsia-800">{l.sensitivity}</span>}
-                    {l.status !== 'linked' && <span className="rounded bg-zinc-100 px-1">{l.status}</span>}
+                    {l.target_kind ? <span className="rounded bg-zinc-100 px-1">{OUTSIDE[l.target_kind].tag}</span> : l.status !== 'linked' && <span className="rounded bg-zinc-100 px-1">{l.status}</span>}
+                    {l.calls > 1 && <span className="rounded bg-zinc-100 px-1">{l.calls} calls</span>}
                   </div>
                 </a>
+                {l.target_kind && (
+                  <div className="pb-1.5 pl-[22px] pr-2 text-[11px] text-zinc-500">
+                    {l.reason && <div className="break-words">{l.reason}</div>}
+                    {l.citations.map((c: any, j: number) => <Cite key={j} c={c} />)}
+                    {l.calls > l.citations.length && l.citations.length > 0 && <div className="pt-1">and {l.calls - l.citations.length} more in the code</div>}
+                  </div>
+                )}
+                </div>
               );
             })}
           </div>
         ))}
+        {panel.links.length > shown && <button onClick={() => setShown(shown + 200)} className="mx-2 mb-2 rounded border border-zinc-200 px-2.5 py-1 text-[12px]">Show more ({panel.links.length - shown} rows left)</button>}
       </div>
+    </div>
+  );
+}
+
+/** Calls the map counts but does not list one by one. A folded target names the hosts that have no row. */
+function RestNote({ org, l, alone }: { org: string; l: any; alone: boolean }) {
+  const { hosts, names } = l.rest;
+  const o = OUTSIDE[l.target_kind];
+  return (
+    <div className="break-words px-2 py-1.5 pl-[22px] text-[11px] text-zinc-500">
+      {l.reason && <div>{l.reason}</div>}
+      {plural(l.calls, alone ? 'call' : 'more call')}{hosts > 0 && `, to ${plural(hosts, o.one, o.many)} with no row here`}.{' '}
+      {l.from_ep && <><a className="text-sky-700 hover:underline" href={href(org, 'endpoint', { key: l.from_ep })}>Open the endpoint</a> or </>}
+      <a className="text-sky-700 hover:underline" href={href(org, 'service', { name: l.from, tab: 'calls' })}>{l.from_ep ? 'see' : 'See'} every call of {l.from}</a>
+      {names.length > 0 && <div className="pt-1">{names.join(', ')}{hosts > names.length && ` and ${hosts - names.length} more`}</div>}
     </div>
   );
 }

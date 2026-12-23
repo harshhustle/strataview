@@ -55,14 +55,19 @@ export function cbomToBundle(cbom: any, m: Model, opts: ImportOptions) {
   const tool = toolOf(cbom, opts.tool);
   const stats: ImportStats = { tool, components: 0, assets: 0, occurrences: 0, skipped_test_occurrences: 0, already_known: 0, unmatched: [], no_location: [], bound: 0 };
   if (cbom?.bomFormat !== 'CycloneDX') throw Object.assign(new Error('not a CycloneDX document (bomFormat)'), { statusCode: 400 });
-  const prefix = (m.repos.get(opts.repo)?.path_prefix ?? '').replace(/\/$/, '');
+  const repoPrefix = m.repos.get(opts.repo)?.path_prefix ?? null;
   const commit = (cbom.metadata?.properties ?? []).find((p: any) => p.name === 'commit')?.value ?? null;
   const svcs = [...m.services.values()]
     .filter((s) => s.data.repo === opts.repo)
-    .map((s) => ({ name: s.name, dir: String(s.data.repo_path ?? '.').replace(/^\.\/?/, '').replace(/\/$/, '') }))
-    .sort((a, b) => b.dir.length - a.dir.length);
+    .map((s) => {
+      // Occurrences are paths from the git root; a service's own paths start at the folder it was scanned from.
+      const prefix = String((s.data.path_prefix === undefined ? repoPrefix : s.data.path_prefix) ?? '').replace(/\/$/, '');
+      const dir = String(s.data.repo_path ?? '.').replace(/^\.\/?/, '').replace(/\/$/, '');
+      return { name: s.name, prefix, full: [prefix, dir].filter(Boolean).join('/') };
+    })
+    .sort((a, b) => b.full.length - a.full.length);
   if (!svcs.length) throw Object.assign(new Error(`no services of repo "${opts.repo}" in the model; scan and push the repo first`), { statusCode: 400 });
-  const serviceFor = (file: string) => svcs.find((s) => !s.dir || file === s.dir || file.startsWith(`${s.dir}/`))?.name ?? null;
+  const serviceFor = (file: string) => svcs.find((s) => !s.full || file === s.full || file.startsWith(`${s.full}/`)) ?? null;
   const svcSet = new Set(svcs.map((s) => s.name));
   const binder = bindingIndex(
     [...m.endpoints.values()].filter((e) => svcSet.has(e.service)).map((e) => e.data),
@@ -155,13 +160,11 @@ export function cbomToBundle(cbom: any, m: Model, opts: ImportOptions) {
     for (const o of occ) {
       stats.occurrences++;
       let file: string | null = o.location ? String(o.location).replace(/\\/g, '/').replace(/^\.\//, '') : null;
-      if (file && prefix) {
-        if (!file.startsWith(`${prefix}/`)) { stats.unmatched.push({ name: rawName, location: file }); continue; }
-        file = file.slice(prefix.length + 1);
-      }
+      const owner = file ? serviceFor(file) : svcs[0];
+      if (file && owner?.prefix) file = file.slice(owner.prefix.length + 1);
       if (file && !opts.includeTests && isTestPath(file)) { stats.skipped_test_occurrences++; continue; }
-      const service = file ? serviceFor(file) : svcs[0].name;
-      if (!service) { stats.unmatched.push({ name: rawName, location: file! }); continue; }
+      if (!owner) { stats.unmatched.push({ name: rawName, location: file! }); continue; }
+      const service = owner.name;
       const key = `${service}|${type}|${rawName}|${file ?? 'no-location'}`;
       let a = assets.get(key);
       if (!a) {

@@ -113,7 +113,7 @@ export const newSignals = (): AuthSignals => ({ jwt: false, authHeader: false, s
  * AuthN / AuthZ for an endpoint from what guards it: route-level guards (decorators, attributes, middleware),
  * service-wide guards, an explicit anonymous marker, the scheme the service configures, and what the handler reads.
  */
-export function authOf(cite: Citation, o: { route: string[]; global: string[]; anonymous?: boolean; scheme?: string | null; signals: AuthSignals; roles?: string[] }) {
+export function authOf(cite: Citation, o: { route: string[]; global: string[]; anonymous?: boolean; scheme?: string | null; signals: AuthSignals; roles?: string[]; /** A socket: what is read is the handshake. */ socket?: boolean }) {
   const guards = [...o.route, ...(o.anonymous ? [] : o.global)];
   const s = o.signals;
   let authn: any;
@@ -123,7 +123,7 @@ export function authOf(cite: Citation, o: { route: string[]; global: string[]; a
       mechanism: o.scheme ?? (s.jwt || guards.some((g) => /jwt|token|bearer/i.test(g)) ? 'JWT_Custom' : guards.some((g) => /key_?auth|api_?key/i.test(g)) ? 'API_Key' : guards.some((g) => /session|login/i.test(g)) ? 'Session_Cookie' : 'Custom_Middleware'),
       issuer_or_verifier: guards.join(', ').slice(0, 200), source: 'parser', citations: [cite],
     };
-  else if (s.jwt || s.authHeader) authn = { mechanism: s.jwt ? 'JWT_Custom' : 'Bearer_Header_Custom', notes: 'Token read inside the handler (no guard)', source: 'parser', citations: [cite] };
+  else if (s.jwt || s.authHeader) authn = { mechanism: s.jwt ? 'JWT_Custom' : 'Bearer_Header_Custom', notes: o.socket ? 'Token checked while the socket connects (no guard)' : 'Token read inside the handler (no guard)', source: 'parser', citations: [cite] };
   else if (s.session || s.cookie) authn = { mechanism: 'Session_Cookie', notes: `Handler reads the ${s.session ? 'session' : 'cookies'} for identity; enforcement is not a guard, check whether anonymous requests are rejected`, source: 'parser', citations: [cite] };
   else authn = { mechanism: 'None', notes: 'No auth guard, session or token handling detected for this route', source: 'parser', citations: [cite] };
   const roles = o.roles ?? guards.filter((g) => ROLE_NAME.test(g));
@@ -134,12 +134,13 @@ export function authOf(cite: Citation, o: { route: string[]; global: string[]; a
   return { authn, authz };
 }
 
-/** Input validation summary from the validators the chain used and whether the endpoint takes a body. */
-export function validationOf(cite: Citation, validators: Set<string> | string[], fields: { location: string }[]) {
+/** Input validation summary from the validators the chain used and whether the endpoint takes a body, or a socket a message. */
+export function validationOf(cite: Citation, validators: Set<string> | string[], fields: { location: string }[], socket = false) {
   const v = [...validators];
-  const surfaces = [...new Set(fields.map((f) => f.location).filter((l) => l === 'body' || l === 'query' || l === 'path'))];
-  if (v.length) return { library: v[0], validated_surfaces: surfaces.length ? surfaces : ['body'], source: 'parser', citations: [cite] };
-  return { library: fields.some((f) => f.location === 'body') ? 'None' : 'N/A', source: 'parser' };
+  const input = socket ? 'message' : 'body';
+  const surfaces = socket ? [input] : [...new Set(fields.map((f) => f.location).filter((l) => l === 'body' || l === 'query' || l === 'path'))];
+  if (v.length) return { library: v[0], validated_surfaces: surfaces.length ? surfaces : [input], source: 'parser', citations: [cite] };
+  return { library: fields.some((f) => f.location === input) ? 'None' : 'N/A', source: 'parser' };
 }
 
 /** Engine name for a connection URL scheme or driver name. */
