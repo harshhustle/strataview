@@ -19,6 +19,14 @@ const GET = '/shop.v1.Quotes/GetQuote', WATCH = '/shop.v1.Quotes/WatchQuotes';
 const mech = (b: any, path = GET) => b.endpoints.find((e: any) => e.path === path)?.authn.mechanism;
 const note = (b: any, path = GET) => b.endpoints.find((e: any) => e.path === path)?.authn.notes ?? '';
 
+test('a call is linked to the method of a Python, Node or Java server', async () => {
+  const client: Tree = { 'web/requirements.txt': 'grpcio\nflask\n', 'web/app.py': 'import grpc\nimport quotes_pb2, quotes_pb2_grpc\nfrom flask import Flask\napp = Flask(__name__)\n@app.get("/q")\ndef q():\n    stub = quotes_pb2_grpc.QuotesStub(grpc.insecure_channel("quotes:50051"))\n    return str(stub.GetQuote(quotes_pb2.GetQuoteRequest(symbol="A")))\n' };
+  for (const server of [py(), js(), java()]) {
+    const edges = modelOf(await bundle({ ...client, ...server })).edges.filter((e) => e.protocol === 'gRPC');
+    assert.deepEqual(edges.map((e) => [e.to_endpoint, e.status]), [[`quotes|POST|${GET}`, 'linked']]);
+  }
+});
+
 // ---------------------------------------------------------------- Python
 
 const py = (o: { server?: string; body?: string; more?: string; files?: Tree; imports?: string } = {}): Tree => ({
