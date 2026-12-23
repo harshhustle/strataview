@@ -16,7 +16,7 @@ const uuid = (s: string) => {
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-5${h.slice(13, 16)}-a${h.slice(17, 20)}-${h.slice(20, 32)}`;
 };
 const heading = (t: ThreatModel) => `${t.scope === 'flow' ? 'Request flow' : t.scope === 'service' ? 'Service' : 'Estate'}: ${t.title}`;
-const cite = (c: any) => `${c.file_path}:${c.line_start}`;
+const cite = (c: any) => `${c.path_prefix ? `${c.path_prefix}/` : ''}${c.file_path}:${c.line_start}`;
 
 // ---------------------------------------------------------------- Threat Dragon
 

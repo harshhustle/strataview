@@ -2,6 +2,7 @@ package main
 
 import (
 	"net/http"
+	"os"
 
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
@@ -46,6 +47,13 @@ func accountFeed(c *gin.Context) {
 }
 
 func AuthRequired(c *gin.Context) {
+	if c.GetHeader("Authorization") != "Bearer "+os.Getenv("TOKEN") {
+		c.AbortWithStatus(401)
+	}
+}
+
+// TokenPresent only looks whether something was sent.
+func TokenPresent(c *gin.Context) {
 	if c.GetHeader("Authorization") == "" {
 		c.AbortWithStatus(401)
 	}
@@ -58,5 +66,6 @@ func main() {
 	r.GET("/symbols", list)
 	r.GET("/ws/quotes", serveQuotes)
 	r.GET("/ws/accounts/:id", AuthRequired, accountFeed)
+	r.GET("/ws/present", TokenPresent, accountFeed)
 	r.Run(":8080")
 }

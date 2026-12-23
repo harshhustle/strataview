@@ -102,8 +102,8 @@ export function scanNginx(ctx: Ctx, file: string, scope: string): Fact[] {
 }
 
 /** Folders with an nginx.conf. When several are called "nginx" or "conf", the parent folder tells them apart. */
-export function findNginxServices(root: string, ignored: (dir: string) => boolean = () => false): { dir: string; name: string; file: string }[] {
-  const found = walkFiles(root, (f) => /[\\/]nginx\.conf$/.test(f)).map((file) => ({ dir: path.dirname(file), name: path.basename(path.dirname(file)), file })).filter((n) => !ignored(n.dir));
+export function findNginxServices(root: string): { dir: string; name: string; file: string }[] {
+  const found = walkFiles(root, (f) => /[\\/]nginx\.conf$/.test(f)).map((file) => ({ dir: path.dirname(file), name: path.basename(path.dirname(file)), file }));
   const count = new Map<string, number>();
   for (const n of found) count.set(n.name, (count.get(n.name) ?? 0) + 1);
   return found.map((n) => (count.get(n.name)! > 1 && n.dir !== root && path.dirname(n.dir) !== root && /^(nginx|conf|config|docker|deploy)$/i.test(n.name) ? { ...n, name: `${path.basename(path.dirname(n.dir))}-${n.name}` } : n));
@@ -114,7 +114,7 @@ export function findNginxServices(root: string, ignored: (dir: string) => boolea
  * With no service in the scan, .env and config values are dropped: they describe nobody. Constants stay either way,
  * because the linker resolves topic names from library code across repos.
  */
-export function attachFacts(bundle: any, src: { repo: string | null; path_prefix: string | null }) {
+export function attachFacts(bundle: any, src: { repo: string | null; path_prefix?: string | null }) {
   const stats = { attached: 0, unattached: 0, dropped: 0, other: 0, containers: [] as string[] };
   let facts: Fact[] = bundle.routing_facts;
   const services: any[] = bundle.services;

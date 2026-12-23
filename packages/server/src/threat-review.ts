@@ -44,8 +44,14 @@ const str = (v: any, what: string, max: number, required = true): string | null 
 };
 const customId = (c: Pick<CustomThreat, 'id' | 'target_key'>) => `TM-C-${c.id}|${c.target_key}`;
 
+/** Citations of an added threat name files of its service's scan folder; the model's own already say which folder that is. */
+const inRepo = (m: Model | undefined, service: string | null | undefined, cs: any[]) => {
+  const d = m?.services.get(service ?? '')?.data;
+  return d?.path_prefix ? cs.map((c) => (!c.repo || c.repo === d.repo ? { ...c, path_prefix: d.path_prefix } : c)) : cs;
+};
+
 /** A copy of the computed model with added threats and decisions laid over it. The computed one is shared, so it is never changed. */
-export function overlay(t: ThreatModel, decisions: Map<string, Omit<Decision, 'revisit'>>, custom: CustomThreat[], today = new Date().toISOString().slice(0, 10)): ThreatModel {
+export function overlay(t: ThreatModel, decisions: Map<string, Omit<Decision, 'revisit'>>, custom: CustomThreat[], today = new Date().toISOString().slice(0, 10), m?: Model): ThreatModel {
   const targets = targetsOf(t);
   const threats: Threat[] = [...t.threats];
   const gaps = [...t.gaps];
@@ -58,7 +64,7 @@ export function overlay(t: ThreatModel, decisions: Map<string, Omit<Decision, 'r
     threats.push({
       id: customId(c), template: `TM-C-${c.id}`, stride: c.stride, title: c.title, threat: c.threat, mitigation: c.mitigation, cwe: [], capec: null,
       status: 'open', reason: c.threat, needs: null, severity: c.severity, element: at.element, target: { kind: c.target_kind as Threat['target']['kind'], key: c.target_key, label: at.label },
-      citations: c.citations, service: at.service, at: at.at, source: c.source, confirmed: c.confirmed, findings: [], decision: null,
+      citations: inRepo(m, at.service, c.citations), service: at.service, at: at.at, source: c.source, confirmed: c.confirmed, findings: [], decision: null,
     });
   }
   const out = threats.map((x) => {
@@ -70,11 +76,26 @@ export function overlay(t: ThreatModel, decisions: Map<string, Omit<Decision, 'r
   return { ...t, threats: out, gaps, summary: summarize(out) };
 }
 
+/**
+ * The commit each involved service was read at: one per scan folder, since folders of one repo are scanned at different
+ * commits. Keyed "repo", or "repo (folder)" for a scan of a folder in it.
+ */
+function commitsOf(m: Model, services: Iterable<string>): Record<string, string> {
+  const out = new Map<string, string>();
+  for (const s of services) {
+    const d = m.services.get(s)?.data;
+    if (!d?.repo) continue;
+    const scan = m.scans.find((x) => x.repo === d.repo && (x.path_prefix ?? null) === (d.path_prefix ?? null));
+    // With other folders scanned, the repo's own commit is that of whichever came last: no answer for this one.
+    const c = scan?.commit_sha ?? (m.scans.some((x) => x.repo === d.repo) ? null : m.repos.get(d.repo)?.last_commit);
+    if (c) out.set(d.path_prefix ? `${d.repo} (${d.path_prefix})` : d.repo, c);
+  }
+  return Object.fromEntries([...out].sort(([a], [b]) => a.localeCompare(b)));
+}
 const snapshotOf = (m: Model, t: ThreatModel): Snapshot => {
-  const repos = new Set(t.elements.filter((e) => e.in_scope).flatMap((e) => [e.key ?? '', ...(e.members ?? [])]).map((s) => m.services.get(s)?.data.repo).filter(Boolean) as string[]);
   return {
     summary: t.summary,
-    commits: Object.fromEntries([...repos].sort().flatMap((r) => { const c = m.repos.get(r)?.last_commit; return c ? [[r, c]] : []; })),
+    commits: commitsOf(m, t.elements.filter((e) => e.in_scope).flatMap((e) => [e.key ?? '', ...(e.members ?? [])])),
     threats: t.threats.filter((x) => x.confirmed).map((x) => ({ id: x.id, title: x.title, where: x.target.label, status: x.status, severity: x.severity, reason: x.reason, decision: x.decision?.status ?? null, rationale: x.decision?.rationale ?? null })),
   };
 };
@@ -113,7 +134,7 @@ export class ThreatReview {
     const t = buildThreats(m, scope, key);
     if (!t) return null;
     const [d, c] = await Promise.all([this.decisions(m.org), this.custom(m.org)]);
-    return overlay(t, d, c);
+    return overlay(t, d, c, undefined, m);
   }
 
   async decide(m: Model, by: string, b: any) {

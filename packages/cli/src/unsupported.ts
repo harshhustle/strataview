@@ -3,12 +3,13 @@
  * handles, source files outside every service, and services that seem to define endpoints although none came out.
  * An empty result must not pass for a clean one.
  *
- * To support a new framework in a pack, delete its row here; to report another one, add a row to MARKERS.
+ * To support a new framework in a pack, delete its row here; to report another one, add a row to MARKERS. Markers are
+ * matched on the code alone (see codeOf): one inside a comment or a string does not count.
  */
 import path from 'node:path';
 import { statSync } from 'node:fs';
 import { isTestPath } from '@strataview/schema';
-import { Ctx, exists, read, walkFiles, type Citation } from './common.ts';
+import { Ctx, parserFor, read, walkFiles, type Citation, type Node } from './common.ts';
 
 /** Languages by extension. `pack`: a language pack parses it. */
 const LANGS: { label: string; ext: RegExp; pack?: boolean }[] = [
@@ -32,16 +33,16 @@ const LANGS: { label: string; ext: RegExp; pack?: boolean }[] = [
   { label: 'C/C++', ext: /\.(c|cc|cpp|cxx)$/ },
   { label: 'Swift', ext: /\.swift$/ },
   { label: 'Dart', ext: /\.dart$/ },
-  { label: 'Vue', ext: /\.vue$/ },
-  { label: 'Svelte', ext: /\.svelte$/ },
+  { label: 'Vue', ext: /\.vue$/, pack: true },
+  { label: 'Svelte', ext: /\.svelte$/, pack: true },
 ];
 
 interface Marker {
   id: string;
   label: string;
   files: RegExp;
-  /** In the file's text; absent = the file name alone is enough. */
-  text?: RegExp;
+  /** In the file's code. */
+  text: RegExp;
   /** server: requests come in here, so missing endpoints are missing coverage. client: a front end, whose calls are missing. */
   kind: 'server' | 'client';
   /** Counts only below a folder with one of these files (path, text): too common a shape to mean anything alone. */
@@ -53,13 +54,12 @@ const JVM = /\.(java|kt|scala|groovy)$/;
 const JS = /\.([cm]?[jt]sx?|vue|svelte)$/;
 const js = (pkg: string) => new RegExp(`(?:from\\s*|require\\(\\s*|import\\s*\\(?\\s*)["'](?:${pkg})(?:/[^"']*)?["']`);
 /**
- * Frameworks no pack handles. Handled ones stay out: Spring (MVC, Cloud Gateway, Stream), JAX-RS and servlets; Express,
- * Koa, Fastify, Restify, hapi, NestJS, React, Next.js with its API routes; Flask, FastAPI, Django, Starlette; net/http, gin, echo,
- * chi, gorilla, fiber, httprouter; ASP.NET Core.
+ * Frameworks no pack handles. Handled ones stay out: Spring (MVC, Cloud Gateway, Stream), JAX-RS, JAX-WS, Struts and
+ * servlets; Express, Koa, Fastify, Restify, hapi, NestJS; React, Vue, Angular and Svelte with Next.js, Nuxt and SvelteKit;
+ * Flask, FastAPI, Django, Starlette, aiohttp, Tornado; net/http, gin, echo, chi, gorilla, fiber, httprouter; ASP.NET Core.
  */
 const MARKERS: Marker[] = [
   // JVM
-  { id: 'struts', label: 'Apache Struts', files: /\.(java|kt)$|(^|\/)struts(-config)?\.xml$/, text: /org\.apache\.struts|<struts\b|struts-config/, kind: 'server' },
   { id: 'play', label: 'Play Framework', files: JVM, text: /import\s+play\.(api\.)?(mvc|routing)\b/, kind: 'server' },
   { id: 'vertx', label: 'Vert.x', files: JVM, text: /import\s+io\.vertx\./, kind: 'server' },
   { id: 'micronaut', label: 'Micronaut', files: JVM, text: /import\s+io\.micronaut\.http\./, kind: 'server' },
@@ -68,7 +68,6 @@ const MARKERS: Marker[] = [
   { id: 'javalin', label: 'Javalin', files: JVM, text: /import\s+io\.javalin\./, kind: 'server' },
   { id: 'spark-java', label: 'Spark Java', files: JVM, text: /import\s+(static\s+)?spark\.(Spark|Request|Response|Route)\b/, kind: 'server' },
   { id: 'akka-http', label: 'Akka HTTP / Pekko HTTP', files: JVM, text: /import\s+(akka|org\.apache\.pekko)\.http\.(scaladsl|javadsl)\.server/, kind: 'server' },
-  { id: 'jax-ws', label: 'SOAP (JAX-WS)', files: JVM, text: /@WebService\b/, kind: 'server' },
   // gRPC, GraphQL and functions, any language
   { id: 'grpc', label: 'gRPC services', files: /\.(java|kt|scala|go|py|cs|[cm]?[jt]s)$/, text: /\bextends\s+\w+ImplBase\b|\bRegister\w+Server\(|\badd_\w+_to_server\(|\bMapGrpcService<|@GrpcService\b|\.addService\(\s*[\w.]+\.service\b/, kind: 'server', unless: /grpc/i },
   { id: 'graphql', label: 'GraphQL servers', files: /\.(java|kt|go|py|cs|rb|[cm]?[jt]s)$/, text: new RegExp(`${js('@apollo/server|apollo-server[\\w-]*|graphql-yoga|type-graphql|mercurius|express-graphql|graphql-http|@nestjs/graphql').source}|import\\s+(graphene|strawberry|ariadne)\\b|from\\s+(graphene|strawberry|ariadne)[\\w.]*\\s+import|99designs/gqlgen|graphql-go/graphql|AddGraphQLServer\\(|@(QueryMapping|MutationMapping|SchemaMapping|DgsComponent)\\b`), kind: 'server', unless: /graphql/i },
@@ -81,14 +80,7 @@ const MARKERS: Marker[] = [
   { id: 'loopback', label: 'LoopBack', files: JS, text: js('@loopback/(?:rest|core)|loopback'), kind: 'server' },
   { id: 'adonis', label: 'AdonisJS', files: JS, text: js('@adonisjs/core|@ioc:Adonis/Core'), kind: 'server' },
   { id: 'remix', label: 'Remix', files: JS, text: js('@remix-run/(?:node|server-runtime)'), kind: 'server' },
-  // Browser frameworks
-  { id: 'angular', label: 'Angular', files: /\.ts$/, text: js('@angular/[\\w-]+'), kind: 'client' },
-  { id: 'vue', label: 'Vue', files: /\.vue$/, kind: 'client' },
-  { id: 'vue', label: 'Vue', files: /\.[cm]?[jt]sx?$/, text: js('vue|nuxt'), kind: 'client' },
-  { id: 'svelte', label: 'Svelte', files: /\.svelte$/, kind: 'client' },
   // Python
-  { id: 'tornado', label: 'Tornado', files: /\.py$/, text: /\btornado\.web\b/, kind: 'server' },
-  { id: 'aiohttp-server', label: 'aiohttp servers', files: /\.py$/, text: /from\s+aiohttp\s+import\s+[^\n]*\bweb\b|\baiohttp\.web\b/, kind: 'server' },
   { id: 'py-other', label: 'Sanic, Falcon, Bottle, Pyramid, CherryPy or Litestar', files: /\.py$/, text: /^\s*(from|import)\s+(sanic|falcon|bottle|pyramid|cherrypy|litestar)\b/m, kind: 'server' },
   { id: 'wsgi', label: 'bare WSGI / ASGI apps', files: /\.py$/, text: /def\s+\w+\(\s*(self\s*,\s*)?environ\s*,\s*start_response\b|async\s+def\s+\w+\(\s*scope\s*,\s*receive\s*,\s*send\b/, kind: 'server' },
   // Go
@@ -100,11 +92,11 @@ const MARKERS: Marker[] = [
   { id: 'servicestack', label: 'ServiceStack or Nancy', files: /\.cs$/, text: /\busing\s+(ServiceStack|Nancy)\b/, kind: 'server' },
   // Ruby, PHP, Rust, Elixir
   { id: 'rails', label: 'Ruby on Rails', files: /\.rb$/, text: /\bRails\.application\b|<\s*(ApplicationController|ActionController::(Base|API))\b/, kind: 'server' },
-  { id: 'sinatra', label: 'Sinatra or Grape', files: /\.rb$/, text: /require\s+['"](sinatra|grape)|<\s*(Sinatra::Base|Grape::API)\b/, kind: 'server' },
+  { id: 'sinatra', label: 'Sinatra or Grape', files: /\.rb$/, text: /^\s*require\s+['"](sinatra|grape)|<\s*(Sinatra::Base|Grape::API)\b/m, kind: 'server' },
   { id: 'laravel', label: 'Laravel', files: /\.php$/, text: /\bIlluminate\\/, kind: 'server' },
-  { id: 'symfony', label: 'Symfony', files: /\.php$/, text: /\buse\s+Symfony\\/, kind: 'server' },
+  { id: 'symfony', label: 'Symfony', files: /\.php$/, text: /^\s*use\s+Symfony\\/m, kind: 'server' },
   { id: 'rust-web', label: 'Actix, Axum, Rocket or Warp', files: /\.rs$/, text: /\b(actix_web|axum|rocket|warp)::|#\[macro_use\]\s*extern crate rocket/, kind: 'server' },
-  { id: 'phoenix', label: 'Phoenix', files: /\.exs?$/, text: /\buse\s+(Phoenix\.\w+|\w+Web\s*,\s*:(router|controller))/, kind: 'server' },
+  { id: 'phoenix', label: 'Phoenix', files: /\.exs?$/, text: /^\s*use\s+(Phoenix\.\w+|\w+Web\s*,\s*:(router|controller))/m, kind: 'server' },
 ];
 
 /** Code that reads like an endpoint definition in the languages the packs parse. */
@@ -132,15 +124,93 @@ const byCount = (r: Record<string, number>) => Object.entries(r).sort((a, b) => 
 const listed = (r: Record<string, number>, max = 5) => { const e = byCount(r); return e.slice(0, max).map(([k, n]) => `${k} ${n}`).join(', ') + (e.length > max ? `, and ${e.length - max} more` : ''); };
 const inc = (r: Record<string, number>, k: string) => { r[k] = (r[k] ?? 0) + 1; };
 
-const NOT_SOURCE = /\.min\.js$|\.d\.ts$|\.pb\.go$|_pb2(_grpc)?\.py$|\.(g|designer)\.cs$|(^|\/)[^/]*\.config\.[cm]?[jt]s$|(^|\/)(gulpfile|gruntfile)\.[jt]s$|(^|\/)(venv|env|site-packages|__pycache__|bin\/(Debug|Release)|obj|testdata|migrations)\//i;
+const NOT_SOURCE = /\.min\.js$|\.d\.ts$|\.pb\.go$|_pb2(_grpc)?\.py$|\.(g|designer)\.cs$|(^|\/)[^/]*\.config\.[cm]?[jt]s$|(^|\/)(gulpfile|gruntfile)\.[jt]s$|(^|\/)(venv|env|site-packages|__pycache__|bin\/(Debug|Release)|obj|testdata|migrations|third[-_]?party|3rdparty|vendored|Pods)\//i;
 const MAX_BYTES = 1_000_000;
 /** Source files (tests, generated and minified files left out), relative to the scan root. */
 function sources(ctx: Ctx, ignore: string[]) {
-  return walkFiles(ctx.root, (f) => LANGS.some((l) => l.ext.test(f)) || /struts(-config)?\.xml$/.test(f))
+  return walkFiles(ctx.root, (f) => LANGS.some((l) => l.ext.test(f)))
     .map((f) => ({ file: f, rel: ctx.rel(f) }))
     .filter(({ rel }) => !isTestPath(rel) && !NOT_SOURCE.test(rel) && !ignore.some((d) => rel === d || rel.startsWith(`${d}/`)));
 }
 const langOf = (rel: string) => LANGS.find((l) => l.ext.test(rel));
+// ---------------------------------------------------------------- code without its comments and strings
+const GRAMMAR: [RegExp, Parameters<typeof parserFor>[0]][] = [[/\.java$/, 'java'], [/\.(tsx|[cm]?jsx?)$/, 'tsx'], [/\.[cm]?ts$/, 'typescript'], [/\.py$/, 'python'], [/\.go$/, 'go'], [/\.cs$/, 'c_sharp']];
+const COMMENT = /^(comment|line_comment|block_comment|html_comment)$/;
+const STRING = /^(string|template_string|string_literal|character_literal|text_block|interpreted_string_literal|raw_string_literal|rune_literal|verbatim_string_literal|interpolated_string_expression|regex|jsx_text)$/;
+/** Same length and line breaks, so positions in the result are positions in the file. */
+const blank = (s: string) => s.replace(/[^\n]/g, ' ');
+
+/** The module name of an import, export-from, require() or Go import: a string that is code. */
+function isModuleName(n: Node): boolean {
+  const p = n.parent;
+  if (!p) return false;
+  if (/^(import_statement|export_statement|import_require_clause|import_spec)$/.test(p.type)) return true;
+  const call = p.type === 'arguments' ? p.parent : null;
+  return call?.type === 'call_expression' && /^(require|import|require\.resolve)$/.test(call.childForFieldName('function')?.text ?? '');
+}
+/** A string blanked but for its quotes; a leading "/" stays, because ROUTE_LIKE looks for a call with a path. */
+const hollow = (s: string) => { const m = /^([^"'`]{0,3})(["'`]+)(\/?)([\s\S]*?)(["'`]*)$/.exec(s); return m ? blank(m[1]) + m[2] + m[3] + blank(m[4]) + m[5] : blank(s); };
+
+/** Comments and strings of the languages without a grammar here. A plain string ends at its line, so an odd quote cannot hide the rest of a file. */
+function blankByLine(text: string, rel: string): string {
+  const ruby = /\.rb$/.test(rel), hash = /\.(rb|exs?)$/.test(rel), php = /\.php$/.test(rel), page = /\.(vue|svelte)$/.test(rel);
+  const parts = [
+    ruby && /^=begin\b[\s\S]*?^=end\b.*/,
+    ruby && /<<[~-]?["']?([A-Z_]\w*)\b[^\n]*\n[\s\S]*?^[ \t]*\1\b/,
+    php && /<<<[ \t]*["']?([A-Za-z_]\w*)\b[^\n]*\n[\s\S]*?^[ \t]*\1\b/,
+    /"{3}[\s\S]*?"{3}/,
+    page && /<!--[\s\S]*?-->/,
+    hash ? /#[^\n]*/ : /\/\/[^\n]*|\/\*[\s\S]*?\*\//,
+    php && /#(?!\[)[^\n]*/,
+    /"(?:\\.|[^"\\\n])*"/,
+    // Elsewhere a single quote is a character, a Rust lifetime or a Scala symbol.
+    hash || php || page || /\.(groovy|dart)$/.test(rel) ? /'(?:\\.|[^'\\\n])*'/ : /'(?:\\[^\n']+|[^'\\\n])'/,
+  ].filter((p): p is RegExp => !!p);
+  // Only one of the two heredoc forms is ever in use, so \1 stays the first group.
+  return text.replace(new RegExp(parts.map((p) => p.source).join('|'), 'gm'), (m, ...a) => {
+    if (!/^["']/.test(m) || m.startsWith('"'.repeat(3))) return blank(m);
+    // The name in "require 'sinatra'" or "from 'hono'" is code.
+    const at = a.find((x) => typeof x === 'number') as number;
+    return /(^|[^\w.])(require|require_relative|from|import)\s*\(?\s*$/.test(text.slice(Math.max(0, at - 40), at)) ? m : hollow(m);
+  });
+}
+
+/**
+ * C# raw strings, and before them everything that can hold quotes of its own, so that the closing quotes of one string
+ * are never taken for the opening ones of the next. Group 1: the quotes of a raw string, closed by as many.
+ */
+const CS_QUOTED = /\/\/[^\n]*|\/\*[\s\S]*?\*\/|(?:@\$?|\$@)"(?:[^"]|"")*"|\$*("{3,})(?!")[\s\S]*?(?<!")\1(?!")|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])+'/g;
+
+/**
+ * A file's code with comments and strings blanked, module names of imports kept: from the syntax tree where there is a
+ * grammar, by line patterns elsewhere. A file that cannot be parsed counts as it is: better one report too many than a
+ * gap nobody sees.
+ */
+export async function codeOf(text: string, rel: string): Promise<string> {
+  const lang = GRAMMAR.find(([re]) => re.test(rel))?.[1];
+  if (!lang) return blankByLine(text, rel);
+  try {
+    // The C# grammar predates raw strings and would read their lines as code.
+    if (lang === 'c_sharp') text = text.replace(CS_QUOTED, (m, raw) => (raw ? `""${blank(m.slice(2))}` : m));
+    const tree = (await parserFor(lang)).parse(text);
+    const out: string[] = [];
+    let at = 0;
+    const walk = (n: Node) => {
+      const comment = COMMENT.test(n.type);
+      if (comment || STRING.test(n.type)) {
+        const s = text.slice(n.startIndex, n.endIndex);
+        out.push(text.slice(at, n.startIndex), comment || n.type === 'jsx_text' ? blank(s) : isModuleName(n) ? s : hollow(s));
+        at = n.endIndex;
+      } else for (const k of n.children) walk(k);
+    };
+    walk(tree.rootNode);
+    tree.delete();
+    return out.join('') + text.slice(at);
+  } catch {
+    return text;
+  }
+}
+
 /** The language most files of a folder are in. */
 export function mainLanguage(ctx: Ctx, dir: string): string | null {
   const n: Record<string, number> = {};
@@ -157,7 +227,7 @@ function projectDirs(ctx: Ctx, m: Marker): string[] {
 }
 
 /** Builds the report and marks the coverage of services whose code was not fully understood as unknown. */
-export function reportSkipped(ctx: Ctx, bundle: any, o: { ignore: string[]; declaredOnly: Set<any>; extraDirs: string[] }): ScanReport {
+export async function reportSkipped(ctx: Ctx, bundle: any, o: { ignore: string[]; declaredOnly: Set<any>; extraDirs: string[] }): Promise<ScanReport> {
   const services = bundle.services.map((s: any) => ({ s, dir: (s.repo_path ?? '.') as string })).sort((a: any, b: any) => b.dir.length - a.dir.length);
   const inside = (rel: string, dir: string) => dir === '.' || rel.startsWith(`${dir}/`);
   const libs = o.extraDirs.map((d) => ctx.rel(d));
@@ -165,7 +235,7 @@ export function reportSkipped(ctx: Ctx, bundle: any, o: { ignore: string[]; decl
   const epCount = new Map<string, number>();
   for (const e of bundle.endpoints) {
     epCount.set(e.service, (epCount.get(e.service) ?? 0) + 1);
-    for (const f of new Set([e.handler?.file, e.citations?.[0]?.file_path])) if (f) extracted.set(f, `${extracted.get(f) ?? ''} ${e.protocol ?? 'REST'}`);
+    for (const f of new Set([e.handler?.file, ...(e.citations ?? []).slice(0, e.protocol === 'gRPC' ? 2 : 1).map((c: any) => c?.file_path)])) if (f) extracted.set(f, `${extracted.get(f) ?? ''} ${e.protocol ?? 'REST'}`);
   }
   const rows = new Map<string, UnsupportedRow>();
   const languages: Record<string, number> = {};
@@ -184,22 +254,26 @@ export function reportSkipped(ctx: Ctx, bundle: any, o: { ignore: string[]; decl
       inc(outside.by_language, lang.label);
       inc((outside.by_folder[top] ??= {}), lang.label);
     }
-    let text: string;
+    let raw: string;
     try {
       if (statSync(file).size > MAX_BYTES) continue;
-      text = read(file);
+      raw = read(file);
     } catch {
       continue;
     }
-    const cite = (re?: RegExp) => {
-      const i = re ? re.exec(text)?.index ?? 0 : 0;
+    const markers = MARKERS.filter((m) => m.files.test(rel) && (m.text.test(raw) || m.weak?.text.test(raw)));
+    const silent = svc && lang?.pack && !epCount.get(svc.name) && !/^(Browser|Mobile)$/.test(svc.runtime?.platform ?? '') && ROUTE_LIKE.test(raw);
+    // Parsed only when a marker is somewhere in the text: most files hold none.
+    if (!markers.length && !silent) continue;
+    const text = await codeOf(raw, rel);
+    const cite = (re: RegExp) => {
+      const i = re.exec(text)?.index ?? 0;
       // Matches that start with whitespace (multi-line anchors) begin on the line before.
       const line = text.slice(0, i + (/^\s*/.exec(text.slice(i))?.[0].length ?? 0)).split('\n').length;
-      return ctx.citeLine(file, line, text.split('\n')[line - 1]?.trim().slice(0, 200));
+      return ctx.citeLine(file, line, raw.split('\n')[line - 1]?.trim().slice(0, 200));
     };
-    for (const m of MARKERS) {
-      if (!m.files.test(rel)) continue;
-      const by = !m.text || m.text.test(text) ? m.text : m.weak?.text.test(text) && projects.get(m)!.some((d) => inside(rel, d)) ? m.weak.text : null;
+    for (const m of markers) {
+      const by = m.text.test(text) ? m.text : m.weak?.text.test(text) && projects.get(m)!.some((d) => inside(rel, d)) ? m.weak.text : null;
       if (by === null || (m.unless && m.unless.test(extracted.get(rel) ?? ''))) continue;
       const r = rows.get(m.id) ?? rows.set(m.id, { id: m.id, label: m.label, kind: m.kind, files: 0, folders: {}, services: [], example: cite(by) }).get(m.id)!;
       r.files++;
@@ -211,7 +285,7 @@ export function reportSkipped(ctx: Ctx, bundle: any, o: { ignore: string[]; decl
       if (m.kind === 'server') f.server.add(rel);
       else f.client = true;
     }
-    if (svc && lang?.pack && !epCount.get(svc.name) && !/^(Browser|Mobile)$/.test(svc.runtime?.platform ?? '') && ROUTE_LIKE.test(text)) {
+    if (silent && ROUTE_LIKE.test(text)) {
       const r = routes.get(svc) ?? routes.set(svc, { n: 0, example: cite(ROUTE_LIKE) }).get(svc)!;
       r.n++;
     }
@@ -264,7 +338,7 @@ export function reportFacts(report: ScanReport, f: NonNullable<ScanReport['facts
 export interface Considered { path: string; service: string | null; framework: string | null; reason: string }
 
 const PKG_HANDLED = /^(express|koa|@koa\/router|koa-router|fastify|restify|hapi|@hapi\/hapi|@nestjs\/core)$/;
-const PKG_WORKER = /^(kafkajs|amqplib|amqp-connection-manager|sqs-consumer|@aws-sdk\/client-sqs|node-cron|node-schedule|cron|bullmq|bull|@nestjs\/(microservices|schedule))$/;
+const PKG_WORKER = /^(kafkajs|amqplib|amqp-connection-manager|sqs-consumer|@aws-sdk\/client-sqs|node-cron|node-schedule|cron|bullmq|bull|@nestjs\/(microservices|schedule)|@grpc\/grpc-js|grpc)$/;
 const BUILD_FILE = /^(package\.json|pom\.xml|build\.gradle(\.kts)?|go\.mod|.+\.csproj|requirements[\w.-]*\.txt|pyproject\.toml|Pipfile|setup\.py|setup\.cfg|manage\.py|Cargo\.toml|composer\.json|Gemfile|build\.sbt|mix\.exs)$/;
 
 /** Why a build file did not make its folder a service. */
@@ -286,14 +360,15 @@ function passedOver(ctx: Ctx, f: string): string {
       return 'package.json is not valid JSON';
     }
     const deps = Object.keys({ ...pkg?.dependencies, ...pkg?.devDependencies });
-    const other = deps.filter((d) => /^(vue|nuxt|@angular\/core|svelte|@sveltejs\/kit|hono|@apollo\/server|apollo-server|@grpc\/grpc-js|@feathersjs\/feathers|@loopback\/rest|@adonisjs\/core)$/.test(d));
+    const other = deps.filter((d) => /^(hono|@apollo\/server|apollo-server|@feathersjs\/feathers|@loopback\/rest|@adonisjs\/core)$/.test(d));
     if (other.length) return `package.json depends on ${other.join(', ')}, which no pack handles`;
     const worker = deps.filter((d) => PKG_WORKER.test(d));
     if (worker.length) return `package.json depends on ${worker.join(', ')}, but no consumer or scheduled job was found`;
     const fw = deps.find((d) => PKG_HANDLED.test(d));
     if (fw) return `package.json depends on ${fw}, but no pack made it a service`;
-    if (deps.includes('react-dom')) return 'package.json has react-dom without a page to mount on: a component library';
-    return `package.json has no server framework, React or worker dependency${pkg?.workspaces ? ' (workspace root)' : ''}`;
+    const ui = ['react-dom', 'vue', 'svelte', '@angular/core', 'solid-js', 'preact'].find((d) => deps.includes(d));
+    if (ui) return `package.json has ${ui} without a page to mount on: a component library`;
+    return `package.json has no server framework, browser framework or worker dependency${pkg?.workspaces ? ' (workspace root)' : ''}`;
   }
   if (name === 'pom.xml') {
     if (/<packaging>\s*pom\s*<\/packaging>/.test(text)) return 'pom.xml packaging=pom (parent)';
@@ -321,7 +396,7 @@ export function explainFolders(ctx: Ctx, services: any[], ignore: string[], libs
     // One reason per kind of build file: setup.py next to requirements.txt says nothing new.
     out.push({ path: rel, service: null, framework: null, reason: ignored ? 'ignored in .strataview.yml' : isTestPath(rel) ? 'test folder' : lib ? `library that is part of service ${lib}` : [...new Set(files.map((f) => passedOver(ctx, f)))].join('; ') });
   }
-  for (const p of ignore) if (!out.some((c) => c.path === p) && exists(path.join(ctx.root, p))) out.push({ path: p, service: null, framework: null, reason: 'ignored in .strataview.yml' });
+  for (const p of ignore) if (!out.some((c) => c.path === p) && statSync(path.join(ctx.root, p), { throwIfNoEntry: false })) out.push({ path: p, service: null, framework: null, reason: 'ignored in .strataview.yml' });
   // Source files no folder above accounts for, under their topmost folder. A parent or root build file does not account for them.
   const within = (rel: string, dir: string) => dir === '.' || rel === dir || rel.startsWith(`${dir}/`);
   const known = out.filter((c) => c.service || (c.path !== '.' && !/\(parent\)|\(workspace root\)/.test(c.reason))).map((c) => c.path);

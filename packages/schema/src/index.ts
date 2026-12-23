@@ -56,7 +56,7 @@ export const FieldSchema = Type.Recursive((This) =>
 );
 
 export const AuthN = Open({
-  mechanism: Str, // OAuth2_Bearer_JWT | JWT_Custom | mTLS_Client_Cert | API_Key | HMAC_Signature | Session_Cookie | IAM_SigV4 | None | Unknown
+  mechanism: Str, // OAuth2_Bearer_JWT | JWT_Custom | Bearer_Header_Custom | mTLS_Client_Cert | API_Key | HMAC_Signature | HTTP_Basic | HTTP_Digest | Session_Cookie | IAM_SigV4 | Custom_Filter | Custom_Middleware | None | Unknown | N/A
   issuer_or_verifier: OptStr,
   token_validation_checks: Type.Optional(Type.Array(Str)),
   source: Type.Optional(Source),
@@ -136,6 +136,7 @@ export const Service = Open({
   coverage: Type.Optional(Coverage),
   detected_by: OptStr, // why the scanner took this folder for a service, e.g. "package.json depends on express"
   renamed_from: OptStr, // name before a generic folder name was replaced, a declaration or a prefix applied
+  code_name: OptStr, // what the code alone calls it: no declaration, no prefix. Tells a renamed service from another one in its folder
   path_prefix: OptStr, // scan root of the push that owns the service, inside the git repo (null = the repo root)
   citations: Cites,
 });
@@ -144,14 +145,17 @@ export type Service = Static<typeof Service>;
 export const Endpoint = Open({
   key: Str,
   service: Str,
-  protocol: Type.Optional(Str), // REST | gRPC | GraphQL | WebSocket | Kafka_Consumer | RabbitMQ_Consumer | SQS_Consumer | Webhook
+  protocol: Type.Optional(Str), // REST | gRPC | GraphQL | SOAP | WebSocket | Kafka_Consumer | RabbitMQ_Consumer | SQS_Consumer | Webhook
   method: Str, // GET | POST | ... | WS | N/A
   /**
    * Normalized with {param} placeholders, or topic/queue name. "/x/**" takes everything below /x. WebSocket: the
    * connection path, then the event after a space ("/chat chat:send"); a second server on the same path is told apart
-   * by its port or name ("/ (port 8082)").
+   * by its port or name ("/ (port 8082)"). SOAP: the address, then the operation after a space ("/services/orders
+   * getOrder"). gRPC: "/package.Service/Method".
    */
   path: Str,
+  consumes: Type.Optional(Type.Array(Str)), // media types a method is limited to, when several share a verb and path
+  produces: Type.Optional(Type.Array(Str)),
   any_path: OptBool, // WebSocket: the server sets no path, so it accepts connections on any
   handshake: OptBool, // WebSocket: the connection itself, not one of its messages
   visibility: OptStr, // Public_Internet | Partner_External | BFF_Only | Internal_Mesh | Admin_Internal (derived when absent)
@@ -187,7 +191,7 @@ export const OutboundCall = Open({
   topic: OptStr,
   is_async: OptBool,
   listens: Type.Optional(Type.Union([Type.Array(Str), Type.Null()])), // WebSocket: events the client handles on this connection
-  runs_on: OptStr, // "server": code of a browser app that runs on its server (Next.js)
+  runs_on: OptStr, // "server": code of a browser app that runs on its server (Next.js, Nuxt, SvelteKit)
   auth: Type.Optional(
     Open({
       mechanism: OptStr,
@@ -245,7 +249,7 @@ export type DataStore = Static<typeof DataStore>;
 
 export const RoutingFact = Open({
   key: Str,
-  kind: Str, // env_var | compose_service | app_name | gateway_route | topic | manual
+  kind: Str, // env_var | compose_service | app_name | gateway_route | topic | manual (name: a host, or a URL whose path narrows it; value: the service)
   scope: OptStr, // service the fact belongs to (env var scope), or null for global
   name: Str, // env var name, hostname, route pattern
   value: OptStr, // env var value, target hostname/service
@@ -324,6 +328,11 @@ export const IngestBundle = Open({
     remote_url: OptStr, // origin remote, without credentials
     default_branch: OptStr, // the remote's default branch (origin/HEAD)
     dirty: OptBool, // working tree had uncommitted changes when scanned
+    /** Who named path_prefix: option | manifest | git; null = nobody, so the server cannot tell this scan folder from another. */
+    path_prefix_source: OptStr,
+    /** What decides service names (--service-prefix, .strataview.yml): an incremental scan must match the model's. */
+    scan_config: Type.Optional(Type.Union([Open({ service_prefix: OptStr, manifest: OptStr }), Type.Null()])),
+    complete: OptBool, // a scan with `changes` that lists every service of its folder all the same
     path_prefix: OptStr, // scan root inside the git repo; git path = path_prefix + "/" + citation file_path
     /** Incremental scans: names of all services in the scan folder, to notice names the map does not have. */
     service_names: Type.Optional(Type.Union([Type.Array(Str), Type.Null()])),

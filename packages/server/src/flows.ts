@@ -34,6 +34,8 @@ export interface Hop {
   note?: string;
   /** A message to clients already connected over a socket: it ends here by design, nothing is missing. */
   push?: boolean;
+  /** A message to a topic nobody in the map consumes: a gap in what was uploaded, not a target the scan failed to work out. */
+  topic?: boolean;
   /** Before the entry: a caller, gateway or origin. Its depth is minus its distance to the entry. */
   upstream?: boolean;
   passport: {
@@ -254,7 +256,7 @@ export function buildFlow(m: Model, entryKey: string, maxDepth = 10, opts: { ups
         authz: beyond, validation: beyond, at_rest: '—',
       },
       request_fields: call?.request_fields ?? [], response_fields: call?.response_fields ?? [],
-      warnings, note, ...(push ? { push } : {}),
+      warnings, note, ...(push ? { push } : {}), ...(kind === 'unresolved' && /^no consumer found for topic/.test(e.resolution.at(-1) ?? '') ? { topic: true } : {}),
       ...(e.categories?.length ? { categories: e.categories } : {}),
       ...(cond?.length ? { condition: cond } : {}),
       ...(before.length ? { protected_by: before } : {}),
@@ -283,7 +285,7 @@ export function buildFlow(m: Model, entryKey: string, maxDepth = 10, opts: { ups
       upstream: up.length,
       origins: up.filter((h) => h.kind === 'origin').length,
       leaves_map: hops.filter((h) => h.kind === 'unmapped').length,
-      unresolved: hops.filter((h) => h.kind === 'unresolved' || (h.kind === 'service' && !h.push)).length,
+      unresolved: hops.filter((h) => (h.kind === 'unresolved' && !h.topic) || (h.kind === 'service' && !h.push)).length,
       truncated: hops.reduce((a, h) => a + (h.truncated ?? 0), 0),
     },
     data_protection: fieldTrails(hops),

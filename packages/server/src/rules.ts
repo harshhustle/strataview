@@ -266,7 +266,7 @@ export function runRules(m: Model, triage: Map<string, any>): Finding[] {
         citations: confirmed ? [...(d.authz?.citations ?? []), ...cites].slice(0, 3) : cites, related: [],
       }, { ep, idParams });
     }
-    const hasBody = socket ? (d.request_schema ?? []).some((f: any) => f.location === 'message') : (d.request_schema ?? []).some((f: any) => (f.location ?? 'body') === 'body') && WRITE.has(d.method);
+    const hasBody = socket ? (d.request_schema ?? []).some((f: any) => f.location === 'message') : (d.request_schema ?? []).some((f: any) => (f.location ?? 'body') === 'body') && (WRITE.has(d.method) || d.method === 'ANY');
     const lib = d.input_validation?.library;
     if (hasBody && (lib === 'None' || unknown(lib))) {
       add('R04', {

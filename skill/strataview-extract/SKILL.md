@@ -45,8 +45,8 @@ cites everything, but it cannot judge intent. Your job is the judgment, with evi
    (`npm run scan -- <repoDir> --out skeleton.json && npm run push -- skeleton.json --org <org>` from the StrataView checkout), or ask the user to.
    The scan records the branch, commit, remote and path prefix; the server refuses a scan from a branch other than the
    tracked one, because it would overwrite the live model.
-   Read what the scan prints: its `note:` lines (also `source.scan_report` in the skeleton) list the code no pack could
-   read. That list is your work: see *Code the scanner could not read*. If services look wrong (missing, misnamed,
+   Read what the scan prints: its `note:` lines (also `source.scan_report` in the skeleton, and `strataview_list_repos` for
+   the last scan of each folder) list the code no pack could read. That list is your work: see *Code the scanner could not read*. If services look wrong (missing, misnamed,
    two with one name), run `npm run scan -- <repoDir> --explain` to see why each folder was or was not taken as a service.
 3. Skim the design documents and diagrams available for this repo (see below) to get the intended architecture
    before reading code; they tell you where to look.
@@ -57,7 +57,9 @@ cites everything, but it cannot judge intent. Your job is the judgment, with evi
    correct that instead: it wins over `host`.
    Never drop a call because its target is not in StrataView; the map shows where it leaves:
    - host known, service not uploaded: send the call with that host. It shows as "not in map" and names what to upload next.
-     An internal host on a public domain shows as a third party until the taxonomy's `internal_domains` lists the domain: tell the user.
+     An internal host on a public domain shows as a third party until someone says it is yours. When the tool answers that a
+     host is "probably your own API", check the cited calls and tell the user the two fixes it names (`internal_domains`, or
+     a `manual` routing fact). Do not rewrite those calls to another host.
    - third party: send the real host (`api.stripe.com`), not the SDK or product name.
    - cannot be determined: leave it unresolved, do not guess a host, and put what you tried in the call's `notes`.
 6. Judge what the parser cannot. Spend tokens here, in this order:
@@ -80,8 +82,8 @@ cites everything, but it cannot judge intent. Your job is the judgment, with evi
 
 ## Code the scanner could not read
 
-The scanner reads Java (Spring, JAX-RS / Jersey, servlets), Node.js, Python, Go, C# and React apps. Everything else,
-and anything it only half understood, is left for you, and it says so:
+The scanner reads Java (Spring, JAX-RS, SOAP, Struts, servlets), Node.js, Python, Go, C# and browser apps (React, Vue, Nuxt,
+Angular, Svelte, SvelteKit). Everything else, and anything it only half understood, is left for you, and it says so:
 
 - **Scan notes** (`note: 180 files use <framework>; no pack handles them`, `source files outside every service`): each
   names folders. Decide whether a folder is a service. If it is, add it (below); if it is a library or tooling, leave it.
@@ -92,16 +94,25 @@ and anything it only half understood, is left for you, and it says so:
   unknown coverage. Fill in its endpoints, calls and data stores with `strataview_upsert`; what you enter survives later
   scans. Declare it rather than upserting a service on your own, so that the scan and you agree on its name and folder.
   A wrong or generic service name is fixed the same way (`name` in the yml, or `--service-prefix`), never by renaming keys.
-- **Frontends** (React, Next.js, React Native) are services with tier `Frontend` and no endpoints. Their outbound calls have
+- **Frontends** (React, Vue, Angular, Svelte and the like) are services with tier `Frontend` and no endpoints,
+  except for API routes of Next.js, Nuxt and SvelteKit. Their outbound calls have
   `source_endpoint: null`; keep it null when you add or correct one. A same-origin path (`/api/users`) is linked on
-  method and path, so correct the `url_template` path and method rather than inventing a host. For a frontend the scanner
-  does not read (Angular, Vue, Svelte), declare it, then upsert its calls the same way.
+  method and path, so correct the `url_template` path and method rather than inventing a host. The scan
+  does not read calls written in Vue or Svelte markup (`@click="$fetch(...)"`): add those.
 - **WebSockets and other non-HTTP entry points** are endpoints with `protocol: "WebSocket"`, `method: "WS"` and the
-  connection path, plus the event or hub method after a space when there is one: `svc|WS|/chat chat:send`. Message
-  consumers and scheduled jobs keep `method: "N/A"` and the topic or job name as the path. Never key one by file and line.
-- **Java auth the parser could not follow** shows as `Unknown` with a note (Spring Security XML, a filter whose
-  exemptions it could not read, `@RolesAllowed` without the Jersey feature that enforces it). Read the filter or config,
-  then set `authn` / `authz` per endpoint with citations. A filter that lets some paths through is the usual gap: check
+  connection path, plus the event or hub method after a space when there is one: `svc|WS|/chat chat:send`. SOAP and gRPC
+  operations are `protocol: "SOAP"` with `svc|POST|/services/orders getOrder` and `protocol: "gRPC"` with
+  `/package.Service/Method`. Message consumers and scheduled jobs keep `method: "N/A"` and the topic or job name as the path. Never key one by file and line.
+- **gRPC client calls** are read. One with a placeholder host (`{Quotes address}`) is linked by method name when a single
+  service implements it. If it stays unresolved, set `url_template: "grpc://<host>/package.Service/Method"` (`grpcs` for
+  TLS) and keep `path` as the full method name.
+- **gRPC servers** in Go, C#, Python, Node.js, NestJS and Java are read. Not read: Kotlin and Scala, Connect, grpclib. Add
+  their methods as endpoints. An `Unknown` login on a gRPC endpoint means its server or interceptors could not be followed:
+  open the file in the notes, and check that the interceptor is on this server, refuses callers without a valid credential
+  with `UNAUTHENTICATED`, and does not skip this method.
+- **Auth the parser could not follow** shows as `Unknown` with a note that says why (a filter whose exemptions it could not
+  read, a setting with no value in the source, a check that asks a database or another service). Spring Security XML,
+  filters registered in code, middleware order and router scope are read: do not redo them. Read what the note names, then set `authn` / `authz` per endpoint with citations. A filter that lets some paths through is the usual gap: check
   every path it covers, not the filter as a whole.
 
 ## Cryptography

@@ -9,13 +9,18 @@
  *  - An incoming empty array does not erase a non-empty one.
  *  - An entity with a top-level `source` (crypto_asset) is judged as a whole: an incoming entity of lower
  *    precedence only fills fields that are empty or "Unknown".
- *  - mode "full": entities of the bundle's services that are absent from the bundle are marked removed. Services the
- *    bundle does not list stay, so folders of one repo pushed one by one (each with its own source.path_prefix) add up.
+ *  - mode "full": entities of the bundle's services that are absent from the bundle are marked removed. A scan also
+ *    removes the services an earlier scan of the same folder (repo + source.path_prefix) found and it no longer does:
+ *    deleted code, a folder now under `ignore`. Services of other folders stay, so folders pushed one by one add up.
+ *  - A service under a new name keeps what people and agents entered: it moves to the new name.
+ *  - "removed" is a status, not a delete: the row stays, locked values come back with the entity, and the push result
+ *    lists what a person or an agent had worked on (removed_work).
  */
 import { TypeCompiler } from '@sinclair/typebox/compiler';
 import { IngestBundle, DEFAULT_TAXONOMY, type Taxonomy } from '@strataview/schema';
 import type { Db } from './db.ts';
 import { applyChanges, type StaleFact } from './stale.ts';
+import type { OwnHost } from './linker.ts';
 
 const checker = TypeCompiler.Compile(IngestBundle);
 export const KINDS = ['service', 'endpoint', 'outbound_call', 'datastore', 'routing_fact', 'crypto_asset'] as const;
@@ -29,6 +34,8 @@ const BUNDLE_FIELD: Record<Kind, string> = {
   crypto_asset: 'crypto_assets',
 };
 const PREC: Record<string, number> = { parser: 0, import: 0, llm: 1, human: 2 };
+/** service "a", or services "a", "b", cut after eight. */
+const listed = (names: string[]) => `${names.length === 1 ? 'service' : 'services'} ${names.slice(0, 8).map((n) => `"${n}"`).join(', ')}${names.length > 8 ? ` and ${names.length - 8} more` : ''}`;
 const isEmpty = (v: any) => v == null || v === 'Unknown' || (Array.isArray(v) && v.length === 0);
 
 export interface EntityRow {
@@ -38,6 +45,7 @@ export interface EntityRow {
   data: any;
   locked_fields: string[];
   status: string;
+  first_run?: number | null;
 }
 
 export interface IngestResult {
@@ -52,6 +60,14 @@ export interface IngestResult {
   /** With `changes`: entities whose citations moved to the new commit, and judged facts whose cited code changed. */
   entities_reanchored?: number;
   stale_added?: number;
+  /** Services this scan of the folder no longer found, and so took off the map. */
+  removed_services?: string[];
+  /** Entities that left the map with values a person locked or a person or agent judged, and decisions about them that no longer apply. */
+  removed_work?: { kind: string; key: string; by: ('human' | 'llm')[]; what: string[] }[];
+  /** Services that kept that work under a new name. */
+  renamed_services?: { from: string; to: string; kept: number }[];
+  /** Set by the ingest route: public hosts that are probably the organisation's own API (probableOwnHosts). */
+  probably_own_api?: OwnHost[];
   /** Stale facts this bundle re-judged and so cleared. */
   stale_cleared?: number;
 }
@@ -70,7 +86,7 @@ export interface RepoRow {
   scanned_at: string | null;
 }
 /** The latest full scan of one folder of a repo: a monorepo scanned folder by folder has one per path_prefix. */
-export interface RepoScan { repo: string; path_prefix: string | null; commit_sha: string | null; branch: string | null; run: number; scanned_at: string; report: any }
+export interface RepoScan { repo: string; path_prefix: string | null; commit_sha: string | null; branch: string | null; run: number; scanned_at: string; report: any; /** Naming setup of that scan; null for scans before it was recorded. */ config?: { service_prefix: string; manifest: string | null } | null }
 /** The branch that feeds the live model: a person's choice, else the remote's default, else the first one scanned. */
 export const trackedBranch = (r: Pick<RepoRow, 'tracked_branch' | 'default_branch' | 'last_branch'> | undefined) =>
   r ? r.tracked_branch ?? r.default_branch ?? r.last_branch : null;
@@ -103,6 +119,41 @@ export const canon = (v: any): string =>
 const sameSha = (a: string, b: string) => a === b || a.startsWith(b) || b.startsWith(a);
 /** Whether an entity's data was pushed from the bundle's scan folder. Data from before path_prefix was recorded counts as such. */
 const samePrefix = (data: any, src: any) => data?.path_prefix === undefined || src?.path_prefix === undefined || (data.path_prefix ?? null) === (src.path_prefix ?? null);
+/** Both sides name their scan folder, and it is the same one. Needed before anything is taken off the map for being absent. */
+const surelySameFolder = (data: any, src: any) => data?.path_prefix !== undefined && src?.path_prefix !== undefined && (data.path_prefix ?? null) === (src.path_prefix ?? null);
+/** Whether the scan can say which folder of the repo it covered: git told it, or a person did. */
+const folderKnown = (src: any) => !!(src?.commit_sha || src?.path_prefix_source);
+/** Every object with a `source` of a person or an agent in an entity, as "/authn (human)". */
+function judgedIn(data: any): { by: 'human' | 'llm'; at: string }[] {
+  const out: { by: 'human' | 'llm'; at: string }[] = [];
+  const walk = (o: any, at: string) => {
+    if (!o || typeof o !== 'object') return;
+    if (!Array.isArray(o) && (o.source === 'human' || o.source === 'llm')) out.push({ by: o.source, at: at || '/' });
+    for (const [k, v] of Object.entries(o)) walk(v, `${at}/${k}`);
+  };
+  walk(data, '');
+  return out;
+}
+/** A key or reference that names a service, under its new name; "a->b" (a call's finding) on both sides. */
+function renamedKey(s: string, from: string, to: string): string {
+  if (s.includes('->')) return s.split('->').map((p) => renamedKey(p, from, to)).join('->');
+  if (s === from) return to;
+  if (s.startsWith(`${from}|`) || s.startsWith(`${from}#`)) return to + s.slice(from.length);
+  // Calls: "<file>:<line>@<service or endpoint key>".
+  const at = /^.*?:\d+[^@]*@/.exec(s)?.[0];
+  const rest = at ? s.slice(at.length) : '';
+  return at && (rest === from || rest.startsWith(`${from}|`) || rest.startsWith(`${from}#`)) ? at + to + rest.slice(from.length) : s;
+}
+/** An entity of a service under the service's new name: its key, its owner and every reference to the old name. */
+function renamed(kind: Kind, data: any, from: string, to: string): any {
+  const walk = (o: any, k?: string): any =>
+    typeof o === 'string' ? (k && /^(key|service|scope|source_endpoint|target_ref|endpoint)$/.test(k) ? renamedKey(o, from, to) : o)
+    : Array.isArray(o) ? o.map((x) => walk(x)) : o && typeof o === 'object' ? Object.fromEntries(Object.entries(o).map(([n, v]) => [n, walk(v, n)])) : o;
+  const out = walk(data);
+  if (kind === 'service') out.name = to;
+  if (kind === 'routing_fact') out.key = String(data.key).startsWith(`${data.kind}|${from}|`) ? `${data.kind}|${to}|${String(data.key).slice(data.kind.length + from.length + 2)}` : data.key;
+  return out;
+}
 /** Path of a service's folder from the git root. */
 const gitPath = (prefix: string | null | undefined, repoPath: string | null | undefined) => [prefix, repoPath].filter((p) => p && p !== '.').join('/');
 const getPtr = (o: any, ptr: string) => ptr.split('/').filter(Boolean).reduce((a, k) => (a == null ? a : a[k]), o);
@@ -188,10 +239,21 @@ export class Store {
   }
 
   async loadEntities(org: string, includeRemoved = false): Promise<EntityRow[]> {
-    return this.db.query<EntityRow>(
+    const rows = await this.db.query<EntityRow>(
       `SELECT kind, key, service, data, locked_fields, status FROM entities WHERE org_id=$1 ${includeRemoved ? '' : `AND status='active'`}`,
       [org],
     );
+    // Citation paths start at the scan folder. For a repo scanned folder by folder each citation says which one, so
+    // whoever shows it (a source link, a report) can name the file from the repo root. Never stored: the folder can change.
+    const at = new Map(rows.filter((r) => r.kind === 'service').map((r) => [r.key, r.data]));
+    for (const r of rows) {
+      const s = r.kind === 'service' ? r.data : at.get(r.service ?? '') ?? (r.kind === 'routing_fact' ? r.data : null);
+      for (const c of citationsIn(r.data)) {
+        delete c.path_prefix;
+        if (s?.path_prefix && (!c.repo || !s.repo || c.repo === s.repo)) c.path_prefix = s.path_prefix;
+      }
+    }
+    return rows;
   }
 
   async listRepos(org: string): Promise<RepoRow[]> {
@@ -205,7 +267,7 @@ export class Store {
   async listScans(org: string): Promise<RepoScan[]> {
     return this.db.query<RepoScan>(
       `SELECT DISTINCT ON (repo, COALESCE(summary->'scan'->>'path_prefix', ''))
-         repo, summary->'scan'->>'path_prefix' AS path_prefix, commit_sha, summary->'scan'->>'branch' AS branch, id AS run, created_at AS scanned_at, summary->'scan'->'report' AS report
+         repo, summary->'scan'->>'path_prefix' AS path_prefix, commit_sha, summary->'scan'->>'branch' AS branch, id AS run, created_at AS scanned_at, summary->'scan'->'report' AS report, summary->'scan'->'config' AS config
        FROM runs WHERE org_id=$1 AND mode='full' AND repo IS NOT NULL AND summary->'scan' IS NOT NULL
        ORDER BY repo, COALESCE(summary->'scan'->>'path_prefix', ''), id DESC`,
       [org],
@@ -299,14 +361,14 @@ export class Store {
     await this.ensureOrg(org);
 
     const existingRows = await this.db.query<EntityRow>(
-      `SELECT kind, key, service, data, locked_fields, status FROM entities WHERE org_id=$1`,
+      `SELECT kind, key, service, data, locked_fields, status, first_run FROM entities WHERE org_id=$1`,
       [org],
     );
     const prov = await this.checkProvenance(org, bundle, existingRows, opts);
     if (prov.warnings.length) result.warnings = prov.warnings;
     if (prov.errors.length) return { ...result, errors: prov.errors };
     const existing = new Map(existingRows.map((r) => [`${r.kind}\u0000${r.key}`, r]));
-    const writes: { kind: Kind; key: string; service: string | null; data: any; status: string; isNew: boolean }[] = [];
+    const writes: { kind: Kind; key: string; service: string | null; data: any; status: string; isNew: boolean; /** Set for an entity that moved to a new service name. */ from?: EntityRow }[] = [];
     const seen = new Set<string>();
 
     // A diff since the model's commit: move still-valid citations to the new commit, collect judged facts whose code changed.
@@ -332,7 +394,99 @@ export class Store {
         row.data = data;
       }
       result.stale_added = stale.length;
+      // A partial scan with another naming setup would leave every service it did not send under its old name, next to the new ones.
+      const was = scanned?.config, is = src.scan_config;
+      if (was && is && !src.complete) {
+        const why = (was.service_prefix ?? '') !== (is.service_prefix ?? '') ? `the service prefix is "${is.service_prefix ?? ''}" but the model's scan used "${was.service_prefix ?? ''}"` : (was.manifest ?? null) !== (is.manifest ?? null) ? '.strataview.yml is not the one of the model\'s scan' : null;
+        if (why) return { ...result, errors: [`${why}, so services this incremental scan did not send may have other names now. Run a full scan (without --since), or scan --since model with --org and --token, which notices and sends every service.`] };
+      }
     }
+
+    // Which services of this scan folder are gone, and which only have another name now.
+    const svcs = new Set<string>((bundle.services ?? []).map((s: any) => s.name));
+    const isScan = bundle.mode === 'full' && src.connector === 'ci_cli' && !!src.repo;
+    const gone = new Set<string>();
+    const moved = new Map<string, string>();
+    const replaced = new Map<string, string>(); // a service that is gone -> the one in its folder now, not known to be the same
+    if (bundle.mode === 'full') {
+      // An incremental scan cannot list a service whose whole folder was deleted: remove it and everything it owns.
+      const deletedDirs: string[] = (bundle.changes?.deleted_dirs ?? []).map((d: string) => d.replace(/\/$/, ''));
+      if (deletedDirs.length && src.repo)
+        for (const r of existingRows) {
+          if (r.kind !== 'service' || r.status !== 'active' || r.data?.repo !== src.repo || svcs.has(r.key) || !samePrefix(r.data, src)) continue;
+          const dir = String(r.data?.repo_path ?? '.').replace(/\/$/, '');
+          if (dir !== '.' && deletedDirs.some((d) => dir === d || dir.startsWith(`${d}/`))) gone.add(r.key);
+        }
+    }
+    if (isScan) {
+      const byPath = new Map<string, any[]>();
+      for (const s of bundle.services ?? []) byPath.set(s.repo_path ?? '.', [...(byPath.get(s.repo_path ?? '.') ?? []), s]);
+      const named = new Set<string>(Array.isArray(src.service_names) ? src.service_names : []);
+      // Whether the scan tells every service of its folder: a full one does, an incremental one when its names were made the same way.
+      const was = (await this.listScans(org)).find((r) => r.repo === src.repo && (r.path_prefix ?? null) === (src.path_prefix ?? null))?.config;
+      const tellsAll = !bundle.changes || src.complete || (was && src.scan_config && Array.isArray(src.service_names));
+      const unsure: string[] = [];
+      const bare = (name: string, prefix: string | undefined) => (prefix && name.startsWith(prefix) ? name.slice(prefix.length) : name);
+      /**
+       * Whether only the naming setup changed: without declaration and prefix, both are the same name. The folder alone
+       * proves nothing. An unrelated service written in its place would inherit a person's "authenticated" or accepted risk.
+       */
+      const sameService = (old: EntityRow, s: any) => {
+        const [a, b] = [bare(old.key, was?.service_prefix), bare(s.name, src.scan_config?.service_prefix)];
+        return a === b || a === s.code_name || (!!old.data?.code_name && old.data.code_name === b);
+      };
+      for (const r of existingRows) {
+        if (r.kind !== 'service' || r.status !== 'active' || r.data?.repo !== src.repo || svcs.has(r.key) || named.has(r.key) || gone.has(r.key) || !samePrefix(r.data, src)) continue;
+        const here = byPath.get(r.data?.repo_path ?? '.') ?? [];
+        // Without a known folder the service at "." may be that of any folder pushed before.
+        if (!folderKnown(src)) {
+          const now = here.find((s) => s.renamed_from === r.key);
+          if (now) (result.warnings ??= []).push(`service "${now.name}" was called "${r.key}" before; if the "${r.key}" on the map is the same service, it is now there twice. It is kept because this scan has no git information and no --path-prefix to tell its folder from another one.`);
+          else if (r.data?.detected_by) unsure.push(r.key);
+          continue;
+        }
+        // One of these has taken its place: it knows the old name, or is the one service there now, and a new one.
+        const now = here.find((s) => s.renamed_from === r.key || s.aliases?.includes(r.key)) ?? (here.length === 1 && r.data?.detected_by && surelySameFolder(r.data, src) && existing.get(`service\u0000${here[0].name}`)?.status !== 'active' ? here[0] : null);
+        if (now) {
+          gone.add(r.key);
+          // Two old entries of one service, or a new entry that is already there: only one can hand its work over.
+          if (!sameService(r, now)) replaced.set(r.key, now.name);
+          else if (existing.get(`service\u0000${now.name}`)?.status !== 'active' && ![...moved.values()].includes(now.name)) moved.set(r.key, now.name);
+        } else if (tellsAll && r.data?.detected_by) {
+          if (surelySameFolder(r.data, src)) gone.add(r.key);
+          else unsure.push(r.key);
+        }
+      }
+      if (unsure.length && tellsAll)
+        (result.warnings ??= []).push(`${listed(unsure)} of repo "${src.repo}" ${unsure.length === 1 ? 'is' : 'are'} on the map but not in this scan. ${folderKnown(src) ? `${unsure.length === 1 ? 'It was' : 'They were'} pushed without a known scan folder` : 'This scan names no folder'}, so ${unsure.length === 1 ? 'it may belong' : 'they may belong'} to another folder and ${unsure.length === 1 ? 'was' : 'were'} kept. Scan a git checkout or pass --path-prefix, and the server removes what a folder no longer holds.`);
+    }
+    // Entities that an agent, a person or an import entered: a scan that does not see them proves nothing about them.
+    const byHand = new Set<string>();
+    if (isScan)
+      for (const r of await this.db.query<{ kind: Kind; key: string }>(
+        `SELECT e.kind, e.key FROM entities e LEFT JOIN runs r ON r.id=e.first_run WHERE e.org_id=$1 AND e.status='active' AND r.connector IS DISTINCT FROM 'ci_cli' AND e.service=ANY($2)`,
+        [org, [...svcs, ...gone]],
+      )) byHand.add(`${r.kind}\u0000${r.key}`);
+    /** Work of a person or an agent in an entity: locks, judged values, or the entity as a whole. */
+    const workIn = (r: EntityRow) => {
+      const locks = (r.locked_fields ?? []).map((l) => ({ by: 'human' as const, at: `${l} (locked)` }));
+      const work = [...locks, ...judgedIn(r.data).filter((j) => !(r.locked_fields ?? []).some((l) => j.at === l || j.at.startsWith(`${l}/`)))];
+      return work.length || !byHand.has(`${r.kind}\u0000${r.key}`) || r.data?.source === 'import' ? work : [{ by: 'llm' as const, at: 'entered by hand or by an agent' }];
+    };
+    // Under a new name a service keeps that work: each such entity stands in as the earlier state of the renamed one.
+    const carried = new Map<string, EntityRow>(); // id under the new name -> the old row
+    const kept = new Map<string, string>(); // old id -> new key
+    for (const r of moved.size ? existingRows : []) {
+      const from = r.kind === 'service' ? r.key : r.service ?? '', to = moved.get(from);
+      if (!to || r.status !== 'active' || !workIn(r).length) continue;
+      const data = renamed(r.kind, r.data, from, to);
+      const id = `${r.kind}\u0000${keyOf(r.kind, data)}`;
+      if (existing.get(id)?.status === 'active') continue;
+      if (byHand.has(`${r.kind}\u0000${r.key}`)) byHand.add(id);
+      existing.set(id, { ...r, key: keyOf(r.kind, data), service: to, data });
+      carried.set(id, r);
+    }
+    if (moved.size) result.renamed_services = [...moved].map(([from, to]) => ({ from, to, kept: 0 }));
 
     // Services this bundle names without having read their code (declared in .strataview.yml, or in a framework no pack
     // understands): what agents and people entered there is all there is, so a full push must not clear it. What an
@@ -344,17 +498,20 @@ export class Store {
     const entered = new Set<string>(); // entities of those services that no scan created
     const measured = new Set<string>(); // of those, services whose stored coverage counts what a scan extracted
     if (filled.size) {
+      const old = [...moved].filter(([, to]) => filled.has(to)).map(([from]) => from);
       const rows = await this.db.query<{ kind: Kind; key: string; service: string; connector: string | null }>(
         `SELECT e.kind, e.key, e.service, r.connector FROM entities e LEFT JOIN runs r ON r.id=e.first_run
          WHERE e.org_id=$1 AND e.status='active' AND e.kind IN ('endpoint','outbound_call','datastore') AND e.service=ANY($2)`,
-        [org, [...filled]],
+        [org, [...filled, ...old]],
       );
       for (const r of rows) {
+        const to = moved.get(r.service);
+        if (to) Object.assign(r, { key: renamedKey(r.key, r.service, to), service: to });
         if (r.connector !== 'ci_cli') entered.add(`${r.kind}\u0000${r.key}`);
         else if (r.kind === 'endpoint') measured.add(r.service);
       }
     }
-    const hasEntered = new Set(existingRows.filter((r) => r.kind === 'endpoint' && entered.has(`endpoint\u0000${r.key}`)).map((r) => r.service));
+    const hasEntered = new Set([...existing.values()].filter((r) => r.kind === 'endpoint' && entered.has(`endpoint\u0000${r.key}`)).map((r) => r.service));
     for (const s of bundle.services ?? []) {
       const prev = existing.get(`service\u0000${s.name}`);
       if (prev?.status !== 'active' || !src.repo || prev.data?.repo !== src.repo || samePrefix(prev.data, src)) continue;
@@ -379,10 +536,19 @@ export class Store {
         }
         const skipped: string[] = [];
         const keepCoverage = kind === 'service' && hasEntered.has(key) && !measured.has(key) && prev.status === 'active' && prev.data?.coverage?.expected_endpoints > 0;
-        const merged = mergeEntity(prev.status === 'active' ? prev.data : {}, keepCoverage ? { ...item, coverage: prev.data.coverage } : item, prev.locked_fields ?? [], skipped);
+        // One that was removed starts afresh, but what a person locked still holds.
+        const back = prev.status === 'active' ? prev.data : {};
+        if (prev.status !== 'active') for (const l of prev.locked_fields ?? []) if (getPtr(prev.data, l) !== undefined) setPtr(back, l, structuredClone(getPtr(prev.data, l)));
+        const from = carried.get(id);
+        if (from) kept.set(`${from.kind}\u0000${from.key}`, key);
+        const merged = mergeEntity(back, keepCoverage ? { ...item, coverage: prev.data.coverage } : item, prev.locked_fields ?? [], skipped);
         skipped.forEach((p) => result.locked_skipped.push({ kind, key, path: p }));
         const fields = changedFields(original.get(id) ?? prev.data, merged);
-        if (fields.length || prev.status !== 'active') {
+        if (from) {
+          c.added++;
+          result.diff.push({ kind, key, change: 'added' });
+          writes.push({ kind, key, service: serviceOf(kind, merged), data: merged, status: 'active', isNew: true, from });
+        } else if (fields.length || prev.status !== 'active') {
           c.changed++;
           result.diff.push({ kind, key, change: 'changed', fields });
           writes.push({ kind, key, service: serviceOf(kind, merged), data: merged, status: 'active', isNew: false });
@@ -390,39 +556,18 @@ export class Store {
       }
     }
 
+    // Entered by hand under the old name, and not something a scan would find: it moves as it is.
+    for (const [id, from] of carried) {
+      if (seen.has(id) || !(entered.has(id) || (from.kind === 'routing_fact' && byHand.has(id)) || (from.kind === 'crypto_asset' && from.data?.source && from.data.source !== 'parser'))) continue;
+      const r = existing.get(id)!;
+      seen.add(id);
+      kept.set(`${from.kind}\u0000${from.key}`, r.key);
+      result.counts[r.kind].added++;
+      result.diff.push({ kind: r.kind, key: r.key, change: 'added' });
+      writes.push({ kind: r.kind, key: r.key, service: r.service, data: r.data, status: 'active', isNew: true, from });
+    }
+
     if (bundle.mode === 'full') {
-      const svcs = new Set<string>((bundle.services ?? []).map((s: any) => s.name));
-      // An incremental scan cannot list a service whose whole folder was deleted: remove it and everything it owns.
-      const gone = new Set<string>();
-      const deletedDirs: string[] = (bundle.changes?.deleted_dirs ?? []).map((d: string) => d.replace(/\/$/, ''));
-      if (deletedDirs.length && src.repo)
-        for (const r of existingRows) {
-          if (r.kind !== 'service' || r.status !== 'active' || r.data?.repo !== src.repo || svcs.has(r.key) || !samePrefix(r.data, src)) continue;
-          const dir = String(r.data?.repo_path ?? '.').replace(/\/$/, '');
-          if (dir !== '.' && deletedDirs.some((d) => dir === d || dir.startsWith(`${d}/`))) gone.add(r.key);
-        }
-      // A service the scanner now gives another name: the old entry of the same folder goes, unless someone worked on it.
-      const byPath = new Map<string, any[]>();
-      for (const s of bundle.services ?? []) byPath.set(s.repo_path ?? '.', [...(byPath.get(s.repo_path ?? '.') ?? []), s]);
-      if (src.connector === 'ci_cli' && src.repo) {
-        const grouped = new Set((await this.db.query<{ service: string }>(`SELECT DISTINCT service FROM grouping_choices WHERE org_id=$1`, [org])).map((r) => r.service));
-        for (const r of existingRows) {
-          if (r.kind !== 'service' || r.status !== 'active' || r.data?.repo !== src.repo || svcs.has(r.key) || !samePrefix(r.data, src)) continue;
-          // Without git the scan folder is unknown: the service at "." may be that of any folder pushed before.
-          if (!src.commit_sha) {
-            const now = byPath.get(r.data?.repo_path ?? '.')?.find((s) => s.renamed_from === r.key);
-            if (now) (result.warnings ??= []).push(`service "${now.name}" was called "${r.key}" before; if the "${r.key}" on the map is the same service, it is now there twice. It is kept because this scan has no git information to tell its folder from another one.`);
-            continue;
-          }
-          const here = byPath.get(r.data?.repo_path ?? '.') ?? [];
-          // The old name among the aliases proves it; else the scanner must have made the entry and see one service there now.
-          const now = here.find((s) => s.renamed_from === r.key || s.aliases?.includes(r.key)) ?? (here.length === 1 && r.data?.detected_by ? here[0] : null);
-          if (!now) continue;
-          const judged = grouped.has(r.key) || existingRows.some((x) => x.service === r.key && x.status === 'active' && (x.locked_fields?.length || /"source":"(llm|human)"/.test(JSON.stringify(x.data))));
-          if (judged) (result.warnings ??= []).push(`service "${r.key}" is now called "${now.name}". The old entry stays on the map because an agent or a person edited it. To keep that work, declare the old name for ${r.data?.repo_path ?? '.'} in .strataview.yml.`);
-          else gone.add(r.key);
-        }
-      }
       const bundleFacts = new Set((bundle.routing_facts ?? []).map((f: any) => `${f.kind}\u0000${f.name}\u0000${f.citations?.[0]?.file_path}`));
       /** A scanner fact of no service of its scan that this scan of the same folder no longer has, or now gives to a service. */
       const factGone = (r: EntityRow) => {
@@ -446,11 +591,14 @@ export class Store {
         }
         if (r.status !== 'active' || r.kind === 'service' || !r.service || !(svcs.has(r.service) || gone.has(r.service))) continue;
         if (seen.has(`${r.kind}\u0000${r.key}`)) continue;
-        if (entered.has(`${r.kind}\u0000${r.key}`)) continue;
+        const owned = !gone.has(r.service); // what a removed service held goes with it, whoever entered it
+        if (owned && entered.has(`${r.kind}\u0000${r.key}`)) continue;
+        // A manual host mapping or a value an agent entered: no scan finds it, so none can miss it.
+        if (owned && r.kind === 'routing_fact' && byHand.has(`${r.kind}\u0000${r.key}`)) continue;
         // A compose file in one folder may set variables of a service another folder holds: that folder's scan leaves them.
         if (r.kind === 'routing_fact' && !samePrefix(r.data, src)) continue;
         // Crypto assets from an import, an agent or a person are not the parser's to remove (replace_import and stale facts cover them).
-        if (r.kind === 'crypto_asset' && r.data?.source && r.data.source !== 'parser') continue;
+        if (owned && r.kind === 'crypto_asset' && r.data?.source && r.data.source !== 'parser') continue;
         result.counts[r.kind].removed++;
         result.diff.push({ kind: r.kind, key: r.key, change: 'removed' });
         writes.push({ kind: r.kind, key: r.key, service: r.service, data: r.data, status: 'removed', isNew: false });
@@ -499,15 +647,53 @@ export class Store {
       }
     }
     const removedIds = new Set(writes.filter((w) => w.status === 'removed').map((w) => `${w.kind}\u0000${w.key}`));
-    for (const st of openStale) if (removedIds.has(`${st.kind}\u0000${st.key}`)) clear.push(st);
+    // A judged fact that moved to a new name takes its "needs another look" along.
+    const newName = (st: { kind: string; key: string }) => kept.get(`${st.kind}\u0000${st.key}`);
+    for (const st of stale) {
+      const to = newName(st);
+      if (to) Object.assign(st, { key: to, service: moved.get(st.service ?? '') ?? st.service });
+    }
+    const movedStale = openStale.filter((st) => newName(st) && !clear.includes(st));
+    for (const st of openStale) if (!newName(st) && removedIds.has(`${st.kind}\u0000${st.key}`)) clear.push(st);
     result.stale_cleared = clear.length || undefined;
+
+    // What people and agents had worked on must not leave the map unsaid.
+    const review = isScan && removedIds.size ? await this.reviewIds(org) : [];
+    const lost = new Map<string, NonNullable<IngestResult['removed_work']>[number]>();
+    for (const w of writes) {
+      if (w.status !== 'removed' || kept.has(`${w.kind}\u0000${w.key}`)) continue;
+      const row = existing.get(`${w.kind}\u0000${w.key}`)!;
+      const to = moved.get(w.service ?? '');
+      // Decisions move with a renamed service, but only what is still there under the new name can use them.
+      const follows = to && seen.has(`${w.kind}\u0000${keyOf(w.kind, renamed(w.kind, w.data, w.service!, to))}`);
+      const about = follows ? [] : review.filter((x) => x.target === w.key || x.target.startsWith(`${w.key}#`) || x.target.startsWith(`${w.key}->`));
+      const work = [...workIn(row), ...about.map((x) => ({ by: 'human' as const, at: x.what }))];
+      if (work.length) lost.set(`${w.kind}\u0000${w.key}`, { kind: w.kind, key: w.key, by: [...new Set(work.map((x) => x.by))], what: [...new Set(work.map((x) => x.at))] });
+    }
+    if (lost.size) result.removed_work = [...lost.values()].sort((a, b) => Number(b.by.includes('human')) - Number(a.by.includes('human')) || a.key.localeCompare(b.key)).slice(0, 200);
+    for (const x of result.renamed_services ?? []) x.kept = [...kept.keys()].filter((id) => { const r = existing.get(id)!; return (r.kind === 'service' ? r.key : r.service) === x.from; }).length;
+    const took = (result.renamed_services ?? []).filter((x) => x.kept);
+    if (took.length)
+      (result.warnings ??= []).push(`${took.map((x) => `"${x.from}" is now called "${x.to}"`).join(', ')}: what people and agents entered there was kept, as only .strataview.yml or the prefix changed the name. If the code was replaced as well, check those entries.`);
+    const off = [...gone].filter((n) => !moved.has(n)).sort();
+    if (isScan && off.length) {
+      result.removed_services = off;
+      (result.warnings ??= []).push(`${listed(off)} of repo "${src.repo}" ${off.length === 1 ? 'was' : 'were'} removed from the map: this scan of ${src.path_prefix ? `folder "${src.path_prefix}"` : 'the repo'} no longer finds ${off.length === 1 ? 'it' : 'them'} (code deleted, renamed or ignored).`);
+    }
+    const swapped = [...replaced].filter(([n]) => [...lost.values()].some((x) => existing.get(`${x.kind}\u0000${x.key}`)?.service === n || x.key === n));
+    if (swapped.length)
+      (result.warnings ??= []).push(`${swapped.map(([a, b]) => `The folder of "${a}" now holds "${b}"`).join('. ')}. Nothing in the code shows that it is the same service under another name, so nothing was carried over. If it is, enter what removed_work lists again.`);
+    if (isScan && lost.size) {
+      const n = [...lost.values()].filter((x) => x.by.includes('human')).length;
+      (result.warnings ??= []).push(`${lost.size} removed ${lost.size === 1 ? 'entity' : 'entities'} held work of a person or an agent${n ? ` (${n} edited or decided by a person)` : ''}: see removed_work. ${lost.size === 1 ? 'It is' : 'They are'} kept in the database; locked values and decisions apply again if the code comes back under the same name.`);
+    }
 
     if (opts.dryRun) return result;
 
     const s = bundle.source ?? {};
     const summary: Record<string, any> = Object.fromEntries(Object.entries(result.counts).filter(([, v]) => v.added + v.changed + v.removed > 0));
     // Kept per run: which folder was scanned, and what the scan could not read.
-    if (bundle.mode === 'full' && s.connector === 'ci_cli' && s.repo) summary.scan = { path_prefix: s.path_prefix ?? null, branch: s.branch ?? null, report: s.scan_report ?? null };
+    if (bundle.mode === 'full' && s.connector === 'ci_cli' && s.repo) summary.scan = { path_prefix: s.path_prefix ?? null, branch: s.branch ?? null, report: s.scan_report ?? null, config: s.scan_config ?? null };
     const run = await this.db.query<{ id: number }>(
       `INSERT INTO runs(org_id, connector, agent_name, agent_version, repo, commit_sha, mode, summary, diff)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id`,
@@ -518,13 +704,18 @@ export class Store {
     result.run_id = runId;
     for (const w of writes) {
       await this.db.query(
-        `INSERT INTO entities(org_id, kind, key, service, data, status, first_run, last_run, updated_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$7, now())
+        `INSERT INTO entities(org_id, kind, key, service, data, status, first_run, last_run, updated_at, locked_fields)
+         VALUES ($1,$2,$3,$4,$5,$6,COALESCE($8::int,$7),$7, now(), COALESCE($9::jsonb,'[]'))
          ON CONFLICT (org_id, kind, key) DO UPDATE SET service=$4, data=$5, status=$6, last_run=$7, updated_at=now(),
-           first_run=CASE WHEN entities.status='removed' AND $6='active' THEN $7 ELSE entities.first_run END`,
-        [org, w.kind, w.key, w.service, JSON.stringify(w.data), w.status, runId],
+           first_run=CASE WHEN entities.status='removed' AND $6='active' THEN COALESCE($8::int,$7) ELSE entities.first_run END,
+           locked_fields=COALESCE($9::jsonb, entities.locked_fields)`,
+        [org, w.kind, w.key, w.service, JSON.stringify(w.data), w.status, runId, w.from?.first_run ?? null, w.from ? JSON.stringify(w.from.locked_fields ?? []) : null],
       );
     }
+    for (const [from, to] of moved) await this.moveDecisions(org, from, to);
+    for (const st of movedStale)
+      await this.db.query(`UPDATE stale_facts SET key=$5, service=COALESCE($6, service) WHERE org_id=$1 AND kind=$2 AND key=$3 AND pointer=$4 AND NOT EXISTS (SELECT 1 FROM stale_facts x WHERE x.org_id=$1 AND x.kind=$2 AND x.key=$5 AND x.pointer=$4)`,
+        [org, st.kind, st.key, st.pointer, newName(st), writes.find((w) => w.from && w.kind === st.kind && w.key === newName(st))?.service ?? null]);
     for (const st of clear) await this.db.query(`DELETE FROM stale_facts WHERE org_id=$1 AND kind=$2 AND key=$3 AND pointer=$4`, [org, st.kind, st.key, st.pointer]);
     for (const st of stale.filter((x) => !removedIds.has(`${x.kind}\u0000${x.key}`)))
       await this.db.query(
@@ -537,6 +728,36 @@ export class Store {
     await this.recordRepo(org, bundle, runId);
     this.bump(org);
     return result;
+  }
+
+  /** What each finding triage, threat decision and added threat is about. */
+  private async reviewIds(org: string): Promise<{ target: string; what: string }[]> {
+    const rest = (id: string) => id.slice(id.indexOf('|') + 1); // "<rule>|<target key>", "TM-C-<n>|<target key>"
+    const [t, d, c] = await Promise.all([
+      this.db.query<{ id: string; status: string }>(`SELECT finding_id AS id, status FROM finding_triage WHERE org_id=$1 AND status<>'Open'`, [org]),
+      this.db.query<{ id: string; status: string }>(`SELECT threat_id AS id, status FROM threat_decisions WHERE org_id=$1`, [org]),
+      this.db.query<{ key: string; title: string }>(`SELECT target_key AS key, title FROM custom_threats WHERE org_id=$1`, [org]),
+    ]);
+    return [
+      ...t.map((x) => ({ target: rest(x.id), what: `finding ${x.id.split('|')[0]} marked ${x.status.replace(/_/g, ' ')}` })),
+      ...d.map((x) => ({ target: rest(x.id), what: `decision on threat ${x.id.split('|')[0]}: ${x.status.replace(/_/g, ' ')}` })),
+      ...c.map((x) => ({ target: x.key, what: `added threat "${x.title}"` })),
+    ];
+  }
+
+  /** A renamed service keeps its grouping, finding triage, threat decisions, added threats and sign-offs. What the new name already has wins. */
+  private async moveDecisions(org: string, from: string, to: string) {
+    await this.db.query(
+      `INSERT INTO grouping_choices(org_id, service, source, tier, domain, rationale, run_label, updated_at)
+         SELECT org_id, $3, source, tier, domain, rationale, run_label, updated_at FROM grouping_choices WHERE org_id=$1 AND service=$2 ON CONFLICT DO NOTHING`, [org, from, to]);
+    for (const [table, col] of [['finding_triage', 'finding_id'], ['threat_decisions', 'threat_id'], ['custom_threats', 'target_key'], ['threat_signoffs', 'key']]) {
+      const ids = await this.db.query<{ id: string }>(`SELECT DISTINCT ${col} AS id FROM ${table} WHERE org_id=$1`, [org]);
+      for (const { id } of ids) {
+        const lead = /_id$/.test(col) ? id.slice(0, id.indexOf('|') + 1) : '';
+        const now = lead + renamedKey(id.slice(lead.length), from, to);
+        if (now !== id) await this.db.query(`UPDATE ${table} SET ${col}=$3 WHERE org_id=$1 AND ${col}=$2${lead ? ` AND NOT EXISTS (SELECT 1 FROM ${table} x WHERE x.org_id=$1 AND x.${col}=$3)` : ''}`, [org, id, now]);
+      }
+    }
   }
 
   /** Judged facts whose cited code changed since they were judged, oldest first. */

@@ -211,15 +211,15 @@ test('the rename routine carries a name through every entity kind and the reach 
 
 test('scan --explain lists every folder with its reason and writes nothing', () =>
   withTree(
-    { ...express('orders', 'orders', '/x'), 'tools/package.json': { name: 'tools' }, 'parent/pom.xml': '<project><packaging>pom</packaging></project>', 'ui/package.json': { name: 'ui', dependencies: { vue: '3' } }, 'lib/go.mod': 'module x/lib\n' },
+    { ...express('orders', 'orders', '/x'), 'tools/package.json': { name: 'tools' }, 'parent/pom.xml': '<project><packaging>pom</packaging></project>', 'ui/package.json': { name: 'ui', dependencies: { hono: '4' } }, 'lib/go.mod': 'module x/lib\n' },
     (root) => {
       const cli = path.join(path.dirname(fileURLToPath(import.meta.url)), '../../cli/src/index.ts');
       const r = spawnSync(process.execPath, ['--import', 'tsx', cli, 'scan', '--explain', root], { encoding: 'utf8' });
       assert.equal(r.status, 0, r.stderr);
       assert.match(r.stdout, /service +orders +orders \(express\)/);
-      assert.match(r.stdout, /passed +tools +package\.json has no server framework, React or worker dependency/);
+      assert.match(r.stdout, /passed +tools +package\.json has no server framework, browser framework or worker dependency/);
       assert.match(r.stdout, /passed +parent +pom\.xml packaging=pom \(parent\)/);
-      assert.match(r.stdout, /passed +ui +package\.json depends on vue, which no pack handles/);
+      assert.match(r.stdout, /passed +ui +package\.json depends on hono, which no pack handles/);
       assert.match(r.stdout, /passed +lib +go\.mod names no HTTP router/);
       assert.ok(!existsSync(path.join(root, '.strataview')));
     },

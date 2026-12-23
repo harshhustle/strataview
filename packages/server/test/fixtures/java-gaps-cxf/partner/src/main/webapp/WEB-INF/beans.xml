@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<beans xmlns="http://www.springframework.org/schema/beans"
+       xmlns:jaxws="http://cxf.apache.org/jaxws"
+       xmlns:jaxrs="http://cxf.apache.org/jaxrs">
+  <import resource="classpath:META-INF/cxf/cxf.xml"/>
+
+  <bean id="orders" class="com.acme.partner.OrderServiceImpl"/>
+  <jaxws:endpoint id="orderEndpoint" implementor="#orders" address="/orders">
+    <jaxws:inInterceptors>
+      <bean class="org.apache.cxf.ws.security.wss4j.WSS4JInInterceptor">
+        <constructor-arg>
+          <map>
+            <entry key="action" value="UsernameToken"/>
+            <entry key="passwordType" value="PasswordDigest"/>
+          </map>
+        </constructor-arg>
+      </bean>
+    </jaxws:inInterceptors>
+  </jaxws:endpoint>
+  <jaxws:endpoint implementor="com.acme.partner.RateService" address="/rates"/>
+  <jaxws:endpoint implementor="com.vendor.LegacyPort" address="/legacy"/>
+
+  <jaxrs:server address="/rest">
+    <jaxrs:serviceBeans>
+      <bean class="com.acme.partner.ShipmentResource"/>
+    </jaxrs:serviceBeans>
+    <jaxrs:providers>
+      <bean class="com.acme.partner.KeyFilter"/>
+    </jaxrs:providers>
+  </jaxrs:server>
+  <jaxrs:server address="/open">
+    <jaxrs:serviceBeans>
+      <bean class="com.acme.partner.StatusResource"/>
+    </jaxrs:serviceBeans>
+  </jaxrs:server>
+</beans>

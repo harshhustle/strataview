@@ -1,0 +1,1 @@
+export class AuthMw { constructor(private key: string) {} handle = (req, res, next) => { if (req.headers['x-api-key'] !== this.key) { res.status(401).json({}); return; } next(); }; check(req, res, next) { if (!req.isAuthenticated()) return res.redirect('/login'); return next(); } }

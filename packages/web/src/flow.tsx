@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { cameFromMap, flowEntry, forgetTrip, landFlow, leaveFlow, takeFlowData } from './transition.ts';
+import { cameFromMap, flowEntry, flowStep, forgetTrip, landFlow, leaveFlow, leavesTo, takeFlowData } from './transition.ts';
 import { ReactFlow, Background, Controls, Handle, Position, getNodesBounds, getViewportForBounds, type Node, type Edge, type ReactFlowInstance } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
 import ELK from 'elkjs/lib/elk.bundled.js';
@@ -26,6 +26,8 @@ const KIND_STYLE: Record<string, string> = {
 
 /** Bottom line of a card where the trace stops: why it stops. Null for hops that are in the map. */
 function stopReason(h: any): string | null {
+  if (leavesTo(h) === 'clients') return 'Pushed to connected clients';
+  if (leavesTo(h) === 'topic') return 'No consumer in the map';
   switch (h.kind) {
     case 'unmapped': return 'Receiving side unknown · upload to trace';
     case 'unresolved': return (h.note ?? 'Target could not be worked out').replace(/^Unresolved call: /, '');
@@ -35,21 +37,26 @@ function stopReason(h: any): string | null {
   }
 }
 
+/** A hop's service, or what stands in for it when the target is not known. */
+const placeOf = (h: any) => (h.service !== '?' ? h.service : leavesTo(h) === 'topic' ? 'Topic' : 'Unknown target');
+
 function HopNode({ data }: { data: any }) {
   const h = data.hop;
   const p = h.passport;
   const stop = stopReason(h);
+  const topic = leavesTo(h) === 'topic';
   const dots = [tone('authn', p.authn), tone('authz', p.authz?.split(':')[0]), tone('validation', p.validation), tone('transport', p.transport)];
   return (
-    <div className={cx('relative rounded-lg border px-2.5 py-1.5 shadow-sm', KIND_STYLE[h.kind], data.selected && 'ring-2 ring-zinc-900', data.entry && !data.selected && 'ring-2 ring-sky-400', h.warnings.length && h.kind !== 'origin' && 'border-red-300')} style={{ width: W, height: H }}>
+    <div className={cx('relative rounded-lg border px-2.5 py-1.5 shadow-sm', topic ? 'border-dashed border-violet-300 bg-white' : KIND_STYLE[h.kind], data.selected && 'ring-2 ring-zinc-900', data.entry && !data.selected && 'ring-2 ring-sky-400', h.warnings.length && h.kind !== 'origin' && 'border-red-300')} style={{ width: W, height: H }}>
       <Handle type="target" position={Position.Left} className="!bg-zinc-400" />
       <div className="flex items-center gap-1.5 text-[10px] text-zinc-500">
         {h.kind === 'origin' && <span className="rounded bg-emerald-600 px-1 font-medium text-white">START</span>}
         {h.kind === 'unmapped' && <span className="rounded bg-zinc-500 px-1 font-medium text-white" title="This service was not uploaded">NOT IN MAP</span>}
-        {h.kind === 'unresolved' && <span className="rounded bg-amber-600 px-1 font-medium text-white" title={h.note}>UNRESOLVED</span>}
+        {topic && <span className="rounded bg-violet-600 px-1 font-medium text-white" title={h.note}>TOPIC</span>}
+        {h.kind === 'unresolved' && !topic && <span className="rounded bg-amber-600 px-1 font-medium text-white" title={h.note}>UNRESOLVED</span>}
         {data.entry && <span className="rounded bg-sky-600 px-1 font-medium text-white">ENTRY</span>}
         {h.step_order != null && <span className="mono rounded bg-zinc-100 px-1">#{h.step_order}</span>}
-        <span className="truncate">{h.service === '?' ? 'Unknown target' : h.service}</span>
+        <span className="truncate">{placeOf(h)}</span>
         {h.repeat && <span className="text-zinc-400">(repeat)</span>}
         {h.categories?.length > 0 && <span className="ml-auto shrink-0 rounded bg-violet-100 px-1 text-violet-800" title="Kind of service">{h.categories.join(' · ')}</span>}
       </div>
@@ -64,7 +71,7 @@ function HopNode({ data }: { data: any }) {
         <div className="mt-1 flex items-center gap-1 text-[10px]">
           {h.condition?.length > 0
             ? <span className="truncate font-medium text-amber-700" title={h.condition.map((c: any) => c.text).join(' and ')}>⎇ {condLabel(h.condition)}</span>
-            : <span className={cx('truncate', h.kind === 'unresolved' ? 'text-amber-800' : 'text-zinc-500')} title={h.note}>{stop}</span>}
+            : <span className={cx('truncate', h.kind === 'unresolved' && !topic ? 'text-amber-800' : 'text-zinc-500')} title={h.note}>{stop}</span>}
           {h.warnings.length > 0 && <span className="ml-auto shrink-0 font-medium text-red-600">⚠ {h.warnings.length}</span>}
         </div>
       ) : h.condition?.length > 0 ? (
@@ -164,6 +171,10 @@ export function FlowPage({ org, k }: { org: string; k: string }) {
     const before = shown.current;
     const view = `${k}|${depth}`;
     shown.current = { view, entry: f.data.entry, hops };
+    // Opened from one call in the map's panel: start on the step that is that call.
+    const step = before ? null : flowStep(k);
+    const asked = step && hops.find((h) => h.edge_key === step && byId.get(h.parent)?.endpoint_key === k);
+    if (asked) setSel(asked.id);
     if (before && before.view !== view) {
       const kept = before.entry === f.data.entry ? sameHop(selNow.current, before.hops, hops) : null;
       setSel(kept ?? f.data.entry_id);
@@ -210,7 +221,7 @@ export function FlowPage({ org, k }: { org: string; k: string }) {
     const at = sized.find((n) => n.id === to.at)!;
     if (to.card) {
       const near = sized.filter((n) => n === at || (n.data.hop as any).parent === at.id);
-      rf.current.setViewport(getViewportForBounds(getNodesBounds(near), box.width, box.height, MIN_READABLE, 1, 0.1), { duration: 250 });
+      rf.current.setViewport(getViewportForBounds(getNodesBounds(near), box.width, box.height, MIN_READABLE, 1, '5%'), { duration: 250 });
       return;
     }
     const all = getNodesBounds(sized);
@@ -282,7 +293,7 @@ export function FlowPage({ org, k }: { org: string; k: string }) {
       <div className="flex min-h-0 flex-1">
         <div ref={canvas} className={cx('flow-canvas min-w-0 flex-1', !landed && 'flow-landing')}>
           {layout && (
-            <ReactFlow nodes={nodes} edges={layout.edges} nodeTypes={nodeTypes} onInit={(i) => { rf.current = i; }} onNodeClick={(_, n) => setSel(n.id)} fitView fitViewOptions={hand ? { padding: 0.1, maxZoom: 1 } : { nodes: layout.nodes.slice(0, FIRST_VIEW).map((n) => ({ id: n.id })), maxZoom: 1 }} minZoom={0.15} proOptions={{ hideAttribution: true }} nodesConnectable={false} nodesDraggable={false}>
+            <ReactFlow nodes={nodes} edges={layout.edges} nodeTypes={nodeTypes} onInit={(i) => { rf.current = i; }} onNodeClick={(_, n) => setSel(n.id)} fitView fitViewOptions={hand ? { padding: '5%', maxZoom: 1 } : { nodes: layout.nodes.slice(0, FIRST_VIEW).map((n) => ({ id: n.id })), maxZoom: 1 }} minZoom={0.15} proOptions={{ hideAttribution: true }} nodesConnectable={false} nodesDraggable={false}>
               <Background gap={16} color="#e4e4e7" />
               <Controls showInteractive={false} />
             </ReactFlow>
@@ -296,7 +307,7 @@ export function FlowPage({ org, k }: { org: string; k: string }) {
           </div>
           <div className="space-y-6 px-5 py-5">
             <div>
-              <div className="text-[12.5px] text-zinc-500">{hop.id === f.data.entry_id ? 'Entry · ' : hop.upstream ? 'Upstream · ' : ''}{human(hop.kind)} in {hop.service}</div>
+              <div className="text-[12.5px] text-zinc-500">{hop.id === f.data.entry_id ? 'Entry · ' : hop.upstream ? 'Upstream · ' : ''}{{ topic: 'Topic, no consumer in the map', clients: 'Connected clients', unknown: 'Unknown target', unmapped: `${hop.service}, not in map`, external: `${hop.service}, third party` }[leavesTo(hop) as string] ?? `${human(hop.kind)} in ${hop.service}`}</div>
               <div className="mono mt-1 break-words text-[14px] font-medium text-zinc-950">{hop.title}</div>
               {hop.endpoint_key && <a href={href(org, 'endpoint', { key: hop.endpoint_key })} className="mt-1 inline-block text-[13px] text-ray-700 hover:underline">Open endpoint</a>}
               {hop.datastore_key && <a href={href(org, 'datastore', { key: hop.datastore_key })} className="mt-1 inline-block text-[13px] text-ray-700 hover:underline">Open data store</a>}

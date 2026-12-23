@@ -2,6 +2,7 @@
  * .strataview.yml at the scan root: services a person declares, a prefix for every service name, folders to leave out.
  *
  *   service_prefix: shop-
+ *   path_prefix: teams/shop      where this folder sits in its repo, when git cannot tell
  *   ignore: [legacy/old-admin]
  *   services:
  *     - { name: orders, path: services/orders/api, tier: Backend, domain: Order }
@@ -23,11 +24,18 @@ export interface DeclaredService extends Declared {
   domain?: string;
   line: number;
 }
-export interface Manifest { file: string | null; services: DeclaredService[]; service_prefix: string; ignore: string[]; warnings: string[] }
+export interface Manifest { file: string | null; services: DeclaredService[]; service_prefix: string; /** As written, normalised; null = the repo root; undefined = not set. */ path_prefix?: string | null; ignore: string[]; warnings: string[] }
 
 export const MANIFEST_FILES = ['.strataview.yml', '.strataview.yaml'];
-const TOP = ['services', 'service_prefix', 'ignore'];
+const TOP = ['services', 'service_prefix', 'path_prefix', 'ignore'];
 const FIELDS = ['name', 'path', 'framework', 'tier', 'language', 'trust_boundary', 'consumer_type', 'domain'];
+
+/** A scan folder's path inside its repo: forward slashes, no "./" or trailing "/"; null for the repo root. */
+export function normalizePrefix(v: string, where: string): string | null {
+  const parts = v.trim().replace(/\\/g, '/').split('/').filter((p) => p && p !== '.');
+  if (/^(\/|[A-Za-z]:)/.test(v.trim().replace(/\\/g, '/')) || parts.includes('..')) throw new ScanError(`${where}: "${v}" must be a path inside the repo, relative to its root`);
+  return parts.join('/') || null;
+}
 
 export function loadManifest(root: string): Manifest {
   const out: Manifest = { file: null, services: [], service_prefix: '', ignore: [], warnings: [] };
@@ -65,6 +73,15 @@ export function loadManifest(root: string): Manifest {
   if (doc.service_prefix != null) {
     if (typeof doc.service_prefix === 'string') out.service_prefix = doc.service_prefix;
     else errors.push('service_prefix must be text');
+  }
+  if (doc.path_prefix != null) {
+    if (typeof doc.path_prefix !== 'string') errors.push('path_prefix must be text');
+    else
+      try {
+        out.path_prefix = normalizePrefix(doc.path_prefix, 'path_prefix');
+      } catch (e: any) {
+        errors.push(e.message);
+      }
   }
   if (doc.ignore != null && !Array.isArray(doc.ignore)) errors.push('ignore must be a list of paths');
   for (const [i, v] of (Array.isArray(doc.ignore) ? doc.ignore : []).entries()) {
@@ -116,7 +133,8 @@ export function loadManifest(root: string): Manifest {
 export const under = (p: string, dir: string) => dir === '.' || p === dir || p.startsWith(`${dir}/`);
 
 /**
- * Drops what the packs found in ignored folders: services there with everything they own, and entities of other
+ * walkFiles never enters an ignored folder; this is the net under it, for a pack that reached a file there by a path it
+ * was told (an import, a project reference). Drops what came out of ignored folders: services there with everything they own, and entities of other
  * services whose code sits there (with the steps and accesses that point at them).
  */
 export function dropIgnored(bundle: any, ignore: string[]) {

@@ -1,0 +1,14 @@
+syntax = "proto3";
+package quotes.v1;
+
+service Quotes {
+  rpc Get (QuoteRequest) returns (Quote);
+  rpc Watch (QuoteRequest) returns (stream Quote);
+}
+service Admin {
+  rpc Reset (ResetRequest) returns (Quote);
+  rpc Status (ResetRequest) returns (Quote);
+}
+message QuoteRequest { string symbol = 1; }
+message ResetRequest { string reason = 1; }
+message Quote { string symbol = 1; }

@@ -1,0 +1,1 @@
+{ "name": "shop-web", "dependencies": { "nuxt": "^3.14.0", "pinia": "^2.2.0", "@pinia/nuxt": "^0.5.0", "pg": "^8.13.0", "jsonwebtoken": "^9.0.0", "zod": "^3.23.0" }, "devDependencies": { "typescript": "^5.6.0" } }

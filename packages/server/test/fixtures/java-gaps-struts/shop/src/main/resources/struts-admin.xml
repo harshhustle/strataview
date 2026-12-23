@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<struts>
+  <package name="admin" namespace="/admin" extends="secured">
+    <action name="prices" class="com.acme.shop.PriceAction">
+      <interceptor-ref name="securedStack"/>
+      <interceptor-ref name="roles"><param name="allowedRoles">admin,pricing</param></interceptor-ref>
+    </action>
+    <action name="audit" class="com.acme.shop.PriceAction">
+      <interceptor-ref name="vendorAuth"/>
+    </action>
+  </package>
+</struts>

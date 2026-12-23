@@ -1,0 +1,4 @@
+{
+  // paths are relative to baseUrl
+  "compilerOptions": { "baseUrl": "./", "strict": true, "paths": { "@app/*": ["src/app/*"], "@env/*": ["src/environments/*"], } }
+}

@@ -11,7 +11,7 @@ const sockets = (svc: string) => [...m.endpoints.values()].filter((e) => e.servi
 const fields = (key: string) => ep(key).data.request_schema.map((f: any) => `${f.location}.${f.name}`);
 
 test('FastAPI: @app.websocket with Depends, message fields, calls and pushes', () => {
-  assert.deepEqual(sockets('rooms-py'), ['rooms-py|WS|/ws/open None', 'rooms-py|WS|/ws/rooms/{room} JWT_Custom']);
+  assert.deepEqual(sockets('rooms-py'), ['rooms-py|WS|/ws/open None', 'rooms-py|WS|/ws/present None', 'rooms-py|WS|/ws/rooms/{room} JWT_Custom']);
   assert.deepEqual(fields('rooms-py|WS|/ws/rooms/{room}'), ['path.room', 'message.text', 'message.reply_to']);
   assert.deepEqual(fields('rooms-py|WS|/ws/open'), ['message.name']);
   assert.deepEqual(out('rooms-py|WS|/ws/rooms/{room}'), ['REST /api/check -> unmapped', 'WebSocket_Publish /ws/rooms/{room} -> external']);
@@ -32,7 +32,7 @@ test('websockets.serve: one handler for every path', () => {
 });
 
 test('Go: a route whose handler upgrades the connection', () => {
-  assert.deepEqual(sockets('quotes-go'), ['quotes-go|WS|/ws/accounts/{id} Custom_Middleware', 'quotes-go|WS|/ws/quotes None']);
+  assert.deepEqual(sockets('quotes-go'), ['quotes-go|WS|/ws/accounts/{id} Custom_Middleware', 'quotes-go|WS|/ws/present None', 'quotes-go|WS|/ws/quotes None']);
   assert.equal(ep('quotes-go|GET|/symbols').data.protocol, 'REST');
   assert.deepEqual(fields('quotes-go|WS|/ws/quotes'), ['message.symbol', 'message.depth']);
   assert.deepEqual(out('quotes-go|WS|/ws/quotes'), ['REST /api/prices -> unmapped', 'WebSocket_Publish /ws/quotes -> external']);

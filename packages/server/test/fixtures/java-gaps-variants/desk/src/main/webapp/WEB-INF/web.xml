@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<web-app xmlns="http://xmlns.jcp.org/xml/ns/javaee" version="4.0">
+  <servlet>
+    <servlet-name>metrics</servlet-name>
+    <servlet-class>com.codahale.metrics.servlets.MetricsServlet</servlet-class>
+  </servlet>
+  <servlet-mapping><servlet-name>metrics</servlet-name><url-pattern>/ops/metrics</url-pattern></servlet-mapping>
+  <servlet>
+    <servlet-name>proxy</servlet-name>
+    <servlet-class>org.mitre.dsmiley.httpproxy.ProxyServlet</servlet-class>
+  </servlet>
+  <servlet-mapping><servlet-name>proxy</servlet-name><url-pattern>/proxy/*</url-pattern></servlet-mapping>
+  <security-constraint>
+    <web-resource-collection><web-resource-name>proxy</web-resource-name><url-pattern>/proxy/*</url-pattern></web-resource-collection>
+    <auth-constraint><role-name>operator</role-name></auth-constraint>
+  </security-constraint>
+  <login-config><auth-method>BASIC</auth-method></login-config>
+  <security-role><role-name>operator</role-name></security-role>
+</web-app>

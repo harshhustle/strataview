@@ -8,7 +8,7 @@ import { SENSITIVITY_RANK, type Field, type Taxonomy } from '@strataview/schema'
 import type { Store, EntityRow, GroupingEntry, RepoRow, RepoScan } from './store.ts';
 
 export type GroupSource = 'human' | 'llm' | 'bundle' | 'rule' | 'heuristic';
-import { link, clientApp, isSocket, socketParts, type Edge } from './linker.ts';
+import { addressOf, link, clientApp, isSocket, socketParts, type Edge } from './linker.ts';
 import { runRules, type Finding } from './rules.ts';
 import { categorize } from './categories.ts';
 import { buildTables, type Table } from './tables.ts';
@@ -93,10 +93,10 @@ export function tagFields(fields: Field[] | undefined, tag: (n: string) => strin
 export const isTriggered = (protocol: string | null | undefined): boolean => /Consumer|Scheduled/i.test(protocol ?? '');
 
 const WRITE = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
-/** Can change something: a writing HTTP method, or a socket message whose handler writes, publishes or calls a writing endpoint. */
+/** Can change something: a writing HTTP method, or a socket message or a route for any method (a Struts action, a servlet's service()) whose handler writes, publishes or calls a writing endpoint. */
 export function mutates(m: Model, ep: Ep): boolean {
   const d = ep.data;
-  if (!isSocket(d.protocol)) return WRITE.has(d.method);
+  if (!isSocket(d.protocol) && d.method !== 'ANY') return WRITE.has(d.method);
   return (d.execution_steps ?? []).some((s: any) => s.step_type === 'DB_Query' && s.operation && !/^(read|select|find|get)/i.test(s.operation)) ||
     (m.edgesByEndpoint.get(ep.key) ?? []).some((e) => WRITE.has(e.method ?? '') || (e.is_async && e.protocol !== 'WebSocket_Publish'));
 }
@@ -270,7 +270,7 @@ export function buildModel(org: string, version: number, taxonomy: Taxonomy, row
       ep.exposure = `service is in ${svc.trust_boundary}`;
       continue;
     }
-    const gw = gatewayRoutes.find((g) => g.target === ep.service && antMatch(g.f.name, isSocket(ep.data.protocol) ? socketParts(ep.data.path).path : ep.data.path));
+    const gw = gatewayRoutes.find((g) => g.target === ep.service && antMatch(g.f.name, isSocket(ep.data.protocol) ? socketParts(ep.data.path).path : addressOf(ep.data)));
     if (gw) {
       const gsvc = services.get(gw.f.scope)!;
       ep.visibility = gsvc.boundary_rank <= 1 ? 'Public_Internet' : 'Internal_Mesh';

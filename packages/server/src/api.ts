@@ -9,6 +9,7 @@ import type { Store, Kind } from './store.ts';
 import { KINDS, trackedBranch } from './store.ts';
 import type { ModelCache, Model } from './model.ts';
 import { highestSensitivity } from './model.ts';
+import { probableOwnHosts } from './linker.ts';
 import { buildFlow, flowDossier } from './flows.ts';
 import { ThreatReview } from './threat-review.ts';
 import { threatReport } from './threat-report.ts';
@@ -100,8 +101,14 @@ export function registerApi(app: FastifyInstance, store: Store, cache: ModelCach
   app.post<Q & { Body: any }>(`${P}/ingest`, async (req, reply) => {
     const r = await store.ingest(req.params.org, req.body, { dryRun: req.query.dry_run === 'true', allowUntrackedBranch: req.query.allow_untracked_branch === 'true' });
     if (r.errors) reply.code(400);
+    // A scan can bring the calls or the endpoints that show a "third party" to be the organisation's own API.
+    if (r.run_id != null && (req.body as any)?.source?.connector === 'ci_cli') {
+      const own = probableOwnHosts(await model(req.params.org));
+      if (own.length) r.probably_own_api = own;
+    }
     return r;
   });
+  app.get<Q>(`${P}/own-hosts`, async (req) => probableOwnHosts(await model(req.params.org)));
 
   app.get<Q>(`${P}/overview`, async (req) => {
     const m = await model(req.params.org);
@@ -427,7 +434,9 @@ export function registerApi(app: FastifyInstance, store: Store, cache: ModelCach
   app.get<Q>(`${P}/repos`, async (req) => {
     const [m, scans] = await Promise.all([model(req.params.org), store.listScans(req.params.org)]);
     // scans: the latest full scan per scanned folder (path_prefix), with its report of what could not be read.
-    return [...m.repos.values()].map((r) => ({ ...r, effective_tracked_branch: trackedBranch(r), scans: scans.filter((s) => s.repo === r.repo) }));
+    // A repo scanned without git has no row of its own, only scans.
+    const bare = [...new Set(scans.map((s) => s.repo))].filter((r) => !m.repos.has(r)).map((repo) => ({ repo }) as any);
+    return [...m.repos.values(), ...bare].map((r) => ({ ...r, effective_tracked_branch: trackedBranch(r), scans: scans.filter((s) => s.repo === r.repo) }));
   });
   app.put<Q & { Body: { repo: string; tracked_branch?: string | null; strict_commits?: boolean } }>(`${P}/repos`, async (req, reply) => {
     const b = req.body ?? ({} as any);

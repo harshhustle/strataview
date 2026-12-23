@@ -1,5 +1,7 @@
 import json
+import os
 
+import jwt
 import requests
 from fastapi import Depends, FastAPI, WebSocket, WebSocketException
 
@@ -10,7 +12,12 @@ async def current_user(websocket: WebSocket):
     token = websocket.query_params.get("token")
     if not token:
         raise WebSocketException(code=1008)
-    return token
+    return jwt.decode(token, os.environ["JWT_KEY"], algorithms=["HS256"])["sub"]
+
+
+async def any_token(websocket: WebSocket):
+    if not websocket.query_params.get("token"):
+        raise WebSocketException(code=1008)
 
 
 @app.get("/health")
@@ -32,3 +39,8 @@ async def open_socket(websocket: WebSocket):
     await websocket.accept()
     msg = json.loads(await websocket.receive_text())
     await websocket.send_text(msg["name"])
+
+
+@app.websocket("/ws/present")
+async def present_socket(websocket: WebSocket, token: str = Depends(any_token)):
+    await websocket.accept()

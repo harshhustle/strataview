@@ -226,6 +226,7 @@ function SignOff({ org, t, editable, since, setSince, done }: { org: string; t: 
                 <div className="font-medium text-zinc-900">{s.at.slice(0, 10)} · {s.reviewer}</div>
                 <div className="text-[12px] text-zinc-500">{s.summary.open} open, {s.summary.unknown} unknown, {s.summary.needs_decision} undecided</div>
                 {s.note && <div className="mt-0.5 text-[12px] text-zinc-600">{s.note}</div>}
+                {Object.keys(s.commits ?? {}).length > 0 && <div className="mono mt-0.5 break-all text-[11.5px] text-zinc-500" title={Object.entries(s.commits).map(([r, c]) => `${r} at ${c}`).join('\n')}>{Object.entries(s.commits).slice(0, 4).map(([r, c]) => `${r} @${String(c).slice(0, 7)}`).join(', ')}{Object.keys(s.commits).length > 4 ? `, ${Object.keys(s.commits).length - 4} more` : ''}</div>}
               </button></li>
             ))}
           </ul>

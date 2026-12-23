@@ -26,15 +26,16 @@ test('one endpoint per servlet method and mapping, under the context root', () =
     'portal|GET|/portal/admin/legacy',
     'portal|GET|/portal/admin/users',
     'portal|GET|/portal/files/**',
+    'portal|GET|/portal/metrics',
     'portal|GET|/portal/profile',
     'portal|POST|/portal/files/**',
   ]);
   assert.equal(svc('portal').framework, 'Java Servlet');
 });
 
-test('coverage counts a mapping to a servlet outside the source as a gap', () => {
+test('coverage names a servlet outside the source, whose mapping is an endpoint', () => {
   const c = svc('portal').coverage;
-  assert.deepEqual([c.expected_endpoints, c.extracted_endpoints], [9, 8]);
+  assert.deepEqual([c.expected_endpoints, c.extracted_endpoints], [9, 9]);
   assert.match(c.notes, /\/metrics \(io\.prometheus/);
 });
 

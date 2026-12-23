@@ -18,12 +18,12 @@
  * Level of detail is pure CSS (a `--z` custom property updated on every viewport move), so zooming never
  * re-renders React.
  */
-import { homecomingView, landHome, openFlowFromMap } from './transition.ts';
+import { homecomingView, landHome, openFlowFromMap, outsideCardOf } from './transition.ts';
 
 /** Last laid-out map, reused when the atlas has not changed (coming back from a flow redraws at once). */
 let atlasCache: { org: string; text: string; outside: boolean; L: Layout } | null = null;
 import { createContext, memo, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
-import { ReactFlow, ReactFlowProvider, Background, Controls, MiniMap, Handle, Position, BaseEdge, MarkerType, useReactFlow, useViewportStore, type Node, type Edge, type Viewport, type EdgeProps } from '@xyflow/react';
+import { ReactFlow, ReactFlowProvider, Background, Controls, MiniMap, Handle, Position, BaseEdge, MarkerType, getSmoothStepPath, useReactFlow, useViewportStore, type Node, type Edge, type Viewport, type EdgeProps } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
 import ELK from 'elkjs/lib/elk.bundled.js';
 import { api, go, href, useApi } from './api.ts';
@@ -55,10 +55,12 @@ const OUTSIDE: Record<string, { group: string; one: string; many: string; tag: s
   unmapped: { group: 'Not in map', one: 'host', many: 'hosts', tag: 'not in map', card: 'border-2 border-dashed border-zinc-400 bg-white', hint: 'An internal service that was not uploaded. Upload it to trace these calls further.' },
   external: { group: 'Third parties', one: 'host', many: 'hosts', tag: 'third party', card: 'border border-solid border-zinc-300 bg-zinc-100', hint: 'A service on a public domain, run by someone else.' },
   topic: { group: 'Topics', one: 'topic', many: 'topics', tag: 'topic, no consumer in map', card: 'border-2 border-dashed border-violet-300 bg-white', hint: 'Nothing in the map consumes this topic. Its consumer is probably a service that was not uploaded.' },
-  clients: { group: 'Connected clients', one: 'group', many: 'groups', tag: 'connected clients', card: 'border border-solid border-violet-200 bg-zinc-50', hint: 'Messages pushed to WebSocket clients. No app in the map listens for them.' },
+  clients: { group: 'Connected clients', one: 'group', many: 'groups', tag: 'connected clients', card: 'border border-solid border-violet-200 bg-zinc-50', hint: 'Messages pushed to WebSocket clients that connected to this service. No app in the map listens for them.' },
   unknown: { group: 'Unknown targets', one: 'caller', many: 'callers', tag: 'unknown target', card: 'border-2 border-dotted border-zinc-400 bg-zinc-50', hint: 'The target could not be worked out from the code. The reason is under each call.' },
 };
 const outsideTitle = (t: any) => (t.folded ? `${t.name} (${OUTSIDE[t.kind].group.toLowerCase()})` : t.kind === 'unknown' ? `Unknown target of ${t.name}` : t.kind === 'clients' ? `Clients of ${t.name}` : t.name);
+/** Second line of a placeholder card. A message to connected clients is pushed, not called. */
+const outsideSub = (t: any) => `${OUTSIDE[t.kind].tag} · ${t.kind === 'clients' ? plural(t.calls, 'push', 'pushes') : plural(t.calls, 'call')}${t.kind === 'unknown' || t.kind === 'clients' ? '' : ` from ${plural(t.services, 'service')}`}`;
 const outsideName = (l: any) => (l.target_kind === 'unknown' ? 'unknown target' : l.target_kind === 'clients' ? 'connected clients' : l.rest?.hosts ? `${l.to_name} (${OUTSIDE[l.target_kind].group.toLowerCase()})` : l.to_name);
 /** Calls a set of links stands for: a placeholder link can stand for several. */
 const callCount = (ls: any[]) => ls.reduce((n, l) => n + (l.calls ?? 1), 0);
@@ -150,7 +152,7 @@ const DomainNode = memo(({ data }: { data: any }) => {
       <div className="f-dom-fill pointer-events-none absolute inset-0 rounded-[28px]" />
       {/* collapsed (opening depth not reached yet): a summary instead of the cards */}
       <div className="f-dom-sum pointer-events-none absolute inset-0 flex-col items-center justify-center text-center font-semibold text-zinc-900">
-        <div>{data.count} {data.outside ? data.unit : data.data ? (data.count === 1 ? "store" : "stores") : data.count === 1 ? "service" : "services"}</div>
+        <div>{data.count} {data.unit}</div>
         <div className="text-[0.7em] font-normal text-zinc-700">zoom in to open</div>
       </div>
       {/* opening-depth stepper (grouping mode): constant on-screen size, top-right of the group */}
@@ -253,14 +255,15 @@ const StoreNode = memo(({ data }: { data: any }) => {
 
 /** A place calls go that the map does not hold. The name comes from scanned code: rendered as text only. */
 const OutsideNode = memo(({ data }: { data: any }) => {
+  const grouping = useContext(GroupMode).on;
   const t = data.t;
   const k = OUTSIDE[t.kind];
   const title = outsideTitle(t);
   return (
-    <div className={cx('flex h-full w-full cursor-pointer flex-col justify-center rounded-lg px-2.5 text-zinc-600', k.card)} title={`${title}: ${k.hint}`}>
+    <div className={cx('f-out flex h-full w-full cursor-pointer flex-col justify-center rounded-lg px-2.5 text-zinc-600', k.card, grouping && 'nopan')} title={`${title}: ${k.hint}`}>
       <Handles />
       <div className="f-out-name truncate font-semibold leading-tight" style={{ ['--fsmax' as any]: `${Math.max(12, Math.min(22, (STW - 24) / (title.length * 0.6)))}px` }}>{title}</div>
-      <div className="truncate text-[10px] text-zinc-500">{k.tag} · {plural(t.calls, 'call')}{t.kind === 'unknown' || t.kind === 'clients' ? '' : ` from ${plural(t.services, 'service')}`}</div>
+      <div className="f-out-sub truncate text-[10px] text-zinc-500">{outsideSub(t)}</div>
     </div>
   );
 });
@@ -285,13 +288,50 @@ function roundedPath(pts: { x: number; y: number }[], r: number) {
   return `${d} L ${l.x} ${l.y}`;
 }
 
+type Pt = { x: number; y: number };
+/**
+ * For lines that share a trunk: the parts of each that no earlier line has drawn. Two dotted lines on the same path
+ * fill each other's gaps and read as one solid line, so a shared stretch is drawn once.
+ */
+function drawnOnce(lines: Pt[][]): Pt[][][] {
+  const covered = new Map<string, [number, number][]>();
+  return lines.map((pts) => {
+    const out: Pt[][] = [];
+    let cur: Pt[] = [pts[0]];
+    const flush = (next: Pt) => { if (cur.length > 1) out.push(cur); cur = [next]; };
+    for (let i = 1; i < pts.length; i++) {
+      const a = pts[i - 1], b = pts[i];
+      const v = Math.abs(a.x - b.x) < 0.5;
+      const at = (n: number): Pt => (v ? { x: a.x, y: n } : { x: n, y: a.y });
+      const [s, e] = v ? [a.y, b.y] : [a.x, b.x];
+      const dir = e < s ? -1 : 1;
+      const k = v ? `v${a.x.toFixed(1)}` : `h${a.y.toFixed(1)}`;
+      const done = covered.get(k) ?? covered.set(k, []).get(k)!;
+      // Walk from a to b, stepping over what is drawn already.
+      let pos = s;
+      for (const [lo, hi] of [...done].sort((p, q) => (dir > 0 ? p[0] - q[0] : q[1] - p[1]))) {
+        const [enter, leave] = dir > 0 ? [lo, hi] : [hi, lo];
+        if ((leave - pos) * dir <= 0.5 || (e - enter) * dir <= 0.5) continue;
+        if ((enter - pos) * dir > 0.5) cur.push(at(enter));
+        pos = (e - leave) * dir > 0 ? leave : e;
+        flush(at(pos));
+      }
+      if ((e - pos) * dir > 0.5) cur.push(b);
+      done.push([Math.min(s, e), Math.max(s, e)]);
+    }
+    flush(pts[0]);
+    return out;
+  });
+}
+
 /** Corner radius that stays ~12px on screen: zoomed out, a fixed radius in map units shrinks to a sharp corner.
  * Zoom is read in half-octave steps so edges re-render only a few times across the whole zoom range. */
 const zoomStep = (s: { transform: [number, number, number] }) => Math.round(Math.log2(s.transform[2]) * 2);
 function RoutedEdge({ id, data, style }: EdgeProps) {
   const z = 2 ** (useViewportStore(zoomStep) / 2);
   const r = Math.max(24, 12 / z);
-  const pts = (data as any).points as { x: number; y: number }[];
+  const pts = (data as any).points as Pt[];
+  const pieces = (data as any).pieces as Pt[][] | undefined; // drawn part, when another line draws the rest
   const end = pts[pts.length - 1], prev = pts[pts.length - 2] ?? pts[0];
   // Label on the last leg: merged lines share their trunk, but each has its own final approach.
   const at = { x: (end.x + prev.x) / 2, y: (end.y + prev.y) / 2 };
@@ -299,7 +339,7 @@ function RoutedEdge({ id, data, style }: EdgeProps) {
   const text = (data as any).text as string;
   return (
     <>
-      <BaseEdge id={id} path={roundedPath(pts, r)} style={style} interactionWidth={0} />
+      <BaseEdge id={id} path={pieces ? pieces.map((p) => roundedPath(p, r)).join(' ') : roundedPath(pts, r)} style={style} interactionWidth={0} />
       {/* own hit area so the line carries a native tooltip; sized in screen pixels by CSS */}
       <path d={roundedPath(pts, r)} className="react-flow__edge-interaction" fill="none" stroke="transparent" strokeOpacity={0}>
         <title>{(data as any).tip}</title>
@@ -316,7 +356,22 @@ function RoutedEdge({ id, data, style }: EdgeProps) {
     </>
   );
 }
-const edgeTypes = { routed: RoutedEdge };
+/** The deepest opening depth that shows at this zoom: same steps as data-open. */
+const openDepth = (zoom: number) => [4, 3, 2].find((d) => zoom >= DEPTH_Z[d]) ?? 1;
+const openStep = (s: { transform: [number, number, number] }) => openDepth(s.transform[2]);
+/** How a line that leaves the map is drawn next to the others on screen: its own parts, and an arrowhead unless another line draws the end they share. */
+type Drawn = { pieces: Pt[][]; arrow: boolean };
+/** A line of the selected card. Lines that leave the map have a route worked out for each opening depth, because the
+ * lines they share it with change as groups open. */
+function FocusEdge({ id, data, sourceX, sourceY, targetX, targetY, sourcePosition, targetPosition, style, markerEnd, label, labelStyle, labelBgStyle }: EdgeProps) {
+  const depth = useViewportStore(openStep);
+  const [whole, labelX, labelY] = getSmoothStepPath({ sourceX, sourceY, sourcePosition, targetX, targetY, targetPosition, borderRadius: 18, offset: 30 });
+  const drawn = (data as any).drawn?.[depth] as Drawn | undefined;
+  const at: Pt = (data as any).labelAt ?? { x: labelX, y: labelY };
+  const path = drawn ? drawn.pieces.map((p) => roundedPath(p, 18)).join(' ') : whole;
+  return <BaseEdge id={id} path={path} labelX={at.x} labelY={at.y} label={label} labelStyle={labelStyle} labelBgStyle={labelBgStyle} style={style} markerEnd={drawn && !drawn.arrow ? undefined : markerEnd} />;
+}
+const edgeTypes = { routed: RoutedEdge, focus: FocusEdge };
 
 const sectionPoints = (e: any, dx: number, dy: number) => {
   const s = e.sections?.[0];
@@ -333,18 +388,21 @@ function bundleStyle(links: any[], base: number) {
   const sens = links.some((l) => SENSITIVE.has(l.sensitivity));
   const b0 = kind === 'route' ? base * 0.6 : base; // ingress is context, calls are the story
   const w = b0 + Math.log2(total + 1) * b0 * 0.6;
+  const about = `${plural(total, 'connection')}${[...kinds].map((x) => ` · ${KIND[x].label}`).join('')}${k === LEAVES ? ' · leaves the map' : ''}${sens ? ' · carries PII' : ''}`;
   return {
     style: { stroke: k.stroke, strokeWidth: w, strokeDasharray: k.dash },
     markerEnd: { type: MarkerType.ArrowClosed, color: k.stroke, width: 14, height: 14, markerUnits: 'userSpaceOnUse' } as any,
     text: `${total}${sens ? ' · PII' : ''}`,
-    tip: `${plural(total, 'connection')}${[...kinds].map((x) => ` · ${KIND[x].label}`).join('')}${k === LEAVES ? ' · leaves the map' : ''}${sens ? ' · carries PII' : ''} (click for details)`,
+    about,
+    tip: `${about} (click for details)`,
   };
 }
 
 // ------------------------------------------------------------------ layout
 
 type Box = { x: number; y: number; w: number; h: number };
-type Layout = { nodes: Node[]; edges: Edge[]; abs: Map<string, Box> };
+/** `home`: the domain block a card or endpoint row sits in, and the depth at which that block opens. */
+type Layout = { nodes: Node[]; edges: Edge[]; abs: Map<string, Box>; home: Map<string, { dom: string; depth: number }> };
 
 async function layoutAtlas(a: any, org: string, withOutside: boolean): Promise<Layout> {
   const services: any[] = a.services;
@@ -361,16 +419,18 @@ async function layoutAtlas(a: any, org: string, withOutside: boolean): Promise<L
   for (const st of a.stores) { const d = dom('Data', st.domain); d.stores.push(st); domOf.set(`store:${st.key}`, d.id); }
   for (const t of targets) { const d = dom(OUT, t.kind); d.outs.push(t); domOf.set(t.id, d.id); }
   const links: any[] = [...a.links, ...(targets.length ? a.outside.links : [])].filter((l: any) => domOf.has(l.from) && domOf.has(l.to));
-  const bucket = (m: Map<string, any[]>, k: string, v: any) => (m.get(k) ?? m.set(k, []).get(k)!).push(v);
+  // Both ends are kept as fields: names come from code and from people and can hold any character, so a joined key is never split again.
+  type Pair = { key: string; from: string; to: string; links: any[] };
+  const pair = (m: Map<string, Pair>, from: string, to: string, l: any) => { const key = `${from}>${to}`; (m.get(key) ?? m.set(key, { key, from, to, links: [] }).get(key)!).links.push(l); };
 
   // Pass 1: each domain on its own. Services left-to-right by the calls between them (orthogonal routes);
   // domains without internal calls are packed into a compact grid instead of a long column.
-  const inner = new Map<string, { res: any; pairs: string[] }>();
-  const svcPair = new Map<string, any[]>();
-  for (const l of links) if (domOf.get(l.from) === domOf.get(l.to) && l.from !== l.to) bucket(svcPair, `${l.from}>${l.to}`, l);
+  const inner = new Map<string, { res: any; pairs: Pair[] }>();
+  const svcPair = new Map<string, Pair>();
+  for (const l of links) if (domOf.get(l.from) === domOf.get(l.to) && l.from !== l.to) pair(svcPair, l.from, l.to, l);
   await Promise.all(
     [...domains.values()].map(async (d) => {
-      const pairs = [...svcPair.keys()].filter((k) => domOf.get(k.split('>')[0]) === d.id);
+      const pairs = [...svcPair.values()].filter((k) => domOf.get(k.from) === d.id);
       const res = await elk.layout({
         id: d.id,
         layoutOptions: pairs.length
@@ -381,20 +441,24 @@ async function layoutAtlas(a: any, org: string, withOutside: boolean): Promise<L
           ...d.stores.map((s) => ({ id: `store:${s.key}`, width: STW, height: STH })),
           ...d.outs.map((t) => ({ id: t.id, width: STW, height: STH })),
         ],
-        edges: pairs.map((k, i) => ({ id: `${d.id}#${i}`, sources: [k.split('>')[0]], targets: [k.split('>')[1]] })),
+        edges: pairs.map((k, i) => ({ id: `${d.id}#${i}`, sources: [k.from], targets: [k.to] })),
       });
       inner.set(d.id, { res, pairs });
     }),
   );
 
   // Pass 2: domains as blocks in fixed tier columns (partitions), one bundled line per domain pair.
-  const domPair = new Map<string, any[]>();
-  for (const l of links) { const f = domOf.get(l.from)!, t = domOf.get(l.to)!; if (f !== t) bucket(domPair, `${f}>${t}`, l); }
-  const dkeys = [...domPair.keys()];
+  const domPair = new Map<string, Pair>();
+  for (const l of links) { const f = domOf.get(l.from)!, t = domOf.get(l.to)!; if (f !== t) pair(domPair, f, t, l); }
+  const dpairs = [...domPair.values()];
   // A tier with one or two domains would be a sliver at far zoom; give it room for its label.
   const perTier = new Map<string, number>();
   for (const d of domains.values()) perTier.set(d.tier, (perTier.get(d.tier) ?? 0) + 1);
   const minW = (d: { tier: string }) => (d.tier === OUT ? 1100 : (perTier.get(d.tier) ?? 0) <= 2 ? 1800 : 0);
+  // Lines that leave the map get a port of their own: merged into the block's other lines, a dotted one would hide
+  // under a solid one until they split.
+  const leaves = (k: Pair) => domains.get(k.to)!.tier === OUT;
+  const leavers = new Set(dpairs.filter(leaves).map((k) => k.from));
   const root = await elk.layout({
     id: 'root',
     layoutOptions: {
@@ -407,14 +471,15 @@ async function layoutAtlas(a: any, org: string, withOutside: boolean): Promise<L
     },
     children: [...domains.values()].map((d) => {
       const r = inner.get(d.id)!.res;
-      return { id: d.id, width: Math.max(r.width, minW(d)), height: r.height, layoutOptions: { 'elk.partitioning.partition': String(Math.max(0, tiers.indexOf(d.tier))) } };
+      return { id: d.id, width: Math.max(r.width, minW(d)), height: r.height, ...(leavers.has(d.id) ? { ports: [{ id: `${d.id}#leaves`, width: 0, height: 0 }] } : {}), layoutOptions: { 'elk.partitioning.partition': String(Math.max(0, tiers.indexOf(d.tier))) } };
     }),
-    edges: dkeys.map((k, i) => ({ id: `dd${i}`, sources: [k.split('>')[0]], targets: [k.split('>')[1]] })),
+    edges: dpairs.map((k, i) => ({ id: `dd${i}`, sources: [leaves(k) ? `${k.from}#leaves` : k.from], targets: [k.to] })),
   });
 
   const nodes: Node[] = [];
   const edges: Edge[] = [];
   const abs = new Map<string, Box>();
+  const home: Layout['home'] = new Map();
   const domPos = new Map<string, Box>();
   for (const c of root.children ?? []) domPos.set(c.id, { x: c.x!, y: c.y!, w: c.width!, h: c.height! });
 
@@ -427,8 +492,8 @@ async function layoutAtlas(a: any, org: string, withOutside: boolean): Promise<L
     if (!nd.length) continue;
     const ps = nd.map((d) => domPos.get(d.id)!);
     const x = Math.min(...ps.map((p) => p.x)) - 110, w = Math.max(...ps.map((p) => p.x + p.w)) + 110 - x;
-    const sub = t === OUT ? `${plural(targets.reduce((n, x) => n + (x.folded ?? 1), 0), 'target')}, not services` : t === 'Data' ? `${nd.reduce((n, d) => n + d.stores.length, 0)} stores` : `${nd.reduce((n, d) => n + d.svcs.length, 0)} services · ${nd.length} domains`;
-    nodes.push({ id: `t:${t}`, type: 'band', position: { x, y: minY }, style: { width: w, height: maxY - minY }, data: { label: t === OUT ? OUT_LABEL : t, sub, w }, zIndex: -20 });
+    const sub = t === OUT ? `${plural(targets.reduce((n, x) => n + (x.folded ?? 1), 0), 'target')}, not services` : t === 'Data' ? plural(nd.reduce((n, d) => n + d.stores.length, 0), 'store') : `${plural(nd.reduce((n, d) => n + d.svcs.length, 0), 'service')} · ${plural(nd.length, 'domain')}`;
+    nodes.push({ id: `t:${t}`, type: 'band', ariaRole: 'button', ariaLabel: `${t === OUT ? OUT_LABEL : t}: ${sub}`, position: { x, y: minY }, style: { width: w, height: maxY - minY }, data: { label: t === OUT ? OUT_LABEL : t, sub, w }, zIndex: -20 });
     abs.set(`t:${t}`, { x, y: minY, w, h: maxY - minY });
   }
 
@@ -470,38 +535,41 @@ async function layoutAtlas(a: any, org: string, withOutside: boolean): Promise<L
     const out = d.tier === OUT ? OUTSIDE[d.label] : null;
     const depth = out ? 1 : depthOf(d.label);
     const dz = depth > 1 ? `f-dz-${depth}` : '';
-    nodes.push({ id: d.id, type: 'domain', className: depth > 1 ? `f-dzd-${depth}` : undefined, position: { x: p.x, y: p.y }, style: { width: p.w, height: p.h }, data: { label: nameOf(d), domain: d.label, depth, count: out ? d.outs.length : d.tier === 'Data' ? d.stores.length : d.svcs.length, unit: out && (d.outs.length === 1 ? out.one : out.many), outside: !!out, crit, cryptoBad, data: d.tier === 'Data' || !!out, color: hueOf.get(d.id) }, zIndex: -10 });
+    const count = out ? d.outs.length : d.tier === 'Data' ? d.stores.length : d.svcs.length;
+    const unit = out ? (count === 1 ? out.one : out.many) : `${d.tier === 'Data' ? 'store' : 'service'}${count === 1 ? '' : 's'}`;
+    nodes.push({ id: d.id, type: 'domain', ariaLabel: `${nameOf(d)}, group in ${out ? OUT_LABEL : d.tier}: ${count} ${unit}`, className: depth > 1 ? `f-dzd-${depth}` : undefined, position: { x: p.x, y: p.y }, style: { width: p.w, height: p.h }, data: { label: nameOf(d), domain: d.label, depth, count, unit, crit, cryptoBad, data: d.tier === 'Data' || !!out, color: hueOf.get(d.id) }, zIndex: -10 });
     const { res, pairs } = inner.get(d.id)!;
     const dx = (p.w - res.width) / 2; // centered when the block was widened
     for (const c of res.children ?? []) {
       const x = p.x + dx + c.x, y = p.y + c.y;
       abs.set(c.id, { x, y, w: c.width, h: c.height });
+      home.set(c.id, { dom: d.id, depth });
       if (c.id.startsWith('store:')) {
-        nodes.push({ id: c.id, type: 'store', className: dz || undefined, position: { x, y }, style: { width: c.width, height: c.height }, data: { d: d.stores.find((s) => `store:${s.key}` === c.id) }, zIndex: 1 });
+        const st = d.stores.find((s) => `store:${s.key}` === c.id)!;
+        nodes.push({ id: c.id, type: 'store', ariaLabel: `${st.engine} data store of ${st.service}`, className: dz || undefined, position: { x, y }, style: { width: c.width, height: c.height }, data: { d: st }, zIndex: 1 });
         continue;
       }
       const t = out && d.outs.find((o) => o.id === c.id);
       if (t) {
-        nodes.push({ id: c.id, type: 'out', position: { x, y }, style: { width: c.width, height: c.height }, data: { t }, zIndex: 1 });
+        nodes.push({ id: c.id, type: 'out', ariaRole: 'button', ariaLabel: `${outsideTitle(t)}, ${outsideSub(t)}`, position: { x, y }, style: { width: c.width, height: c.height }, data: { t }, zIndex: 1 });
         continue;
       }
       const s = d.svcs.find((x2) => x2.name === c.id);
-      nodes.push({ id: c.id, type: 'svc', className: dz || undefined, position: { x, y }, style: { width: c.width, height: c.height }, data: { s, org }, zIndex: 1 });
+      nodes.push({ id: c.id, type: 'svc', ariaLabel: `${s.name}, service: ${plural(s.endpoints, 'endpoint')}, ${s.findings.critical} critical and ${s.findings.high} high findings`, className: dz || undefined, position: { x, y }, style: { width: c.width, height: c.height }, data: { s, org }, zIndex: 1 });
       s.endpoint_rows.forEach((e: any, i: number) => {
         const b = { x: x + PAD, y: y + HEAD + i * ROW, w: SW - 2 * PAD, h: ROW - 6 };
         abs.set(`e:${e.key}`, b);
-        nodes.push({ id: `e:${e.key}`, type: 'ep', className: cx('f-ep', dz), position: { x: b.x, y: b.y }, style: { width: b.w, height: b.h }, data: { e, org }, zIndex: 1000 });
+        home.set(`e:${e.key}`, { dom: d.id, depth });
+        nodes.push({ id: `e:${e.key}`, type: 'ep', ariaLabel: `${e.method} ${e.path}, endpoint of ${s.name}`, className: cx('f-ep', dz), position: { x: b.x, y: b.y }, style: { width: b.w, height: b.h }, data: { e, org }, zIndex: 1000 });
       });
     }
     // Intra-domain service lines, routed by pass 1.
     (res.edges ?? []).forEach((e: any, i: number) => {
       const pts = sectionPoints(e, p.x + dx, p.y);
       if (!pts) return;
-      const k = pairs[i];
-      const ls = svcPair.get(k)!;
+      const { key, from: fa, to: fb, links: ls } = pairs[i];
       const b = bundleStyle(ls, 1.4);
-      const [fa, fb] = k.split('>');
-      edges.push({ id: `ss:${k}`, type: 'routed', source: fa, target: fb, className: cx('f-svc-edge', dz), zIndex: 5, style: b.style, data: { points: pts, text: b.text, tip: `${fa} → ${fb}: ${b.tip}`, small: true, links: ls, title: `${fa} → ${fb}` } });
+      edges.push({ id: `ss:${key}`, type: 'routed', ariaLabel: `${fa} to ${fb}: ${b.about}`, source: fa, target: fb, className: cx('f-svc-edge', dz), zIndex: 5, style: b.style, data: { points: pts, text: b.text, tip: `${fa} → ${fb}: ${b.tip}`, small: true, links: ls, title: `${fa} → ${fb}` } });
     });
   }
 
@@ -509,18 +577,20 @@ async function layoutAtlas(a: any, org: string, withOutside: boolean): Promise<L
   (root.edges ?? []).forEach((e: any, i: number) => {
     const pts = sectionPoints(e, 0, 0);
     if (!pts) return;
-    const k = dkeys[i];
-    const ls = domPair.get(k)!;
+    const { key, from: fa, to: fb, links: ls } = dpairs[i];
     const b = bundleStyle(ls, 1.8);
-    const [fa, fb] = k.split('>');
     const name = (id: string) => nameOf(domains.get(id)!);
-    edges.push({ id: `dd:${k}`, type: 'routed', source: fa, target: fb, className: 'f-dom-edge', zIndex: -15, style: b.style, data: { points: pts, text: '', tip: `${name(fa)} → ${name(fb)}: ${b.tip}`, links: ls, title: `${name(fa)} → ${name(fb)}` } });
+    edges.push({ id: `dd:${key}`, type: 'routed', ariaLabel: `${name(fa)} to ${name(fb)}: ${b.about}`, source: fa, target: fb, className: 'f-dom-edge', zIndex: -15, style: b.style, data: { points: pts, text: '', tip: `${name(fa)} → ${name(fb)}: ${b.tip}`, links: ls, title: `${name(fa)} → ${name(fb)}` } });
   });
-  return { nodes, edges, abs };
+  const leaving = edges.filter((e) => e.id.startsWith('dd:') && domains.get(e.target)!.tier === OUT).sort((x, y) => Number(y.style!.strokeWidth) - Number(x.style!.strokeWidth));
+  drawnOnce(leaving.map((e) => (e.data as any).points)).forEach((pieces, i) => { (leaving[i].data as any).pieces = pieces; });
+  return { nodes, edges, abs, home };
 }
 
 // ------------------------------------------------------------------ page
 
+/** Read out for every focused card and line, in place of React Flow's text about selecting and moving. */
+const KEY_HELP = { 'node.a11yDescription.default': 'Press Enter to open it.', 'edge.a11yDescription.default': 'Press Enter to see the calls on this line.' };
 const HOVERS = new Set(['svc', 'ep', 'out']);
 
 export function MapPage({ org, focus }: { org: string; focus?: string | null }) {
@@ -558,6 +628,7 @@ function AtlasCanvas({ org, focus }: { org: string; focus?: string | null }) {
   const press = useRef<{ timer: number; x: number; y: number; svc: string } | null>(null);
   const keepView = useRef<string | null>(null);
   const swallowClick = useRef(false);
+  const refused = useRef(false); // a long press on a placeholder: letting go is not a click on it
   const anchor = useRef<{ id: string; x: number; y: number } | null>(null);
   const svcOf = useMemo(() => {
     const m = new Map<string, any>();
@@ -663,19 +734,30 @@ function AtlasCanvas({ org, focus }: { org: string; focus?: string | null }) {
   const onPointerDown = (ev: React.PointerEvent) => {
     if (!grouping || ev.button !== 0) return;
     const id = (ev.target as HTMLElement).closest('.react-flow__node')?.getAttribute('data-id');
+    const x = ev.clientX, y = ev.clientY;
+    if (id && nodeType.get(id)?.type === 'out') {
+      press.current = { x, y, svc: id, timer: window.setTimeout(() => { press.current = null; refused.current = swallowClick.current = true; setToast({ text: 'This is not a service: it marks calls that leave the map, so it cannot be moved' }); }, 420) };
+      return;
+    }
     const svc = serviceAt(id);
     if (!svc) return;
-    const x = ev.clientX, y = ev.clientY;
-    press.current = { x, y, svc, timer: window.setTimeout(() => { press.current = null; setHover(null); setDrag({ svc, x, y, target: null }); }, 420) };
+    press.current = { x, y, svc, timer: window.setTimeout(() => { press.current = null; point(null); setDrag({ svc, x, y, target: null }); }, 420) };
   };
   useEffect(() => {
     const cancel = () => { if (press.current) { clearTimeout(press.current.timer); press.current = null; } };
     const move = (ev: PointerEvent) => {
       if (press.current && Math.hypot(ev.clientX - press.current.x, ev.clientY - press.current.y) > 6) cancel();
     };
+    const up = () => {
+      cancel();
+      if (!refused.current) return;
+      refused.current = false;
+      setTimeout(() => { swallowClick.current = false; }, 80);
+    };
     addEventListener('pointermove', move);
-    addEventListener('pointerup', cancel);
-    return () => { removeEventListener('pointermove', move); removeEventListener('pointerup', cancel); };
+    addEventListener('pointerup', up);
+    addEventListener('pointercancel', up);
+    return () => { removeEventListener('pointermove', move); removeEventListener('pointerup', up); removeEventListener('pointercancel', up); };
   }, []);
   useEffect(() => {
     if (!drag) return;
@@ -743,8 +825,8 @@ function AtlasCanvas({ org, focus }: { org: string; focus?: string | null }) {
     (duration = 700) => {
       if (!L) return;
       const bs = [...L.abs.entries()].filter(([k]) => k.startsWith('t:')).map(([, b]) => b);
-      const x = Math.min(...bs.map((b) => b.x)), y = Math.min(...bs.map((b) => b.y)) - 400;
-      rf.fitBounds({ x, y, width: Math.max(...bs.map((b) => b.x + b.w)) - x, height: Math.max(...bs.map((b) => b.y + b.h)) - y }, { padding: 0.04, duration });
+      const x = Math.min(...bs.map((b) => b.x)), y = Math.min(...bs.map((b) => b.y - Math.max(400, b.w * 0.24))); // a tier's name stands above it and grows with its width
+      rf.fitBounds({ x, y, width: Math.max(...bs.map((b) => b.x + b.w)) - x, height: Math.max(...bs.map((b) => b.y + b.h)) - y }, { padding: '2%', duration });
     },
     [L, rf],
   );
@@ -806,26 +888,64 @@ function AtlasCanvas({ org, focus }: { org: string; focus?: string | null }) {
       if (own) return [{ ...l, from_ep: key, calls: own[1], sensitivity: own[2], rest: { eps: [own], hosts: 0, names: [] } }];
       return l.from_ep === key || l.to_ep === key ? [l] : [];
     });
-    const groups = new Map<string, any[]>();
+    // A group with a deeper opening depth hides its cards until you zoom in. Until then the line ends at the group,
+    // so each line comes in a version per state and the zoom (data-open, in CSS) shows the right one.
+    const groups = new Map<string, { s: string; t: string; opened: number[]; closed?: number; ls: any[] }>();
     for (const l of mine) {
       const src = isEp && l.from_ep && L.abs.has(`e:${l.from_ep}`) ? `e:${l.from_ep}` : l.from;
       const dst = l.kind !== 'db' && isEp && l.to_ep && L.abs.has(`e:${l.to_ep}`) ? `e:${l.to_ep}` : l.to;
       if (!L.abs.has(src) || !L.abs.has(dst) || src === dst) continue;
-      const k = `${src}>${dst}`;
-      (groups.get(k) ?? groups.set(k, []).get(k)!).push(l);
+      const from = L.home.get(src)!, to = L.home.get(dst)!;
+      const levels = [...new Set([from.depth, to.depth])].filter((d) => d > 1).sort();
+      for (let open = 0; open <= levels.length; open++) {
+        const at = (id: string, h: { dom: string; depth: number }) => (h.depth > 1 && levels.indexOf(h.depth) >= open ? h.dom : id);
+        const s = at(src, from), t = at(dst, to);
+        if (s === t) continue;
+        const opened = levels.slice(0, open), closed = levels[open];
+        const k = [s, t, ...opened.map((d) => `f-dz-${d}`), ...(closed ? [`f-dzc-${closed}`] : [])].join('>');
+        (groups.get(k) ?? groups.set(k, { s, t, opened, closed, ls: [] }).get(k)!).ls.push(l);
+      }
     }
-    return [...groups.entries()].map(([k, ls]) => {
+    const nameOf = (id: string, own: string) => (L.home.has(id) ? own : (nodeType.get(id)!.data as any).label);
+    const lines = [...groups.entries()].map(([k, { s, t, opened, closed, ls }]) => {
       const b = bundleStyle(ls, isEp ? 1.6 : 2);
-      const [s, t] = k.split('>');
       const folded = outside.targets.find((x) => x.id === t && x.folded); // stands for many targets: name it, not one of them
+      const title = `${nameOf(s, ls[0].from)} → ${folded ? outsideTitle(folded) : ls[0].target_kind ? outsideName(ls[0]) : nameOf(t, String(ls[0].to).replace(/^store:/, ''))}`;
+      const drop = ls.every((l) => l.target_kind) ? Math.min(28, L.abs.get(s)!.h * 0.22) : 0;
       return {
-        id: `f:${k}`, source: s, target: t, type: 'smoothstep', pathOptions: { borderRadius: 18, offset: 30 }, className: 'f-focus-edge', zIndex: 2000,
+        id: `f:${k}`, source: s, target: t, type: 'focus', className: cx('f-focus-edge', ...opened.map((d) => `f-dz-${d}`), closed ? `f-dzc-${closed}` : null), zIndex: drop ? 0 : 2000, // the column is a grid: a line to its third card passes behind the first two
+        ariaLabel: `${title.replace(' → ', ' to ')}: ${b.about}`,
         style: { ...b.style, stroke: '#0284c7' }, markerEnd: { ...b.markerEnd, color: '#0284c7' }, label: callCount(ls) > 1 ? b.text : undefined,
         labelStyle: { fontSize: 12, fill: '#0369a1' }, labelBgStyle: { fill: '#f0f9ff' },
-        data: { links: ls, title: `${ls[0].from} → ${folded ? outsideTitle(folded) : ls[0].target_kind ? outsideName(ls[0]) : String(ls[0].to).replace(/^store:/, '')}` },
+        data: { links: ls, title, drop, shows: (depth: number) => opened.every((d) => d <= depth) && (!closed || closed > depth) },
       } as Edge;
     });
-  }, [L, sel, a.data, showOut]);
+    // The column is right of everything, so these run left to right with two corners. They start a little lower on the
+    // card than its other lines, so they are not hidden under those on the stretch all of them share.
+    const toCard = sel.startsWith('x:');
+    const out = lines.filter((e) => (e.data as any).drop).map((e) => {
+      const s = L.abs.get(e.source)!, t = L.abs.get(e.target)!;
+      const x1 = s.x + s.w, y1 = s.y + s.h / 2 + (e.data as any).drop, x2 = t.x, y2 = t.y + t.h / 2;
+      // Turn before the group, not between its cards; lines of many callers then share one upright.
+      const mid = Math.max(x1 + 30, Math.min((x1 + x2) / 2, L.abs.get(L.home.get(e.target)!.dom)!.x - 70));
+      const d = e.data as any;
+      // The count goes where lines part: next to the caller when all of them end at this card, else past the last turn.
+      d.labelAt = toCard ? { x: Math.min(x1 + 30, (x1 + mid) / 2), y: y1 } : { x: Math.min(mid + 35, (mid + x2) / 2), y: y2 };
+      d.drawn = {};
+      return { d, pts: [{ x: x1, y: y1 }, { x: mid, y: y1 }, { x: mid, y: y2 }, { x: x2, y: y2 }] };
+    // Shortest first: the line to the nearest card, or from the nearest caller, draws what the longer ones share with it, so none is left without a part of its own.
+    }).sort((p, q) => (p.pts[3].x - p.pts[0].x) - (q.pts[3].x - q.pts[0].x));
+    let last: typeof out = [], cut: Pt[][][] = [];
+    for (const depth of [1, 2, 3, 4]) {
+      const on = out.filter((o) => o.d.shows(depth));
+      if (on.length !== last.length || on.some((o, i) => o !== last[i])) { last = on; cut = drawnOnce(on.map((o) => o.pts)); }
+      on.forEach((o, i) => {
+        const end = cut[i].at(-1)?.at(-1), to = o.pts[3];
+        o.d.drawn[depth] = { pieces: cut[i], arrow: !!end && Math.hypot(end.x - to.x, end.y - to.y) < 1 } satisfies Drawn;
+      });
+    }
+    return lines;
+  }, [L, sel, a.data, showOut, nodeType]);
 
   // Highlight by CSS, never by replacing node objects (that drops React Flow's measurements and hides the node).
   const selCss = sel ? `.atlas .react-flow__node[data-id="${CSS.escape(sel)}"] > div { box-shadow: 0 0 0 calc(3px / var(--z)) #38bdf8; }` : '';
@@ -854,6 +974,16 @@ function AtlasCanvas({ org, focus }: { org: string; focus?: string | null }) {
     [rf, flyTo, L, outside],
   );
 
+  /** Where the hops of a flow opened from here come from when their card is a placeholder, or is out of view. */
+  const trip = useMemo(() => ({
+    cardOf: (h: any, parent?: string) => (showOut ? outsideCardOf(outside.links, h, parent) : null),
+    boxOf: (id: string) => {
+      const b = L?.abs.get(id), o = wrap.current?.getBoundingClientRect();
+      if (!b || !o) return null;
+      const { x, y, zoom } = rf.getViewport();
+      return { x: o.left + x + b.x * zoom, y: o.top + y + b.y * zoom, w: b.w * zoom, h: b.h * zoom };
+    },
+  }), [L, outside, showOut, rf]);
   const onEdgeClick = useCallback(
     (ev: any, e: Edge) => {
       ev.stopPropagation();
@@ -862,22 +992,58 @@ function AtlasCanvas({ org, focus }: { org: string; focus?: string | null }) {
       // A line that leaves the map says why in the panel; a flow alone would not.
       if (keys.length === 1 && !ls.some((l) => l.target_kind)) {
         const k = keys[0]!;
-        if (wrap.current) openFlowFromMap(wrap.current, org, k, { x: ev.clientX, y: ev.clientY }, e.id, rf.getViewport(), () => go(org, 'flow', { key: k }));
+        if (wrap.current) openFlowFromMap(wrap.current, org, k, { x: ev.clientX, y: ev.clientY }, e.id, rf.getViewport(), () => go(org, 'flow', { key: k }), trip);
         else go(org, 'flow', { key: k });
       }
       else setPanel({ title: (e.data as any)?.title ?? '', links: ls });
     },
-    [org],
+    [org, trip],
   );
+
+  // Drawing a card's lines takes a moment on a large map: only for a card the pointer rests on, not each one it crosses
+  // while you pan or move over a grid of them.
+  const resting = useRef(0);
+  const point = (id: string | null) => {
+    clearTimeout(resting.current);
+    if (id) resting.current = window.setTimeout(() => setHover(id), 60);
+    else setHover(null);
+  };
+  useEffect(() => () => clearTimeout(resting.current), []);
+
+  /** Enter or Space on a focused card or line does what a click does. Links and buttons inside a card keep their own keys. */
+  const onKeyDown = (ev: React.KeyboardEvent) => {
+    const el = ev.target as HTMLElement;
+    if ((ev.key !== 'Enter' && ev.key !== ' ') || ev.repeat || ev.ctrlKey || ev.metaKey || ev.altKey || !el.matches('.react-flow__node, .react-flow__edge')) return;
+    ev.preventDefault();
+    if (el.matches('.react-flow__node')) { const n = nodeType.get(el.dataset.id!); if (n) onNodeClick(null, n); return; }
+    const e = edges.find((x) => x.id === el.dataset.id);
+    const r = el.getBoundingClientRect();
+    if (e) onEdgeClick({ stopPropagation() {}, clientX: r.x + r.width / 2, clientY: r.y + r.height / 2 }, e);
+  };
+  // Opening the panel moves focus into it; closing it puts focus back on the card or line it was opened from.
+  const opener = useRef<string | null>(null);
+  const closePanel = useCallback(() => {
+    setPanel(null);
+    // Closed with Esc from the header: focus is somewhere useful already.
+    const on = document.activeElement;
+    if (opener.current && (!on || on === document.body || wrap.current?.contains(on))) wrap.current?.querySelector<HTMLElement>(`[data-id="${CSS.escape(opener.current)}"]`)?.focus({ preventScroll: true });
+    opener.current = null;
+  }, []);
+  useEffect(() => {
+    if (!panel) return;
+    const f = (e: KeyboardEvent) => e.key === 'Escape' && !drag && !prompt && !editing && !(e.target as HTMLElement).matches?.('textarea, input:not([type=checkbox])') && closePanel();
+    addEventListener('keydown', f);
+    return () => removeEventListener('keydown', f);
+  }, [panel, drag, prompt, editing, closePanel]);
 
   return (
     <div className="flex h-full flex-col">
-      <div className="flex items-center justify-between gap-4 border-b border-zinc-200 bg-white px-6 py-3">
-        <div>
+      <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b border-zinc-200 bg-white px-6 py-3">
+        <div className="min-w-0 flex-1 basis-80">
           <h1 className="text-lg font-semibold tracking-tight">Map</h1>
           <div className="text-zinc-500">Scroll to zoom from tiers to domains, services, endpoints and controls. Hover or click a service or endpoint to see its connections. Click any line to open its flow.</div>
         </div>
-        <div className="flex shrink-0 items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <label className="flex items-center gap-1.5 text-zinc-600">Colour by
             <select value={lens} onChange={(e) => { lastLens = e.target.value as Lens; setLens(lastLens); }} className="rounded-md border bg-white px-2 py-1 text-zinc-900">
               <option value="all">All findings</option>
@@ -907,7 +1073,7 @@ function AtlasCanvas({ org, focus }: { org: string; focus?: string | null }) {
           <button onClick={() => fitAll()} className="rounded-md border px-2 py-1">Zoom to fit</button>
         </div>
       </div>
-      <div ref={wrap} onPointerDown={onPointerDown} className={cx('atlas relative min-h-0 flex-1', sel && 'has-sel', drag && 'is-dragging select-none', homing && 'flow-homing', revealing && 'flow-revealing')} data-lod="0" style={{ ['--z' as any]: 0.05 }}>
+      <div ref={wrap} onPointerDown={onPointerDown} onKeyDown={onKeyDown} className={cx('atlas relative min-h-0 flex-1', sel && 'has-sel', drag && 'is-dragging select-none', homing && 'flow-homing', revealing && 'flow-revealing')} data-lod="0" style={{ ['--z' as any]: 0.05 }}>
         {grouping && !drag && (
           <div className="pointer-events-none absolute left-1/2 top-3 z-20 -translate-x-1/2 rounded-full bg-sky-900/90 px-3 py-1 text-[12px] text-white shadow">
             Long-press a service, then drop it on a domain or tier, or on another service for a new group. Click a group's name to rename it or change its colour. Use − depth + to choose how far in a group opens.
@@ -931,16 +1097,18 @@ function AtlasCanvas({ org, focus }: { org: string; focus?: string | null }) {
             onNodeClick={onNodeClick}
             onEdgeClick={onEdgeClick}
             onPaneClick={() => { if (swallowClick.current) return; setPinned(null); setPanel(null); }}
-            onNodeMouseEnter={(_, n) => !drag && HOVERS.has(n.type!) && setHover(n.id)}
-            onNodeMouseLeave={(_, n) => HOVERS.has(n.type!) && setHover(null)}
+            onNodeMouseEnter={(ev, n) => !drag && !ev.buttons && HOVERS.has(n.type!) && point(n.id)}
+            onNodeMouseLeave={(_, n) => HOVERS.has(n.type!) && point(null)}
             defaultViewport={homeView ?? undefined}
             onInit={(inst) => setZoom(inst.getViewport())}
             onMove={(_, vp) => setZoom(vp)}
             proOptions={{ hideAttribution: true }}
+            ariaLabelConfig={KEY_HELP}
           >
             <Background gap={60} color="#c4c4cc" />
             <Controls showInteractive={false} />
-            <MiniMap pannable zoomable nodeColor={(n) => (n.type === 'band' ? 'oklch(0.93 0.008 250)' : n.type === 'domain' ? `color-mix(in oklch, ${(n.data as any).color} 40%, white)` : 'transparent')} nodeStrokeWidth={0} />
+            {/* in a narrow window it would cover the legend or the map's last column */}
+            <MiniMap className="max-xl:!hidden" pannable zoomable nodeColor={(n) => (n.type === 'band' ? 'oklch(0.93 0.008 250)' : n.type === 'domain' ? `color-mix(in oklch, ${(n.data as any).color} 40%, white)` : 'transparent')} nodeStrokeWidth={0} />
           </ReactFlow>
           </GroupMode.Provider>
           </LensMode.Provider>
@@ -999,9 +1167,9 @@ function AtlasCanvas({ org, focus }: { org: string; focus?: string | null }) {
           </div>
         )}
 
-        <div className="pointer-events-none absolute bottom-3 left-14 flex flex-col gap-1 rounded-md border border-zinc-200 bg-white/90 px-2 py-1 text-[11px] text-zinc-500 shadow-sm">
+        <div className="pointer-events-none absolute bottom-3 left-14 flex max-w-[calc(100%-4.25rem)] flex-col gap-1 rounded-md border border-zinc-200 bg-white/90 px-2 py-1 text-[11px] text-zinc-500 shadow-sm">
           <div><span className="lod-tag lod-0">Tiers</span> → <span className="lod-tag lod-1">Domains &amp; services</span> → <span className="lod-tag lod-2">Endpoints</span> → <span className="lod-tag lod-3">Controls &amp; fields</span></div>
-          <div className="flex gap-3">
+          <div className="flex flex-wrap gap-x-3">
             {Object.entries({ ...KIND, ...(showOut && outside.targets.length ? { leaves: LEAVES } : {}) }).map(([k, v]) => (
               <span key={k} className="flex items-center gap-1">
                 <svg width="22" height="6"><line x1="0" y1="3" x2="22" y2="3" stroke={v.stroke} strokeWidth="2.5" strokeDasharray={v.dash ? v.dash.split(' ').map((x) => Number(x) / 2).join(' ') : undefined} /></svg>
@@ -1024,7 +1192,12 @@ function AtlasCanvas({ org, focus }: { org: string; focus?: string | null }) {
         </div>
 
         {selCss && <style>{selCss}</style>}
-        {panel && <LinksPanel org={org} panel={panel} onClose={() => setPanel(null)} onFlow={(k, at) => { setPanel(null); if (wrap.current) openFlowFromMap(wrap.current, org, k, at, null, rf.getViewport(), () => go(org, 'flow', { key: k })); else go(org, 'flow', { key: k }); }} />}
+        {panel && <LinksPanel org={org} panel={panel} onOpen={(id) => { opener.current = id; }} onClose={closePanel} onFlow={(k, at, l) => {
+          setPanel(null);
+          const line = l.target_kind && edges.find((e) => ((e.data as any)?.links ?? []).includes(l) && e.className?.includes('f-focus-edge'));
+          if (wrap.current) openFlowFromMap(wrap.current, org, k, at, line ? line.id : null, rf.getViewport(), () => go(org, 'flow', { key: k }), { step: l.edge_key, ...trip });
+          else go(org, 'flow', { key: k });
+        }} />}
       </div>
     </div>
   );
@@ -1149,27 +1322,33 @@ function GroupEditor({ p, color, current, domains, onSave, onCancel }: {
 }
 
 /** What a bundled line stands for: every call in it, each opening its flow. */
-function LinksPanel({ org, panel, onClose, onFlow }: { org: string; panel: { title: string; links: any[] }; onClose: () => void; onFlow: (key: string, at: { x: number; y: number }) => void }) {
+function LinksPanel({ org, panel, onOpen, onClose, onFlow }: { org: string; panel: { title: string; links: any[] }; onOpen: (from: string | null) => void; onClose: () => void; onFlow: (key: string, at: { x: number; y: number }, link: any) => void }) {
+  const box = useRef<HTMLElement>(null);
+  useEffect(() => {
+    onOpen((document.activeElement as HTMLElement | null)?.closest<HTMLElement>('.react-flow__node, .react-flow__edge')?.dataset.id ?? null);
+    box.current?.focus({ preventScroll: true });
+  }, [panel]);
   // A bundle over a large estate can hold thousands of rows; draw them in steps.
   const [shown, setShown] = useState(200);
   useEffect(() => setShown(200), [panel]);
   const kinds = new Set(panel.links.map((l) => l.target_kind));
   const hint = kinds.size === 1 ? OUTSIDE[[...kinds][0]]?.hint : null;
   const total = callCount(panel.links);
+  const push = kinds.size === 1 && kinds.has('clients');
   const byPair = new Map<string, any[]>();
   for (const l of panel.links.slice(0, shown)) {
     const k = `${l.from} → ${l.target_kind ? outsideName(l) : String(l.to).replace(/^store:([^|]*)\|.*$/, '$1 store')}`;
     (byPair.get(k) ?? byPair.set(k, []).get(k)!).push(l);
   }
   return (
-    <div className="absolute bottom-3 right-3 top-3 z-10 flex w-[400px] flex-col rounded-lg border border-zinc-200 bg-white shadow-lg">
+    <aside ref={box} tabIndex={-1} aria-label={`Calls: ${panel.title}`} className="absolute bottom-3 right-3 top-3 z-10 flex w-[400px] max-w-[calc(100%-1.5rem)] flex-col !outline-none rounded-lg border border-zinc-200 bg-white shadow-lg">
       <div className="flex items-start justify-between gap-2 border-b border-zinc-100 px-4 py-3">
-        <div>
-          <div className="font-semibold">{panel.title}</div>
-          <div className="text-[12px] text-zinc-500">{plural(total, 'connection')} · click one to open its flow</div>
+        <div className="min-w-0">
+          <div className="break-words font-semibold">{panel.title}</div>
+          <div className="text-[12px] text-zinc-500">{push ? plural(total, 'push', 'pushes') : plural(total, 'connection')} · click one to open its flow</div>
           {hint && <div className="mt-1 text-[12px] text-zinc-600">{hint}</div>}
         </div>
-        <button onClick={onClose} className="text-zinc-400 hover:text-zinc-700">✕</button>
+        <button onClick={onClose} aria-label="Close" className="text-zinc-500 hover:text-zinc-800">✕</button>
       </div>
       <div className="min-h-0 flex-1 overflow-auto px-2 py-2">
         {[...byPair.entries()].map(([pair, ls]) => (
@@ -1183,7 +1362,8 @@ function LinksPanel({ org, panel, onClose, onFlow }: { org: string; panel: { tit
                 <a href={k ? href(org, 'flow', { key: k }) : href(org, 'service', { name: l.from })} onClick={(ev) => {
                   if (!k || ev.ctrlKey || ev.metaKey) return;
                   ev.preventDefault();
-                  onFlow(k, { x: ev.clientX, y: ev.clientY });
+                  const r = ev.currentTarget.getBoundingClientRect(); // a key press has no position
+                  onFlow(k, ev.detail ? { x: ev.clientX, y: ev.clientY } : { x: r.x + r.width / 2, y: r.y + r.height / 2 }, l);
                 }} className="block rounded px-2 py-1.5 hover:bg-sky-50">
                   <div className="flex items-center gap-1.5">
                     <span className="h-2 w-2 shrink-0 rounded-full" style={{ background: KIND[l.kind].stroke }} />
@@ -1196,7 +1376,7 @@ function LinksPanel({ org, panel, onClose, onFlow }: { org: string; panel: { tit
                     {l.tls === false && <span className="rounded bg-red-100 px-1 text-red-700">plain</span>}
                     {SENSITIVE.has(l.sensitivity) && <span className="rounded bg-fuchsia-100 px-1 text-fuchsia-800">{l.sensitivity}</span>}
                     {l.target_kind ? <span className="rounded bg-zinc-100 px-1">{OUTSIDE[l.target_kind].tag}</span> : l.status !== 'linked' && <span className="rounded bg-zinc-100 px-1">{l.status}</span>}
-                    {l.calls > 1 && <span className="rounded bg-zinc-100 px-1">{l.calls} calls</span>}
+                    {l.calls > 1 && <span className="rounded bg-zinc-100 px-1">{l.calls} {l.target_kind === 'clients' ? 'pushes' : 'calls'}</span>}
                   </div>
                 </a>
                 {l.target_kind && (
@@ -1213,7 +1393,7 @@ function LinksPanel({ org, panel, onClose, onFlow }: { org: string; panel: { tit
         ))}
         {panel.links.length > shown && <button onClick={() => setShown(shown + 200)} className="mx-2 mb-2 rounded border border-zinc-200 px-2.5 py-1 text-[12px]">Show more ({panel.links.length - shown} rows left)</button>}
       </div>
-    </div>
+    </aside>
   );
 }
 

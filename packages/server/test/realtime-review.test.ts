@@ -65,7 +65,7 @@ test('reading a nickname, a room or a language from the handshake proves nothing
 
 test('express-ws and Fastify: only middleware that runs before the route', () => {
   assert.equal(auth('ew|WS|/public'), 'None');
-  assert.equal(auth('ew|WS|/tail'), 'Custom_Middleware');
+  assert.equal(auth('ew|WS|/admin/tail'), 'Custom_Middleware', 'the path is the one the router is mounted at');
   assert.deepEqual(['/early', '/open/pub', '/live/feed', '/api/x'].map((p) => auth(`mount|WS|${p}`)), ['None', 'None', 'Custom_Middleware', 'Custom_Middleware']);
   assert.equal(auth('fast|WS|/feed'), 'None');
   assert.equal(authn('fast|WS|/private').issuer_or_verifier, 'verifyToken');

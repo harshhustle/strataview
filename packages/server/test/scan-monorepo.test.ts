@@ -70,7 +70,7 @@ test('the same service name from two folders is called out', async () => {
   assert.deepEqual(await keys('o3b', 'service'), ['a-orders', 'b-orders']);
 });
 
-test('a renamed service replaces its old entry, unless someone worked on it', async () => {
+test('a renamed service replaces its old entry and keeps what someone worked on', async () => {
   const root = repo('r4', express('orders', 'x', '/1'));
   await push('o4', root);
   await push('o4', root, undefined, { servicePrefix: 'p-' });
@@ -83,8 +83,11 @@ test('a renamed service replaces its old entry, unless someone worked on it', as
   await push('o5', root);
   await store.patchEntity('o5', 'service', 'orders', [{ path: '/owner_squad', value: 'team' }]);
   const r = await push('o5', root, undefined, { servicePrefix: 'p-' });
-  assert.match(r.warnings!.join('\n'), /"orders" is now called "p-orders"/);
-  assert.deepEqual(await keys('o5', 'service'), ['orders', 'p-orders']);
+  assert.deepEqual(r.renamed_services, [{ from: 'orders', to: 'p-orders', kept: 1 }]);
+  assert.equal(r.removed_work, undefined);
+  assert.deepEqual(await keys('o5', 'service'), ['p-orders']);
+  const now = (await store.loadEntities('o5')).find((e) => e.key === 'p-orders')!;
+  assert.deepEqual([now.data.name, now.data.owner_squad, now.locked_fields], ['p-orders', 'team', ['/owner_squad']]);
 });
 
 test('what an agent entered for a declared service survives the next scan', async () => {
@@ -158,9 +161,15 @@ test('an incremental scan after a naming change sends every service, or says a f
   writeTree(root, { 'orders/x.js': '// x\n', '.strataview.yml': 'service_prefix: shop-\r\n' });
   commit(root);
   assert.deepEqual((await scan(root, 'mono', undefined, named)).bundle.services.map((s: any) => s.name), ['shop-orders']);
-  // A prefix on the command line leaves no trace in git: the server notices the names it does not have.
+  // A prefix on the command line leaves no trace in git: the server compares it with the setup of the model's scan.
   const r = await store.ingest('o10', (await scan(root, 'mono', undefined, named, { servicePrefix: 'q-' })).bundle);
-  assert.match(r.warnings!.join('\n'), /"q-billing" .*full scan/);
+  assert.match(r.errors!.join('\n'), /service prefix is "q-" but the model's scan used "".*full scan/);
+  assert.equal(r.run_id, null);
+  // scan --since model knows that setup, so it sends every service itself.
+  const whole = await scan(root, 'mono', undefined, named, { servicePrefix: 'q-', modelConfig: { service_prefix: 'shop-', manifest: null } });
+  assert.match(whole.stats.all_services_because, /from "shop-" to "q-"/);
+  assert.equal((await store.ingest('o10', whole.bundle)).errors, undefined);
+  assert.deepEqual(await keys('o10', 'service'), ['q-billing', 'q-orders']);
 });
 
 test('facts of two folders with the same file names stay apart', async () => {

@@ -40,7 +40,7 @@ were drawn. StrataView builds the model from the code instead, and keeps it curr
 | **Estate map** | Zoomable map from tiers (Frontend → Gateway/BFF → Backend → Data) to business domains, services, endpoints and their controls. Click a link to see the calls behind it. |
 | **Endpoint passports** | Per-endpoint view of authentication, authorization, ownership checks, input validation, sensitive fields and execution steps, each with citations. |
 | **Request flows** | End-to-end flow of a request across services, queues and data stores, starting from an HTTP route, a consumer or a scheduled job, exportable as a Markdown security dossier. Each hop shows what kind of service it reaches (crypto, auth, notification, payment…), the header, flag or config value it only runs under, and which other services read the tables it writes. A data protection table follows every sensitive field: cleartext, protected, or protected only under a condition. |
-| **Cross-repo linker** | Resolves outbound calls to target endpoints using routing facts: env vars, Spring config, Docker Compose and nginx gateway routes. Same-origin calls from a browser app are matched on path. |
+| **Cross-repo linker** | Resolves outbound calls to target endpoints using routing facts: env vars, Spring config, Docker Compose and nginx gateway routes. Same-origin calls from a browser app are matched on path, gRPC calls on their full method name. |
 | **Findings** | Deterministic rules (IDOR/BOLA, missing auth, confused deputy, static secrets…) grouped into categories with OWASP API / CWE tags. Every finding has a stable ID (`SV-12-3`) and its own page explaining the attack scenario, reach path, evidence, confidence and a stack-specific fix. A sortable, filterable table lists them; triage persists across re-scans. |
 | **Cryptography (CBOM)** | A crypto inventory (algorithms, protocols, certificates, key material) tied to the service and, where known, the endpoint, call or store that uses them. Built-in Java, Node.js, Python, Go and C# detectors, CBOM import from CBOMkit and cdxgen, rules R15–R21, R23 and R24, a post-quantum migration order and CycloneDX 1.6 CBOM export. |
 | **Threat model** | A data-flow diagram and STRIDE threats for a flow, a service or the whole estate, generated from the scanned code. Each threat is open, mitigated or unknown, and every mitigated one cites the code that shows the control. Record decisions, sign off, and see what changed since. Exports to Markdown, OWASP Threat Dragon and Threagile. |
@@ -68,38 +68,91 @@ were drawn. StrataView builds the model from the code instead, and keeps it curr
 
 | Language pack | Frameworks and sources |
 |---|---|
-| Java | Spring Boot / Spring MVC, JAX-RS / Jersey (`javax` and `jakarta`), servlets (`@WebServlet` and `web.xml`), WebSocket endpoints (`@ServerEndpoint`, `@MessageMapping`); Spring Security (`HttpSecurity`, `@PreAuthorize`), `ContainerRequestFilter`s, servlet filters, `web.xml` security constraints, `@RolesAllowed`; Bean Validation, RestTemplate / WebClient / Feign / JAX-RS client, Spring Data, JPA / Hibernate, JDBC, MongoDB, Redis, Cassandra, Spring Cloud Gateway |
-| Node.js | Express, socket.io, ws, express-ws, Fastify sockets and NestJS gateways, auth middleware and JWT handling, joi / zod / express-validator, HTTP clients, MySQL / PostgreSQL / MongoDB / Redis, Kafka and RabbitMQ producers |
-| Python | Flask, FastAPI (routers, `Depends`, WebSockets), Flask-SocketIO, python-socketio, websockets, Django and Django REST framework (urlpatterns, routers, viewsets, permission classes), Pydantic, SQLAlchemy / Django ORM, requests / httpx, MongoDB, Redis, Kafka and RabbitMQ |
-| Go | net/http (Go 1.22 patterns), gin, echo, chi, gorilla/mux, fiber, httprouter, gorilla/websocket; middleware groups, binding / validate tags, database/sql, GORM, pgx, MongoDB, go-redis, Kafka and RabbitMQ |
-| C# | ASP.NET Core controllers and minimal APIs (`MapGroup`, `RequireAuthorization`), SignalR hubs, JWT / Entra ID / cookie schemes, DataAnnotations and FluentValidation, HttpClient, EF Core, Dapper, MongoDB, StackExchange.Redis, Kafka, RabbitMQ and MassTransit |
-| React | Vite, Create React App, Next.js and React Native apps, mapped as Frontend services; Next.js API routes (`pages/api`, `app/**/route.ts`) are endpoints of the app. Calls made with fetch, axios and ky (instances and their base URLs), local request wrappers, SWR, RTK Query, GraphQL clients, WebSocket, socket.io-client and EventSource |
+| Java | Spring Boot / Spring MVC, JAX-RS (Jersey, CXF), SOAP services (JAX-WS), Struts 1 and 2 actions, servlets (`@WebServlet` and `web.xml`), WebSocket endpoints (`@ServerEndpoint`, `@MessageMapping`); gRPC services with their interceptors; Spring Security in Java and in XML, `@PreAuthorize`, `ContainerRequestFilter`s, servlet filters (from `web.xml`, `FilterRegistrationBean` or `ServletContext.addFilter`), `web.xml` security constraints, `@RolesAllowed`; Bean Validation; HTTP clients (RestTemplate, WebClient, Feign, Retrofit, JAX-RS and MicroProfile clients, `HttpURLConnection`, `java.net.http`, Apache HttpClient, OkHttp, Unirest); Spring Data, JPA / Hibernate, JDBC, MongoDB, Redis, Cassandra, Spring Cloud Gateway |
+| Node.js | Express, Koa, Fastify and NestJS, basic hapi and restify routes; socket.io, ws, express-ws, Fastify sockets and NestJS gateways; gRPC services (`@grpc/grpc-js`, NestJS); auth middleware, hooks, guards and JWT handling, joi / zod / express-validator, HTTP clients, MySQL / PostgreSQL / MongoDB / Redis, Kafka and RabbitMQ producers |
+| Python | Flask, FastAPI (routers, `Depends`, WebSockets), Flask-SocketIO, Flask-Sock, python-socketio, websockets, Django Channels, the WebSocket routes of Starlette, aiohttp, Tornado and Sanic, gRPC services with their interceptors, Django and Django REST framework (urlpatterns, routers, viewsets, permission classes), Pydantic, SQLAlchemy / Django ORM, requests / httpx, MongoDB, Redis, Kafka and RabbitMQ |
+| Go | net/http (Go 1.22 patterns), gin, echo, chi, gorilla/mux, fiber, httprouter; WebSockets (gorilla, coder / nhooyr, gobwas/ws, golang.org/x/net/websocket, fiber); gRPC services with their interceptors; middleware groups, binding / validate tags, database/sql, GORM, pgx, MongoDB, go-redis, Kafka and RabbitMQ |
+| C# | ASP.NET Core controllers and minimal APIs (`MapGroup`, `RequireAuthorization`), SignalR hubs, raw WebSockets (`AcceptWebSocketAsync`), gRPC services (`MapGrpcService`), JWT / Entra ID / cookie schemes, DataAnnotations and FluentValidation, HttpClient, EF Core, Dapper, MongoDB, StackExchange.Redis, Kafka, RabbitMQ and MassTransit |
+| Browser apps | React (Vite, Create React App, Next.js), React Native, Vue 2 and 3, Nuxt, Angular (Angular CLI and Nx workspaces), Svelte, SvelteKit, Solid, Preact, and apps with a bundler and no framework, mapped as Frontend services. Calls made with fetch, axios, ky and ofetch (instances and their base URLs), Angular's HttpClient and httpResource, Nuxt's useFetch, SWR, RTK Query, GraphQL clients, jQuery, XMLHttpRequest, WebSocket, RxJS webSocket, socket.io-client and EventSource, also through local wrappers. API routes of Next.js, SvelteKit (`+server.ts`, form actions) and Nuxt (`server/api`, `server/routes`) are endpoints of the app |
 | Infrastructure | Docker Compose, `.env` files, nginx gateway routes |
 
 A browser app usually calls a same-origin path such as `/api/users`, or a base URL that only exists at build time. The
 linker matches those calls to endpoints on method and path, and links one only when a single service matches. A base
-URL on a public domain is treated as a third party until that domain is listed in the taxonomy's `internal_domains`
-or mapped with a manual fact. An endpoint that a browser app calls counts as reachable from the internet, and the endpoint
-says which app exposes it. Set the visibility yourself to override this. A React app and an Express server that share one
-`package.json` become two services when the React code has a folder of its own.
+URL on a public domain is treated as a third party until you [say it is yours](#your-own-api-on-a-public-domain). An
+endpoint that a browser app calls counts as reachable from the internet, and the endpoint says which app exposes it. Set
+the visibility yourself to override this.
+
+**Browser apps.** A browser app and a server that share one `package.json` become two services, also when their files sit
+in the same folder, as long as the browser code can be told apart: components, Next.js pages, a script that `index.html`
+loads or the bundler puts into it, or code that mounts an app, and what those import. A file both sides load is read for
+the server; only its same-origin calls are also listed for the browser app. An app is followed into packages of the same
+repository that it imports. A component library without a page or an entry that mounts an app is not a service.
+
+Scripts in `.vue` and `.svelte` files are read; calls written in the markup are not. Angular base URLs come from the
+environment file the code imports, and only interceptors the app registers count. Nuxt `runtimeConfig` values appear as
+their `NUXT_...` variable with the configured default.
 
 **Java services.** Spring Boot apps, war modules, projects with a `WEB-INF/web.xml` and jars with web resources that no
 other service depends on. Parent poms and library modules are not services; a handler is followed into the libraries its
 service packages. Filters are followed for each endpoint, so paths and methods they let through show as open, and a
-condition that cannot be read shows as `Unknown`.
+condition that cannot be read shows as `Unknown`. A filter that a setting turns on or off is judged with the value in the
+service's own `application.properties` or `application.yml`, or the default in the code, and the note names the setting.
+Profile-specific files and environment variables are not read, so production may differ.
+
+The context root of a war comes from the EAR, a server descriptor (`jboss-web.xml`, `weblogic.xml`, Liberty `server.xml`
+and others), the Dockerfile, a deploy plugin or `META-INF/context.xml`, in that order. The coverage note names the source,
+and says so when sources disagree.
+
+A SOAP service has one endpoint per operation (`/services/orders getOrder`). Struts actions have the method `ANY`. When
+several methods share a verb and path and differ by media type, the extra ones carry it in their key:
+`svc|POST|/orders (consumes application/xml)`.
+
+**Login checks in Node.js.** The scan follows the start-up code to see which middleware, hooks and guards run before each
+route, including router scope, order, mount path and allow-lists. A route is shown as protected only when a caller
+without credentials, and one with a made-up credential, is always turned away. A check that configuration can switch off,
+that sits on a path the scan cannot read, or that lets some values of a path parameter through shows as `Unknown`, and the
+note says why. Session loaders, optional logins and tokens that are only decoded or only have to be present do not count.
+SvelteKit and Nuxt endpoints are judged the same way, from `hooks.server.ts`, `server/middleware`, wrappers and the
+handler itself.
 
 **WebSockets.** Each connection path is an endpoint, and so is each named event or hub method (`/chat chat:send`). A second
 server on the same path is named after its port (`/ (port 8082)`). Messages inherit the login check made when the socket
-connects. In Node and Python handshake code, a check counts only when the code verifies a token, key or session and refuses
-other callers; loading a session or checking the `Origin` header does not count. Middleware from outside the repository is
-judged by its name.
+connects. In Node.js, Python, Go and C# code, a check counts only when the code verifies a token, key or session and refuses
+other callers. Checking that a header is present, loading a session, checking the `Origin` header, limiting the rate, or
+sending an "unauthorized" message and carrying on does not count. A check that runs only under a condition the scan cannot
+follow shows as `Unknown`. Middleware from outside the repository is judged by its name; when it is given a function from
+the repository, such as `grpc_auth.UnaryServerInterceptor(verify)`, that function is judged instead.
+
+**gRPC.** Each method of a service is an endpoint (`/package.Service/Method`), in Go, C#, Python (`grpcio`, also asyncio),
+Node.js (`@grpc/grpc-js`), NestJS (`@GrpcMethod`) and Java (grpc-java, its Spring Boot starters, Quarkus). Names and request
+fields come from the `.proto` files in the repository. Interceptors, NestJS guards and checks inside the method are followed
+for that method: an interceptor that skips it, that lets callers without a token through, or that covers only unary calls when
+the method streams does not protect it. A server that only takes client certificates counts as mTLS. When the server a service
+is added to, or its list of interceptors, cannot be followed, the login shows as `Unknown`. So do Spring Security rules for
+gRPC and, in Java, a check written inside the method. In a NestJS app that serves HTTP and gRPC, global guards do not run for
+gRPC unless `inheritAppConfig` is set, and the endpoint says so.
+
+gRPC client calls are read in Go, C#, Python, Node.js (`@grpc/grpc-js`, NestJS `ClientGrpc`) and Java (including
+`@GrpcClient` with its Spring or Quarkus configuration). The address is followed from the stub to the channel it was made
+with, through variables, fields, helper functions, environment variables and configuration. When the address does not lead
+to a service in the map (it could not be read, it is localhost, or nothing in the map has that name), the call is linked
+by its full method name, if exactly one service implements it, with Medium confidence, or Low when the `.proto` package is
+unknown on one side. A host on a public domain stays a third party.
 
 Not read yet:
 
-- Spring Security configured in XML (authentication shows as `Unknown`), filters registered through
-  `FilterRegistrationBean`, Struts actions, and Java calls made with `HttpURLConnection` or Apache HttpClient;
-- the context root of a war, unless a server descriptor such as `jboss-web.xml` in the repo states it;
-- Django Channels, aiohttp WebSockets and raw ASP.NET WebSockets.
+- Java: WS-Security policies in a WSDL, SOAP handler chains, CXF interceptors added in Java code, Struts validation files
+  and outbound SOAP client calls;
+- Python: HTTP routes of aiohttp, Tornado and Sanic, and Starlette's plain `Route` (their WebSocket routes are read);
+- gRPC: servers in Kotlin and Scala, servers made with Connect or grpclib, and clients made with Connect, gRPC-Web or
+  Kotlin;
+- Node.js: path prefixes computed at run time, and login checks written inside a Fastify handler (these routes show as
+  having no login). A check that queries a database or another service may show as `Unknown`, and so may the second of two
+  Express routers mounted on the same path;
+- browser apps: calls in Vue and Svelte markup, and Nuxt's `app.baseURL`.
+
+A rescan with a newer version can change the picture: endpoints whose code only looked like a login check move to `None` or
+`Unknown`, routes that were missed appear, and paths gain a mount prefix or context root they lacked.
 
 The scan says which code it [could not read](#what-a-scan-could-not-read). For other languages, an agent can supply the model directly through the [MCP tools](#agent-extraction-mcp) or the
 ingest API.
@@ -132,6 +185,7 @@ npm run push -- skeleton.json --org my-org
 | `--branch <name>` | Branch, when git and the CI variables do not tell |
 | `--since <commit>\|model` | Send only services changed since a commit; see [incremental scans](#incremental-scans-and-stale-facts) |
 | `--service-prefix <p>` | Put `<p>` before every service name. Run a full scan after changing it, not `--since` |
+| `--path-prefix <p>` | Path of the scanned folder inside its repo, when there is no git to tell; see [monorepos](#scanning-a-monorepo-in-several-pushes) |
 | `--explain` (or `--dry-run`) | Write nothing; list what is and is not a service |
 
 ### Why a folder is or is not a service
@@ -160,6 +214,7 @@ should stay off the map:
 
 ```yaml
 service_prefix: shop-            # optional; --service-prefix wins over it
+path_prefix: team-a              # optional; only needed without git, see "Scanning a monorepo"
 ignore: [legacy/old-admin]       # optional, folders to leave out
 services:
   - name: orders                 # required
@@ -177,7 +232,16 @@ folder holds no other code. A declared folder that no language pack recognises s
 coverage, so an agent can fill it in; what an agent enters there survives later scans. An unknown key, a service path that
 does not exist or a service inside an ignored folder stops the scan.
 
-Ignoring a folder does not remove a service that was pushed before.
+Folders under `ignore` are not opened at all, not even when other code imports from them, and appear nowhere in the results.
+
+A full scan of a folder removes the services that folder no longer holds, deleted or now ignored. A service that only gets
+another name through `.strataview.yml` or `--service-prefix` keeps what people and agents entered. If the code itself gives
+another name, StrataView treats it as a different service and carries nothing over, so a new service never inherits a login
+or an accepted risk from the one it replaced. The push result lists `removed_services`, `renamed_services` and
+`removed_work` (removed entries that held a person's or an agent's work).
+
+After a change to `.strataview.yml` or `--service-prefix`, `scan --since model` sends every service. Other incremental scans
+are refused and ask for a full one.
 
 ### What a scan could not read
 
@@ -190,7 +254,7 @@ note: 1 routing fact belongs to no service (constants in shared code, .env files
 ```
 
 It also names services that have route-like code but no endpoints. The report is in the bundle under
-`source.scan_report`, and the server keeps the latest one per scanned folder (`GET /api/v1/orgs/:org/repos`, field `scans`).
+`source.scan_report`, and the server keeps the latest one per scanned folder (`GET /api/v1/orgs/:org/repos`, field `scans`, or the MCP tool `strataview_list_repos`).
 Affected services have `coverage.status: "unknown"`: their endpoint count is a lower bound, and the Coverage page lists them
 with the reason. Routing facts that belong to no service carry `unattached: true`.
 
@@ -209,8 +273,34 @@ npm run scan -- /path/to/mono/team-b --repo my-org/mono --out b.json && npm run 
   `--service-prefix` or give them names in `.strataview.yml`. The server warns when a push replaces a service that came from
   another folder.
 - `--since model` uses the last commit scanned for that folder.
-- Scan a git checkout. Without git information (a source tarball, a Docker build context) the server cannot tell the folders
-  apart, so it keeps the old entry of a renamed service and warns about it.
+- Without git information (a source tarball, a Docker build context), name each folder with `--path-prefix <path in the repo>`,
+  or `path_prefix:` in that folder's `.strataview.yml`. The option wins over the file, and the file over git. Use `.` for the
+  repo root. Without any of these the server cannot tell the folders apart, so it removes nothing and warns about it.
+
+### Your own API on a public domain
+
+Calls from a browser or mobile app to, for example, `https://api.acme.com` count as a third party until you say the host is
+yours. When at least three distinct calls match the endpoints of one service, StrataView reports the host as "probably your
+own API": after a push, on the Coverage page and in `strataview_list_unresolved_calls`. It never links a public host for this
+reason by itself. To fix it, do one of these:
+
+- on the Coverage page, click **Link … to …** (that service only) or **Add to internal domains**;
+- add the domain to `internal_domains` in the taxonomy (Settings). Calls to it, and to gateway-like names under it
+  (`www.acme.com`, `api-staging.acme.com` for `acme.com`), are then matched to a service on method and path. A name such as
+  `billing.acme.com` points to a service of its own and shows as not in the map until that service is scanned;
+- add a routing fact of kind `manual` (name = host, value = service). When one host serves several services, give the name as
+  a URL with a path: `https://api.acme.com/billing` maps only the calls below `/billing`. The longest matching path wins.
+
+### Where calls leave the map
+
+The last column of the map, **Outside the map**, shows where calls go when they leave the services you uploaded: internal
+hosts that are not in the map, third parties, topics nobody consumes, WebSocket clients, and targets that could not be worked
+out. They are gaps, not services: they are gray, are never counted as services and cannot be moved in Edit mode. Dotted lines
+lead to them. Click a card or a line to list the calls, with the reason and the place in the code; click a call to open its
+flow at that step. Each kind shows at most 120 cards and folds the rest into one "N more" card. The **Outside the map**
+checkbox hides the column.
+
+Tab moves through the lines and cards on screen, Enter or Space opens one, and Esc closes the panel.
 
 ## Agent extraction (MCP)
 
@@ -232,14 +322,14 @@ also served as the MCP resource `strataview://docs/extraction`, so any MCP clien
 |---|---|
 | `strataview_get_org_schema` | Taxonomy: trust boundaries, sensitivity tags, consumer types, tiers, domains |
 | `strataview_get_service` | Current model of a service, including `Unknown` fields |
-| `strataview_list_unresolved_calls` | Outbound calls whose target could not be resolved |
+| `strataview_list_unresolved_calls` | Outbound calls whose target could not be resolved, and public hosts that are probably your own API |
 | `strataview_upsert` | Write partial changes; supports `dry_run` |
 | `strataview_list_findings` | Findings for a service or category, to check the result |
 | `strataview_get_finding` | One finding by SV id (e.g. `SV-12-3`) with its full explanation |
 | `strataview_get_grouping_context` / `strataview_set_grouping` | Org-wide tier and domain assignment |
 | `strataview_list_crypto_gaps` | Crypto assets whose algorithm, key size, purpose or binding is still `Unknown`, with code locations |
 | `strataview_list_stale` | Agent or human facts whose cited code changed since they were judged: the agent's re-check queue |
-| `strataview_list_repos` | Per repo: remote, tracked branch and the exact commit the model was built from, so the agent reads the same code |
+| `strataview_list_repos` | Per repo: remote, tracked branch and the exact commit the model was built from, so the agent reads the same code; also what each scan could not read |
 | `strataview_find_endpoints` | Navigation: where a route is handled, by path, method, service or text, with code location |
 | `strataview_get_endpoint_context` | Navigation: an endpoint's handler, steps, outbound calls, callers and data access, each with a code location |
 | `strataview_get_flow` | Navigation: a request's end-to-end path across services and data stores, one row per hop |
@@ -510,7 +600,7 @@ one organization and a lower role.
 ```
 packages/schema   TypeBox ingest schema and default taxonomy
 packages/server   Fastify API, MCP endpoint, store (merge, locks, revisions), linker, rules, flows
-packages/cli      tree-sitter scanner (Java, Node.js, Python, Go, C#, React, infrastructure) and push client
+packages/cli      tree-sitter scanner (Java, Node.js, Python, Go, C#, browser apps, infrastructure) and push client
 packages/web      React UI: map, findings, services, endpoints, flows, coverage, settings
 skill/            Agent extraction skill (also served over MCP)
 docs/             Guides

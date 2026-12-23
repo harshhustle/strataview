@@ -5,7 +5,7 @@
  * searching the estate. Rows are compact column arrays to keep agent context small.
  */
 import type { Model } from './model.ts';
-import { pathScore } from './linker.ts';
+import { addressOf, pathScore } from './linker.ts';
 import { buildFlow } from './flows.ts';
 import { trackedBranch } from './store.ts';
 
@@ -98,10 +98,10 @@ export function findEndpoints(m: Model, a: FindEndpointsArgs) {
     if (a.method && lc(d.method) !== lc(a.method)) continue;
     let score = 0;
     if (a.path) {
-      const exact = pathScore(a.path, d.path);
+      const exact = pathScore(a.path, addressOf(d));
       if (exact >= 0) score += 100 + exact;
       else if (lc(d.path).includes(lc(a.path)) || (ep.exposure && lc(ep.exposure).includes(lc(a.path)))) score += 10;
-      else if (segs2(a.path).length > 1 && suffixMatch(a.path, d.path)) score += 50; // gateway prefix stripped or added
+      else if (segs2(a.path).length > 1 && suffixMatch(a.path, addressOf(d))) score += 50; // gateway prefix stripped or added
       else continue;
     }
     if (a.text) {
