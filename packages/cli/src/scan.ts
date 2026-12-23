@@ -213,7 +213,7 @@ async function scanTree(root: string, manifest: Manifest, repoName: string | und
   dropGenericAliases(bundle);
   // de-duplicate facts by key
   bundle.routing_facts = [...new Map(bundle.routing_facts.map((f: any) => [f.key, f])).values()];
-  const report = await reportSkipped(ctx, bundle, { ignore: manifest.ignore, declaredOnly, extraDirs: libraryDirs.map((l) => l.dir) });
+  const report = await reportSkipped(ctx, bundle, { ignore: manifest.ignore, declaredOnly, extraDirs: libraryDirs.map((l) => l.dir), openRoutes: node?.open_routes });
   reportFacts(report, facts);
   report.lines.push(...manifest.warnings);
   if (opts.explain) report.lines.push(...duplicateNames(bundle.services).map((d) => `error: ${d}; a scan stops here until .strataview.yml names them apart`));

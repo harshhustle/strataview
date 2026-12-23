@@ -152,3 +152,10 @@ test('strataview_list_repos gives the report of every scan folder, also without 
     const repos = await http('GET', '/api/v1/orgs/reports/repos');
     assert.deepEqual(repos.map((r: any) => [r.repo, r.scans.length]), [['mono', 2]]);
   }));
+
+test('strataview_list_repos lists the catch-all routes that show no calls', () =>
+  withTree({ 'package.json': { name: 'edge', dependencies: { express: '4' } }, 'index.js': "const app = require('express')();\nconst ops = require('./ops');\napp.post('/:service/:method', (req, res) => ops[req.params.service][req.params.method](req, res));\n" }, async (root) => {
+    await http('POST', '/api/v1/orgs/open/ingest', (await scan(root, 'edge')).bundle);
+    const { scans } = await mcp('open', 'strataview_list_repos');
+    assert.deepEqual(scans[0].report.open_routes, [{ endpoint: 'edge|POST|/{service}/{method}', why: 'picked', example: 'index.js:3' }]);
+  }));

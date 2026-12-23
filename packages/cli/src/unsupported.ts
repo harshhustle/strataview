@@ -9,6 +9,7 @@
 import path from 'node:path';
 import { statSync } from 'node:fs';
 import { isTestPath } from '@strataview/schema';
+import { openRouteLines, type OpenRoute } from './node-dispatch.ts';
 import { Ctx, parserFor, read, walkFiles, type Citation, type Node } from './common.ts';
 
 /** Languages by extension. `pack`: a language pack parses it. */
@@ -115,6 +116,8 @@ export interface ScanReport {
   silent_services: { service: string; files: number; example: Citation }[];
   /** Declared in .strataview.yml, and no language pack recognised the code there. */
   declared_only: string[];
+  /** Node.js routes that run something the scan could not follow, and show no call. */
+  open_routes: { service: string; endpoint: string; why: OpenRoute['why']; example: Citation }[];
   /** `other`: settings of compose containers that are no service of this scan. */
   facts?: { attached: number; unattached: number; dropped: number; other: number; containers: string[] };
 }
@@ -227,7 +230,7 @@ function projectDirs(ctx: Ctx, m: Marker): string[] {
 }
 
 /** Builds the report and marks the coverage of services whose code was not fully understood as unknown. */
-export async function reportSkipped(ctx: Ctx, bundle: any, o: { ignore: string[]; declaredOnly: Set<any>; extraDirs: string[] }): Promise<ScanReport> {
+export async function reportSkipped(ctx: Ctx, bundle: any, o: { ignore: string[]; declaredOnly: Set<any>; extraDirs: string[]; openRoutes?: OpenRoute[] }): Promise<ScanReport> {
   const services = bundle.services.map((s: any) => ({ s, dir: (s.repo_path ?? '.') as string })).sort((a: any, b: any) => b.dir.length - a.dir.length);
   const inside = (rel: string, dir: string) => dir === '.' || rel.startsWith(`${dir}/`);
   const libs = o.extraDirs.map((d) => ctx.rel(d));
@@ -291,9 +294,11 @@ export async function reportSkipped(ctx: Ctx, bundle: any, o: { ignore: string[]
     }
   }
 
+  const open = (o.openRoutes ?? []).filter((x) => bundle.endpoints.includes(x.endpoint));
   const report: ScanReport = {
     lines: [], unsupported: [...rows.values()].sort((a, b) => b.files - a.files || a.id.localeCompare(b.id)), languages, outside,
     silent_services: [...routes].map(([s, r]) => ({ service: s.name, files: r.n, example: r.example })), declared_only: [...o.declaredOnly].map((s) => s.name),
+    open_routes: open.map((x) => ({ service: x.endpoint.service, endpoint: x.endpoint.key, why: x.why, example: x.at })),
   };
 
   for (const s of bundle.services) {
@@ -319,6 +324,7 @@ export async function reportSkipped(ctx: Ctx, bundle: any, o: { ignore: string[]
   for (const [l, n] of byCount(languages)) L.push(`${n} ${l} file${n === 1 ? '' : 's'}; no pack reads ${l}`);
   if (outside.files) L.push(`${plural(outside.files, 'source file')} outside every service: ${byCount(Object.fromEntries(Object.entries(outside.by_folder).map(([k, v]) => [k, Object.values(v).reduce((a, b) => a + b, 0)]))).slice(0, 8).map(([k]) => `${k === '.' ? 'scan root' : k} (${listed(outside.by_folder[k])})`).join('; ')}${Object.keys(outside.by_folder).length > 8 ? `; and ${Object.keys(outside.by_folder).length - 8} more folders` : ''}`);
   for (const s of report.silent_services) L.push(`service "${s.service}": ${plural(s.files, 'file')} ${s.files === 1 ? 'looks' : 'look'} like endpoint definitions, but no endpoint was extracted (e.g. ${s.example.file_path}:${s.example.line_start})`);
+  L.push(...openRouteLines(open));
   for (const s of o.declaredOnly) {
     const inner = services.filter((x: any) => x.s !== s && inside(x.dir, s.repo_path)).map((x: any) => `${x.s.name} (${x.dir})`);
     L.push(`declared service "${s.name}" (${s.repo_path}): ${inner.length ? `its folder holds the ${inner.length === 1 ? 'service' : 'services'} ${inner.join(', ')}, and no language pack recognised the rest; declare the folder of the one you mean` : 'no language pack recognised its code'}. It is on the map without endpoints`);

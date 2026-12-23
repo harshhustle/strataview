@@ -4,6 +4,7 @@
  *  - cited lines untouched: line numbers shift by the hunks above them and the citation moves to head_commit;
  *  - cited lines edited, file deleted, or a binary/unknown change: the citation stays as it was and, when it backs a
  *    judged fact (source llm/human, or a human-locked field), that fact is recorded as stale for re-judgment.
+ * An endpoint, call or data store that a person or an agent added is judged as a whole (pointer "/").
  * Parser facts are not recorded: the rescan in the same bundle replaces them.
  */
 import type { EntityRow } from './store.ts';
@@ -52,7 +53,7 @@ const sameCommit = (a: string | null | undefined, b: string) => !!a && (a === b 
  * Applies a diff to the stored entities of one repo. Returns the entities whose citations changed (new data) and the
  * judged facts that went stale.
  */
-export function applyChanges(rows: EntityRow[], changes: Changes, repo: string, serviceRepo: Map<string, string | undefined>) {
+export function applyChanges(rows: EntityRow[], changes: Changes, repo: string, serviceRepo: Map<string, string | undefined>, added: (r: EntityRow) => boolean = () => false) {
   const byPath = new Map<string, FileChange>();
   for (const f of changes.files) byPath.set(f.status === 'renamed' && f.old_path ? f.old_path : f.path, f);
   const updated = new Map<string, any>(); // `${kind}\0${key}` -> new data
@@ -105,7 +106,7 @@ export function applyChanges(rows: EntityRow[], changes: Changes, repo: string, 
       }
       for (const [k, v] of Object.entries(node)) if (v && typeof v === 'object') visit(v, [...ptr, k], judged);
     };
-    visit(r.data, [], null);
+    visit(r.data, [], added(r) ? { ptr: '/', source: 'llm' } : null);
     if (data && JSON.stringify(data) !== JSON.stringify(r.data)) updated.set(`${r.kind}\u0000${r.key}`, data);
   }
   return { updated, stale };

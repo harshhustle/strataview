@@ -87,7 +87,7 @@ export const TOOLS = [
   {
     name: 'strataview_upsert',
     description:
-      'Upsert any of services, endpoints, outbound_calls, datastores, routing_facts, crypto_assets (natural keys; see resource strataview://docs/extraction). mode "partial" (default) merges; "full" marks missing entities of the listed services removed. Set source on judged objects (authn, authz, input_validation, auth) and on crypto_assets you judged to "llm". Returns counts and errors only.',
+      'Upsert any of services, endpoints, outbound_calls, datastores, routing_facts, crypto_assets (natural keys; see resource strataview://docs/extraction). mode "partial" (default) merges; "full" marks missing entities of the listed services removed. remove: [{kind: endpoint|outbound_call|datastore, key}] takes entries off the map that an agent or a person added; what a scan found cannot be removed. Set source on judged objects (authn, authz, input_validation, auth) and on crypto_assets you judged to "llm". Returns counts and errors only.',
     inputSchema: {
       type: 'object',
       properties: { bundle: strip(IngestBundle), dry_run: { type: 'boolean' } },
@@ -113,13 +113,13 @@ export const TOOLS = [
   {
     name: 'strataview_list_repos',
     description:
-      'Repos in the model and what to check out before reading their code: remote, tracked branch (the only branch that feeds the live model), the commit of the latest scan and the path prefix citations are relative to. Read code at model_commit, never at whatever branch happens to be checked out. scans lists every scan folder of each repo with its own commit and report: what the scan could not read (unsupported frameworks and languages with an example, services with route-like code but no endpoints, services only declared, source files outside every service). Work through those by reading the code and upserting what is missing.',
+      'Repos in the model and what to check out before reading their code: remote, tracked branch (the only branch that feeds the live model), the commit of the latest scan and the path prefix citations are relative to. Read code at model_commit, never at whatever branch happens to be checked out. scans lists every scan folder of each repo with its own commit and report: what the scan could not read (unsupported frameworks and languages with an example, services with route-like code but no endpoints, Node.js catch-all routes with no calls found, services only declared, source files outside every service). Work through those by reading the code and upserting what is missing.',
     inputSchema: { type: 'object', properties: {} },
   },
   {
     name: 'strataview_list_stale',
     description:
-      'Judged facts (source llm or human) whose cited code changed since they were judged: the cited lines were edited, or the file was deleted or changed in a way lines cannot be mapped. Each row names the entity, the JSON pointer of the fact (e.g. /authz), the old citation and snippet. Re-read the code at the repo\'s model_commit and upsert the fact again with fresh citations; that clears it. Work these before anything else after a code change.',
+      'Judged facts (source llm or human) whose cited code changed since they were judged: the cited lines were edited, or the file was deleted or changed in a way lines cannot be mapped. Each row names the entity, the JSON pointer of the fact (e.g. /authz), the old citation and snippet. Re-read the code at the repo\'s model_commit and upsert the fact again with fresh citations; that clears it. Pointer "/" is a whole endpoint, call or data store someone added: send it again, or take it off with remove if the code is gone. Work these before anything else after a code change.',
     inputSchema: { type: 'object', properties: { service: { type: 'string' }, limit: { type: 'integer' } } },
   },
   {
@@ -201,6 +201,7 @@ function compactReport(r: any) {
     unsupported: cut((r.unsupported ?? []).map((u: any) => ({ framework: u.label, kind: u.kind, files: u.files, services: u.services, folders: Object.keys(u.folders ?? {}).slice(0, 10), example: at(u.example) }))),
     languages_without_a_pack: r.languages ?? undefined,
     silent_services: cut((r.silent_services ?? []).map((s: any) => ({ service: s.service, example: at(s.example) }))),
+    open_routes: cut((r.open_routes ?? []).map((o: any) => ({ endpoint: o.endpoint, why: o.why, example: at(o.example) }))),
     declared_only: cut(r.declared_only),
     outside_every_service: r.outside ? { files: r.outside.files, by_folder: r.outside.by_folder } : undefined,
   };

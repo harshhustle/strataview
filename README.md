@@ -132,6 +132,10 @@ is added to, or its list of interceptors, cannot be followed, the login shows as
 gRPC and, in Java, a check written inside the method. In a NestJS app that serves HTTP and gRPC, global guards do not run for
 gRPC unless `inheritAppConfig` is set, and the endpoint says so.
 
+HTTP calls in Node.js are followed through local wrappers, shared `axios`, `got` and `request` clients and client classes, so
+each call shows the URL and method its caller passes. `config.get('orders.url')` is resolved from `config/default.*`; only
+the settings that calls use are sent, without credentials.
+
 gRPC client calls are read in Go, C#, Python, Node.js (`@grpc/grpc-js`, NestJS `ClientGrpc`) and Java (including
 `@GrpcClient` with its Spring or Quarkus configuration). The address is followed from the stub to the channel it was made
 with, through variables, fields, helper functions, environment variables and configuration. When the address does not lead
@@ -146,6 +150,8 @@ Not read yet:
 - Python: HTTP routes of aiohttp, Tornado and Sanic, and Starlette's plain `Route` (their WebSocket routes are read);
 - gRPC: servers in Kotlin and Scala, servers made with Connect or grpclib, and clients made with Connect, gRPC-Web or
   Kotlin;
+- Node.js: calls behind a function picked from a table at run time (`registry[service][method]`; the scan prints a note for a
+  route like that when it finds no call), settings outside `config/default.*`, and client classes that get their URL through `super(...)`;
 - Node.js: path prefixes computed at run time, and login checks written inside a Fastify handler (these routes show as
   having no login). A check that queries a database or another service may show as `Unknown`, and so may the second of two
   Express routers mounted on the same path;
@@ -239,6 +245,10 @@ another name through `.strataview.yml` or `--service-prefix` keeps what people a
 another name, StrataView treats it as a different service and carries nothing over, so a new service never inherits a login
 or an accepted risk from the one it replaced. The push result lists `removed_services`, `renamed_services` and
 `removed_work` (removed entries that held a person's or an agent's work).
+
+Endpoints, calls and data stores that an agent or a person added, because the scanner did not see them, stay when their
+service is scanned again. They go when the service goes, or when someone sends them in `remove` of an upsert. Once a scan
+finds the same entry itself, it counts as the scan's and goes when the code does.
 
 After a change to `.strataview.yml` or `--service-prefix`, `scan --since model` sends every service. Other incremental scans
 are refused and ask for a full one.
@@ -369,7 +379,8 @@ server then maps every citation made at the base commit through the diff:
 
 - cited lines that did not change get their line numbers shifted and move to the new commit, in every service,
   rescanned or not;
-- agent or human facts whose cited lines were edited, or whose file was deleted, become **stale**.
+- agent or human facts whose cited lines were edited, or whose file was deleted, become **stale**. For an entry an agent
+  or a person added, that is the entry as a whole. A full scan has no diff to check these against, so it only warns.
 
 `strataview_list_stale` (or `GET /api/v1/orgs/:org/stale`) is the agent's work queue: it re-judges only those facts,
 so agent cost follows the size of the change, not the size of the repo. Upserting a fresh value for a stale fact, or a

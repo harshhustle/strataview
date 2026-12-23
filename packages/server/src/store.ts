@@ -12,6 +12,8 @@
  *  - mode "full": entities of the bundle's services that are absent from the bundle are marked removed. A scan also
  *    removes the services an earlier scan of the same folder (repo + source.path_prefix) found and it no longer does:
  *    deleted code, a folder now under `ignore`. Services of other folders stay, so folders pushed one by one add up.
+ *    What a person or an agent added (endpoints, calls, data stores no scan found) stays: a scan that does not see it
+ *    proves nothing. It goes with its service, or through `remove`. Once a scan finds it too, it is the scan's.
  *  - A service under a new name keeps what people and agents entered: it moves to the new name.
  *  - "removed" is a status, not a delete: the row stays, locked values come back with the entity, and the push result
  *    lists what a person or an agent had worked on (removed_work).
@@ -33,6 +35,8 @@ const BUNDLE_FIELD: Record<Kind, string> = {
   routing_fact: 'routing_facts',
   crypto_asset: 'crypto_assets',
 };
+/** Kinds a scan finds in code, and a person or an agent can add where it did not. */
+const ADDABLE = new Set<string>(['endpoint', 'outbound_call', 'datastore']);
 const PREC: Record<string, number> = { parser: 0, import: 0, llm: 1, human: 2 };
 /** service "a", or services "a", "b", cut after eight. */
 const listed = (names: string[]) => `${names.length === 1 ? 'service' : 'services'} ${names.slice(0, 8).map((n) => `"${n}"`).join(', ')}${names.length > 8 ? ` and ${names.length - 8} more` : ''}`;
@@ -368,13 +372,22 @@ export class Store {
     if (prov.warnings.length) result.warnings = prov.warnings;
     if (prov.errors.length) return { ...result, errors: prov.errors };
     const existing = new Map(existingRows.map((r) => [`${r.kind}\u0000${r.key}`, r]));
-    const writes: { kind: Kind; key: string; service: string | null; data: any; status: string; isNew: boolean; /** Set for an entity that moved to a new service name. */ from?: EntityRow }[] = [];
+    const writes: { kind: Kind; key: string; service: string | null; data: any; status: string; isNew: boolean; /** Set for an entity that moved to a new service name. */ from?: EntityRow; /** Added by hand before, now found by a scan. */ adopt?: boolean }[] = [];
     const seen = new Set<string>();
 
     // A diff since the model's commit: move still-valid citations to the new commit, collect judged facts whose code changed.
     const original = new Map<string, any>();
     let stale: StaleFact[] = [];
     const src = bundle.source ?? {};
+    const isScan = bundle.mode === 'full' && src.connector === 'ci_cli' && !!src.repo;
+    // Entities that an agent, a person or an import entered: a scan that does not see them proves nothing about them.
+    const byHand = new Set<string>();
+    if (isScan || bundle.remove?.length)
+      for (const r of await this.db.query<{ kind: Kind; key: string }>(
+        `SELECT e.kind, e.key FROM entities e LEFT JOIN runs r ON r.id=e.first_run WHERE e.org_id=$1 AND e.status='active' AND r.connector IS DISTINCT FROM 'ci_cli'`,
+        [org],
+      )) byHand.add(`${r.kind}\u0000${r.key}`);
+    const added = (r: { kind: string; key: string }) => ADDABLE.has(r.kind) && byHand.has(`${r.kind}\u0000${r.key}`);
     if (bundle.changes && src.repo) {
       const scanned = (await this.listScans(org)).find((r) => r.repo === src.repo && (r.path_prefix ?? null) === (src.path_prefix ?? null));
       const at = scanned?.commit_sha ?? (await this.listRepos(org)).find((r) => r.repo === src.repo)?.last_commit;
@@ -386,7 +399,7 @@ export class Store {
       // File paths are relative to the scan folder: the same path under another prefix is another file.
       const svcData = new Map(existingRows.filter((x) => x.kind === 'service').map((x) => [x.key, x.data]));
       const mine = existingRows.filter((x) => samePrefix(x.service ? svcData.get(x.service) : x.data, src));
-      const r = applyChanges(mine, bundle.changes, src.repo, svcRepo);
+      const r = applyChanges(mine, bundle.changes, src.repo, svcRepo, added);
       stale = r.stale;
       for (const [id, data] of r.updated) {
         const row = existing.get(id)!;
@@ -404,7 +417,6 @@ export class Store {
 
     // Which services of this scan folder are gone, and which only have another name now.
     const svcs = new Set<string>((bundle.services ?? []).map((s: any) => s.name));
-    const isScan = bundle.mode === 'full' && src.connector === 'ci_cli' && !!src.repo;
     const gone = new Set<string>();
     const moved = new Map<string, string>();
     const replaced = new Map<string, string>(); // a service that is gone -> the one in its folder now, not known to be the same
@@ -460,13 +472,6 @@ export class Store {
       if (unsure.length && tellsAll)
         (result.warnings ??= []).push(`${listed(unsure)} of repo "${src.repo}" ${unsure.length === 1 ? 'is' : 'are'} on the map but not in this scan. ${folderKnown(src) ? `${unsure.length === 1 ? 'It was' : 'They were'} pushed without a known scan folder` : 'This scan names no folder'}, so ${unsure.length === 1 ? 'it may belong' : 'they may belong'} to another folder and ${unsure.length === 1 ? 'was' : 'were'} kept. Scan a git checkout or pass --path-prefix, and the server removes what a folder no longer holds.`);
     }
-    // Entities that an agent, a person or an import entered: a scan that does not see them proves nothing about them.
-    const byHand = new Set<string>();
-    if (isScan)
-      for (const r of await this.db.query<{ kind: Kind; key: string }>(
-        `SELECT e.kind, e.key FROM entities e LEFT JOIN runs r ON r.id=e.first_run WHERE e.org_id=$1 AND e.status='active' AND r.connector IS DISTINCT FROM 'ci_cli' AND e.service=ANY($2)`,
-        [org, [...svcs, ...gone]],
-      )) byHand.add(`${r.kind}\u0000${r.key}`);
     /** Work of a person or an agent in an entity: locks, judged values, or the entity as a whole. */
     const workIn = (r: EntityRow) => {
       const locks = (r.locked_fields ?? []).map((l) => ({ by: 'human' as const, at: `${l} (locked)` }));
@@ -543,22 +548,26 @@ export class Store {
         if (from) kept.set(`${from.kind}\u0000${from.key}`, key);
         const merged = mergeEntity(back, keepCoverage ? { ...item, coverage: prev.data.coverage } : item, prev.locked_fields ?? [], skipped);
         skipped.forEach((p) => result.locked_skipped.push({ kind, key, path: p }));
+        const adopt = isScan && added({ kind, key });
         const fields = changedFields(original.get(id) ?? prev.data, merged);
         if (from) {
           c.added++;
           result.diff.push({ kind, key, change: 'added' });
-          writes.push({ kind, key, service: serviceOf(kind, merged), data: merged, status: 'active', isNew: true, from });
+          writes.push({ kind, key, service: serviceOf(kind, merged), data: merged, status: 'active', isNew: true, from, adopt });
         } else if (fields.length || prev.status !== 'active') {
           c.changed++;
           result.diff.push({ kind, key, change: 'changed', fields });
-          writes.push({ kind, key, service: serviceOf(kind, merged), data: merged, status: 'active', isNew: false });
-        } else c.unchanged++;
+          writes.push({ kind, key, service: serviceOf(kind, merged), data: merged, status: 'active', isNew: false, adopt });
+        } else {
+          c.unchanged++;
+          if (adopt) writes.push({ kind, key, service: serviceOf(kind, merged), data: merged, status: 'active', isNew: false, adopt });
+        }
       }
     }
 
     // Entered by hand under the old name, and not something a scan would find: it moves as it is.
     for (const [id, from] of carried) {
-      if (seen.has(id) || !(entered.has(id) || (from.kind === 'routing_fact' && byHand.has(id)) || (from.kind === 'crypto_asset' && from.data?.source && from.data.source !== 'parser'))) continue;
+      if (seen.has(id) || !(entered.has(id) || added({ kind: from.kind, key: existing.get(id)!.key }) || (from.kind === 'routing_fact' && byHand.has(id)) || (from.kind === 'crypto_asset' && from.data?.source && from.data.source !== 'parser'))) continue;
       const r = existing.get(id)!;
       seen.add(id);
       kept.set(`${from.kind}\u0000${from.key}`, r.key);
@@ -567,6 +576,24 @@ export class Store {
       writes.push({ kind: r.kind, key: r.key, service: r.service, data: r.data, status: 'active', isNew: true, from });
     }
 
+    // Named one by one by whoever added them.
+    const refused: string[] = [];
+    for (const x of (bundle.remove ?? []) as { kind: string; key: string }[]) {
+      const id = `${x.kind}\u0000${x.key}`;
+      const r = existing.get(id);
+      const why = r?.status !== 'active' ? 'is not in the map'
+        : !added(r) ? 'was not added by an agent or a person; a scan removes what it found once the code is gone'
+        : r.locked_fields?.length || judgedIn(r.data).some((j) => j.by === 'human') ? 'was edited by a person'
+        : seen.has(id) ? 'is also sent in this bundle' : null;
+      if (why) { refused.push(`cannot remove ${x.kind} "${x.key}": it ${why}`); continue; }
+      seen.add(id);
+      result.counts[r!.kind].removed++;
+      result.diff.push({ kind: r!.kind, key: r!.key, change: 'removed' });
+      writes.push({ kind: r!.kind, key: r!.key, service: r!.service, data: r!.data, status: 'removed', isNew: false });
+    }
+    if (refused.length) return { ...result, errors: refused };
+
+    const unchecked: string[] = []; // added by hand, kept, and citing another commit than this scan's
     if (bundle.mode === 'full') {
       const bundleFacts = new Set((bundle.routing_facts ?? []).map((f: any) => `${f.kind}\u0000${f.name}\u0000${f.citations?.[0]?.file_path}`));
       /** A scanner fact of no service of its scan that this scan of the same folder no longer has, or now gives to a service. */
@@ -592,7 +619,10 @@ export class Store {
         if (r.status !== 'active' || r.kind === 'service' || !r.service || !(svcs.has(r.service) || gone.has(r.service))) continue;
         if (seen.has(`${r.kind}\u0000${r.key}`)) continue;
         const owned = !gone.has(r.service); // what a removed service held goes with it, whoever entered it
-        if (owned && entered.has(`${r.kind}\u0000${r.key}`)) continue;
+        if (owned && (entered.has(`${r.kind}\u0000${r.key}`) || (isScan && added(r)))) {
+          if (!bundle.changes && src.commit_sha && citationsIn(r.data).some((c: any) => c.commit_sha && (!c.repo || c.repo === src.repo) && !sameSha(c.commit_sha, src.commit_sha))) unchecked.push(r.key);
+          continue;
+        }
         // A manual host mapping or a value an agent entered: no scan finds it, so none can miss it.
         if (owned && r.kind === 'routing_fact' && byHand.has(`${r.kind}\u0000${r.key}`)) continue;
         // A compose file in one folder may set variables of a service another folder holds: that folder's scan leaves them.
@@ -604,6 +634,9 @@ export class Store {
         writes.push({ kind: r.kind, key: r.key, service: r.service, data: r.data, status: 'removed', isNew: false });
       }
     }
+
+    if (unchecked.length)
+      (result.warnings ??= []).push(`${unchecked.length} ${unchecked.length === 1 ? 'entry' : 'entries'} added by an agent or a person ${unchecked.length === 1 ? 'was' : 'were'} kept but cite${unchecked.length === 1 ? 's' : ''} an older commit, and a full scan cannot tell whether that code changed: ${unchecked.slice(0, 8).join(', ')}${unchecked.length > 8 ? ` and ${unchecked.length - 8} more` : ''}. Check them, or scan with --since model, which does.`);
 
     // An incremental scan sends facts that name all its services but only the changed services themselves.
     if (bundle.changes && Array.isArray(src.service_names)) {
@@ -647,6 +680,12 @@ export class Store {
       }
     }
     const removedIds = new Set(writes.filter((w) => w.status === 'removed').map((w) => `${w.kind}\u0000${w.key}`));
+    // An added entry the scan now finds itself is the parser's: as a whole it needs no second look.
+    const adopted = new Set(writes.filter((w) => w.adopt).map((w) => `${w.kind}\u0000${w.key}`));
+    const settled = (st: { kind: string; key: string; pointer: string }) => st.pointer === '/' && adopted.has(`${st.kind}\u0000${st.key}`);
+    stale = stale.filter((st) => !settled(st));
+    for (const st of openStale) if (settled(st) && !clear.includes(st)) clear.push(st);
+    if (bundle.changes && src.repo) result.stale_added = stale.length;
     // A judged fact that moved to a new name takes its "needs another look" along.
     const newName = (st: { kind: string; key: string }) => kept.get(`${st.kind}\u0000${st.key}`);
     for (const st of stale) {
@@ -707,9 +746,9 @@ export class Store {
         `INSERT INTO entities(org_id, kind, key, service, data, status, first_run, last_run, updated_at, locked_fields)
          VALUES ($1,$2,$3,$4,$5,$6,COALESCE($8::int,$7),$7, now(), COALESCE($9::jsonb,'[]'))
          ON CONFLICT (org_id, kind, key) DO UPDATE SET service=$4, data=$5, status=$6, last_run=$7, updated_at=now(),
-           first_run=CASE WHEN entities.status='removed' AND $6='active' THEN COALESCE($8::int,$7) ELSE entities.first_run END,
+           first_run=CASE WHEN entities.status='removed' AND $6='active' THEN COALESCE($8::int,$7) WHEN $10 THEN $7 ELSE entities.first_run END,
            locked_fields=COALESCE($9::jsonb, entities.locked_fields)`,
-        [org, w.kind, w.key, w.service, JSON.stringify(w.data), w.status, runId, w.from?.first_run ?? null, w.from ? JSON.stringify(w.from.locked_fields ?? []) : null],
+        [org, w.kind, w.key, w.service, JSON.stringify(w.data), w.status, runId, w.adopt ? null : w.from?.first_run ?? null, w.from ? JSON.stringify(w.from.locked_fields ?? []) : null, !!w.adopt],
       );
     }
     for (const [from, to] of moved) await this.moveDecisions(org, from, to);
