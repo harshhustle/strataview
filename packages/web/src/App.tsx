@@ -96,7 +96,7 @@ function Shell({ me }: { me: Me }) {
             {me.via === 'session' && <button onClick={signOut} className="hover:text-zinc-900 hover:underline">Sign out</button>}
             {me.off && <span title="STRATAVIEW_AUTH=off">auth off</span>}
           </div>
-          <div className="mt-1 text-[11.5px] text-zinc-500">v0.4.1, self-hosted</div>
+          <div className="mt-1 text-[11.5px] text-zinc-500">v0.4.2, self-hosted</div>
         </div>
       </aside>
       <main className="min-w-0 flex-1 overflow-auto">

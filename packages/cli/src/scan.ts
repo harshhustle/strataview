@@ -124,7 +124,7 @@ export async function scan(root: string, repoName?: string, branchName?: string,
   ctx.declared = manifest.services.map(({ name, dir, framework, tier, language }) => ({ name, dir, framework, tier, language }));
   const t0 = Date.now();
   const bundle: any = {
-    source: { connector: 'ci_cli', agent_name: 'strataview-cli', agent_version: '0.4.1', repo, ...g },
+    source: { connector: 'ci_cli', agent_name: 'strataview-cli', agent_version: '0.4.2', repo, ...g },
     mode: 'full', services: [], endpoints: [], outbound_calls: [], datastores: [], routing_facts: [], crypto_assets: [],
   };
   const stats: Record<string, any> = {};
