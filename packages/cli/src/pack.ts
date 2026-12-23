@@ -19,6 +19,9 @@ export interface Step {
   protocol?: string;
   method?: string;
   url?: string;
+  /** gRPC: the full method name, known even when the address is not. */
+  path?: string;
+  tls?: boolean;
   topic?: string;
   summary: string;
   citation: Citation;
@@ -97,7 +100,7 @@ export function emitSteps(svc: string, epKey: string, steps: Step[], stores: Sto
       const ck = keyFor(`${s.citation.file_path}:${s.citation.line_start}@${epKey}`, s);
       if (!ck) continue;
       calls.push({
-        key: ck, service: svc, source_endpoint: epKey, step_order: order, protocol: s.protocol, method: s.method, url_template: s.url, topic: s.topic, is_async: s.kind === 'publish' || undefined,
+        key: ck, service: svc, source_endpoint: epKey, step_order: order, protocol: s.protocol, method: s.method, url_template: s.url, ...(s.path ? { path: s.path } : {}), ...(s.tls != null ? { tls: s.tls } : {}), topic: s.topic, is_async: s.kind === 'publish' || undefined,
         auth: { identity_propagation: s.forwardsAuth ? 'forwarded_user_token' : 'Unknown', source: 'parser' }, request_fields: s.fields ?? [], citations: [s.citation], ...conditionField(s.citation),
       });
       exec.push({ step_order: order++, step_type: s.kind === 'publish' ? 'Publish_Event' : 'Outbound_Call', target_type: 'outbound_call', target_ref: ck, summary: s.summary, citation: s.citation, ...conditionField(s.citation) });

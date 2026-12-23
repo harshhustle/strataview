@@ -25,6 +25,7 @@ import { Ctx, callKeys, underCall, conditionField, parserFor, read, walkFiles, e
 import type { Fact } from './infra.ts';
 import type { Reach } from '@strataview/schema';
 import { appKind, browserFiles, holdsBrowserCode } from './frontend-detect.ts';
+import { grpcClients, looseCalls, type GrpcClients } from './grpc.ts';
 
 const FRAMEWORKS = ['express', 'koa', '@koa/router', 'koa-router', 'fastify', 'restify', 'hapi', '@hapi/hapi', '@nestjs/core'];
 const VERBS = new Set(['get', 'post', 'put', 'delete', 'patch', 'del', 'all']);
@@ -203,6 +204,7 @@ export async function scanNode(ctx: Ctx, javaDirs: Set<string>, next?: { dir: st
   const tsParser = await parserFor('typescript');
   let deps: Record<string, any> = {};
   let mods = new Map<string, Mod>();
+  let grpcOut: () => GrpcClients = () => { throw new Error('no service yet'); };
   const out = { services: [] as any[], endpoints: [] as any[], outbound_calls: [] as any[], datastores: [] as any[], routing_facts: [] as Fact[], stats: { node_services: 0, js_files: 0 } as Record<string, number>, reach: { methods: [], beans: [], type_uses: {} } as Reach };
   // Functions each endpoint's call chain reaches (handler -> helpers -> local modules), for binding crypto uses.
   // Sockets of the service being scanned: what each tracked parameter holds, the endpoints and functions that are theirs.
@@ -278,6 +280,9 @@ export async function scanNode(ctx: Ctx, javaDirs: Set<string>, next?: { dir: st
     if (!next) graph = routeGraph(prefixOf);
     const socketScope = middlewareScope();
 
+    const own = mods;
+    let rpcs: GrpcClients | null = null;
+    grpcOut = () => (rpcs ??= grpcClients({ ctx, lang: 'node', files: [...own.values()], str: (n, f) => evalJs(n, own.get(f)!, own) }));
     const stores = new Map<string, any>();
     const storeFor = (engine: string, cite?: Citation) => {
       let ds = [...stores.values()].find((s) => s.engine === engine);
@@ -343,7 +348,7 @@ export async function scanNode(ctx: Ctx, javaDirs: Set<string>, next?: { dir: st
         } else {
           const ck = keyOf(`${s.citation.file_path}:${s.citation.line_start}@${key}`, s);
           if (!ck) continue;
-          const call: any = { key: ck, service: svc, source_endpoint: key, step_order: order, protocol: s.protocol, method: s.method, url_template: s.url, topic: s.topic, is_async: s.kind === 'publish' || undefined, auth: { identity_propagation: s.forwardsAuth ? 'forwarded_user_token' : 'Unknown', source: 'parser' }, request_fields: s.fields ?? [], citations: [s.citation] };
+          const call: any = { key: ck, service: svc, source_endpoint: key, step_order: order, protocol: s.protocol, method: s.method, url_template: s.url, ...(s.path ? { path: s.path } : {}), ...(s.tls != null ? { tls: s.tls } : {}), topic: s.topic, is_async: s.kind === 'publish' || undefined, auth: { identity_propagation: s.forwardsAuth ? 'forwarded_user_token' : 'Unknown', source: 'parser' }, request_fields: s.fields ?? [], citations: [s.citation] };
           out.outbound_calls.push(call);
           exec.push({ step_order: order++, step_type: s.kind === 'publish' ? 'Publish_Event' : 'Outbound_Call', target_type: 'outbound_call', target_ref: ck, summary: s.summary, citation: s.citation, ...conditionField(s.citation) });
         }
@@ -828,6 +833,7 @@ export async function scanNode(ctx: Ctx, javaDirs: Set<string>, next?: { dir: st
       continue;
     }
     service.coverage = { expected_endpoints: expected, extracted_endpoints: seen.size, estimated: false };
+    out.outbound_calls.push(...looseCalls(svc, grpcOut().rest()));
     out.datastores.push(...stores.values());
   }
   out.reach.methods = [...reachedBy.values()].map((r) => ({ file: r.file, start: r.start, end: r.end, endpoints: [...r.eps] }));
@@ -902,6 +908,8 @@ export async function scanNode(ctx: Ctx, javaDirs: Set<string>, next?: { dir: st
       if (/(^|\.)(validate|validateAsync|parse|safeParse)$/.test(fnText) && /joi|zod|schema|yup|ajv/i.test(fnText + [...m.requires.values()].join())) signals.validators.add(/zod/.test([...m.requires.values()].join()) ? 'zod' : /joi/.test([...m.requires.values()].join()) ? 'joi' : 'schema');
       if (!socket && /^(req|request)\.get$/.test(fnText) && args[0] && /authorization/i.test(args[0].text)) signals.authHeader = true;
       if (socketStep(call, fn, prop0, args, cite, m, epKey, steps, fields, (h) => underCall(call, () => walkHandler(h.node, h.mod, epKey, steps, fields, signals, visiting, depth + 1)))) continue;
+      const rpc = grpcOut().step(call, m.file);
+      if (rpc) { steps.push(...rpc); continue; }
       // HTTP clients
       const isHttp =
         (lib && HTTP_LIBS.has(lib.replace(/^pkg:/, ''))) || ['fetch', 'request', 'axios', 'got', 'superagent', 'needle', 'rp'].includes(head);

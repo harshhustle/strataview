@@ -21,6 +21,7 @@
 import path from 'node:path';
 import { Ctx, underCall, parserFor, read, walkFiles, exists, joinPath, normPath, type Node } from './common.ts';
 import { declaredFor, nearest, socketAt } from './node.ts';
+import { grpcClients, looseCalls, type GrpcClients } from './grpc.ts';
 import { judge, namedGuard, protoFiles, socketAuth, CRED, NO_VERDICT, type FlowLang, type Proof, type Style } from './python.ts';
 import { Stores, Reacher, emitSteps, constantFacts, unresolvedTopic, authOf, validationOf, engineOf, routePath, newSignals, SQL_RE, AUTH_NAME, type Step, type AuthSignals } from './pack.ts';
 
@@ -169,6 +170,8 @@ export async function scanGo(ctx: Ctx, taken: Set<string>) {
     out.services.push(service);
     out.stats.go_services++;
     const stores = new Stores(svc);
+    let rpcs: GrpcClients | null = null;
+    const grpcOut = () => (rpcs ??= grpcClients({ ctx, lang: 'go', files: [...pkgs.values()].flatMap((p) => p.files), str: (n, f) => goStr(n, [...pkgs.values()].flatMap((p) => p.files).find((x) => x.file === f)!) }));
     const sqlEngine = engineOf(gomod.match(/github\.com\/(lib\/pq|jackc\/pgx|go-sql-driver\/mysql|mattn\/go-sqlite3|denisenkom\/go-mssqldb|microsoft\/go-mssqldb)|gorm\.io\/driver\/(postgres|mysql|sqlite|sqlserver)/)?.[0] ?? '') ?? 'SQL';
     const pkgOfImport = (ip: string): GoPkg | null => (modulePath && (ip === modulePath || ip.startsWith(modulePath + '/')) ? pkgs.get(path.join(modDir, ip.slice(modulePath.length))) ?? null : null);
     const allMethods = (name: string) => [...pkgs.values()].flatMap((p) => (p.methods.get(name) ?? []).map((x) => ({ ...x, pkg: p })));
@@ -895,6 +898,7 @@ export async function scanGo(ctx: Ctx, taken: Set<string>) {
       out.stats.go_services--;
       continue;
     }
+    out.outbound_calls.push(...looseCalls(svc, grpcOut().rest()));
     service.coverage = { expected_endpoints: expected, extracted_endpoints: seen.size, estimated: false };
     out.datastores.push(...stores.list());
 
@@ -976,6 +980,8 @@ export async function scanGo(ctx: Ctx, taken: Set<string>) {
           steps.push({ kind: 'call', protocol: 'WebSocket', method: 'WS', url, summary: `Connect ${url}`, citation: cite, forwardsAuth: false });
           continue;
         }
+        const rpc = grpcOut().step(call, gf.file);
+        if (rpc) { steps.push(...rpc); continue; }
         // HTTP clients
         if (/^http\.(Get|Post|PostForm|Head)$/.test(ft) || (op && /client|http|cli/i.test(op.text) && /^(Get|Post|PostForm|Head)$/.test(meth) && !/router|mux|group|^r$|^e$|app/i.test(op.text))) {
           const method = meth === 'PostForm' ? 'POST' : meth.toUpperCase();

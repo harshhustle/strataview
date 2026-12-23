@@ -40,7 +40,7 @@ were drawn. StrataView builds the model from the code instead, and keeps it curr
 | **Estate map** | Zoomable map from tiers (Frontend → Gateway/BFF → Backend → Data) to business domains, services, endpoints and their controls. Click a link to see the calls behind it. |
 | **Endpoint passports** | Per-endpoint view of authentication, authorization, ownership checks, input validation, sensitive fields and execution steps, each with citations. |
 | **Request flows** | End-to-end flow of a request across services, queues and data stores, starting from an HTTP route, a consumer or a scheduled job, exportable as a Markdown security dossier. Each hop shows what kind of service it reaches (crypto, auth, notification, payment…), the header, flag or config value it only runs under, and which other services read the tables it writes. A data protection table follows every sensitive field: cleartext, protected, or protected only under a condition. |
-| **Cross-repo linker** | Resolves outbound calls to target endpoints using routing facts: env vars, Spring config, Docker Compose and nginx gateway routes. Same-origin calls from a browser app are matched on path. |
+| **Cross-repo linker** | Resolves outbound calls to target endpoints using routing facts: env vars, Spring config, Docker Compose and nginx gateway routes. Same-origin calls from a browser app are matched on path, gRPC calls on their full method name. |
 | **Findings** | Deterministic rules (IDOR/BOLA, missing auth, confused deputy, static secrets…) grouped into categories with OWASP API / CWE tags. Every finding has a stable ID (`SV-12-3`) and its own page explaining the attack scenario, reach path, evidence, confidence and a stack-specific fix. A sortable, filterable table lists them; triage persists across re-scans. |
 | **Cryptography (CBOM)** | A crypto inventory (algorithms, protocols, certificates, key material) tied to the service and, where known, the endpoint, call or store that uses them. Built-in Java, Node.js, Python, Go and C# detectors, CBOM import from CBOMkit and cdxgen, rules R15–R21, R23 and R24, a post-quantum migration order and CycloneDX 1.6 CBOM export. |
 | **Threat model** | A data-flow diagram and STRIDE threats for a flow, a service or the whole estate, generated from the scanned code. Each threat is open, mitigated or unknown, and every mitigated one cites the code that shows the control. Record decisions, sign off, and see what changed since. Exports to Markdown, OWASP Threat Dragon and Threagile. |
@@ -127,13 +127,21 @@ the repository, such as `grpc_auth.UnaryServerInterceptor(verify)`, that functio
 fields come from the `.proto` files in the repository. Interceptors count for the kind of call they handle: a unary
 interceptor does not protect a stream.
 
+gRPC client calls are read in Go, C#, Python, Node.js (`@grpc/grpc-js`, NestJS `ClientGrpc`) and Java (including
+`@GrpcClient` with its Spring or Quarkus configuration). The address is followed from the stub to the channel it was made
+with, through variables, fields, helper functions, environment variables and configuration. When the address does not lead
+to a service in the map (it could not be read, it is localhost, or nothing in the map has that name), the call is linked
+by its full method name, if exactly one service implements it, with Medium confidence, or Low when the `.proto` package is
+unknown on one side. A host on a public domain stays a third party.
+
 Not read yet:
 
 - Java: WS-Security policies in a WSDL, SOAP handler chains, CXF interceptors added in Java code, Struts validation files
   and outbound SOAP client calls;
 - Python: HTTP routes of aiohttp, Tornado and Sanic, and Starlette's plain `Route` (their WebSocket routes are read);
   gRPC servers;
-- gRPC client calls, in any language;
+- gRPC: servers in Java, Python and Node.js (calls to them show the service, not the method), and clients made with
+  Connect, gRPC-Web or Kotlin;
 - Node.js: path prefixes computed at run time, and login checks written inside a Fastify handler (these routes show as
   having no login). A check that queries a database or another service may show as `Unknown`, and so may the second of two
   Express routers mounted on the same path;

@@ -20,6 +20,7 @@ import path from 'node:path';
 import YAML from 'yaml';
 import { Ctx, underCall, conditionField, parserFor, read, walkFiles, exists, unwrapType, genericArgs, flatten, parseProperties, springPlaceholders, literalOrDefault, joinPath, normPath, type Node, type Citation } from './common.ts';
 import type { Fact } from './infra.ts';
+import { grpcClients, type GrpcClients } from './grpc.ts';
 import type { Reach } from '@strataview/schema';
 
 interface Ann { name: string; args: Map<string, Node>; node: Node }
@@ -317,7 +318,22 @@ export async function scanJava(ctx: Ctx): Promise<JavaScanResult | null> {
     let expected = 0;
     const seenKeys = new Set<string>();
     const stream = streamConfig(config, pom);
-    const ctxt = { ctx, svc, mod, findClass, implsOf, repoEntity, stores, result, stream, flat: config.flat };
+    let rpcs: GrpcClients | null = null;
+    const grpcOut = (): GrpcClients => {
+      if (rpcs) return rpcs;
+      const near = closureOf(mod), by = new Map<string, JClass[]>();
+      for (const c of classes) if (c.module === mod || near.has(c.module)) (by.get(c.file) ?? by.set(c.file, []).get(c.file)!).push(c);
+      const within = (n: Node, o: Node) => n.startIndex >= o.startIndex && n.endIndex <= o.endIndex;
+      return (rpcs = grpcClients({
+        ctx, lang: 'java', files: [...by].map(([file, l]) => ({ file, root: l[0].node.tree.rootNode as Node })),
+        str: (n, f) => {
+          const cls = by.get(f)!.filter((c) => within(n, c.node)).sort((a, b) => b.node.startIndex - a.node.startIndex)[0] ?? by.get(f)![0];
+          return evalStr(n, { cls, method: cls.methods.find((m) => within(n, m.node)) });
+        },
+        cfg: (k) => (config.flat[k] == null ? null : springPlaceholders(String(config.flat[k]))),
+      }));
+    };
+    const ctxt = { ctx, svc, mod, findClass, implsOf, repoEntity, stores, result, stream, flat: config.flat, grpcOut };
     const cfgText = (v: string) => resolveCfg(springPlaceholders(v), config.flat);
     // @Bean factory methods: a crypto object built here belongs to whoever uses the bean.
     for (const cls of modClasses)
@@ -852,6 +868,15 @@ export async function scanJava(ctx: Ctx): Promise<JavaScanResult | null> {
       }
       const cite = ctx.cite(m.cls.file, inv);
 
+      const rpc = (cx.grpcOut as () => GrpcClients)?.().step(inv, m.cls.file);
+      if (rpc) {
+        rpc.forEach((s, i) => {
+          const r = outbound(cx, m, epKey, 'gRPC', 'POST', s.url!, s.forwardsAuth ? 'forwarded_user_token' : 'Unknown', null, null, cite, i ? `#${i}` : '');
+          Object.assign(r.call, { path: s.path, request_fields: s.fields, ...(s.tls != null ? { tls: s.tls } : {}) });
+          steps.push({ ...r, summary: s.summary });
+        });
+        continue;
+      }
       // RestTemplate
       if (name in REST_METHODS && (/RestTemplate$/.test(recvBase) || /restTemplate/i.test(objText)) && args.length) {
         let method = REST_METHODS[name];

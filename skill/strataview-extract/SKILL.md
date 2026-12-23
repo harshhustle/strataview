@@ -103,6 +103,9 @@ Angular, Svelte, SvelteKit). Everything else, and anything it only half understo
   connection path, plus the event or hub method after a space when there is one: `svc|WS|/chat chat:send`. SOAP and gRPC
   operations are `protocol: "SOAP"` with `svc|POST|/services/orders getOrder` and `protocol: "gRPC"` with
   `/package.Service/Method`. Message consumers and scheduled jobs keep `method: "N/A"` and the topic or job name as the path. Never key one by file and line.
+- **gRPC client calls** are read. One with a placeholder host (`{Quotes address}`) is linked by method name when a single
+  service implements it. If it stays unresolved, set `url_template: "grpc://<host>/package.Service/Method"` (`grpcs` for
+  TLS) and keep `path` as the full method name. gRPC servers in Java, Python and Node.js are not read: add their methods as endpoints.
 - **Auth the parser could not follow** shows as `Unknown` with a note that says why (a filter whose exemptions it could not
   read, a setting with no value in the source, a check that asks a database or another service). Spring Security XML,
   filters registered in code, middleware order and router scope are read: do not redo them. Read what the note names, then set `authn` / `authz` per endpoint with citations. A filter that lets some paths through is the usual gap: check

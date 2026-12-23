@@ -19,6 +19,9 @@
  *  7. sockets:       a WebSocket or socket.io client call is matched on server path (or namespace) and event name, only
  *                    against WebSocket endpoints; a push to connected clients goes to the browser apps in the map that
  *                    hold that socket open and listen for the event
+ *  8. gRPC:          the path of a call is its full method name, "/shop.v1.Quotes/GetQuote". When the address does not
+ *                    lead to a service in the map (a placeholder, localhost, a name nothing answers to), the one
+ *                    service that implements the method is the target. A host on a public domain stays a third party
  * Paths are compared segment by segment; {placeholders} match any segment. An endpoint path ending in "/**" (servlet
  * mapping "/x/*") takes everything below it, and one ending in "/*.do" every path with that extension.
  *
@@ -244,6 +247,27 @@ export function matchByPath(m: Model, c: any, callPath: string, baseKnown: boole
   return { key: top[0].key, service: top[0].service, how: top[0].how, exact: top[0].rank <= 0, ties: top.length - 1 };
 }
 
+export const isRpc = (protocol: string | null | undefined): boolean => /^gRPC$/i.test(protocol ?? '');
+/** "dns:///quotes:50051", "static://quotes:50051": how to find the host, not a part of it. */
+const bareTarget = (a: string) => a.replace(/^(?:dns|passthrough|xds|discovery|kubernetes|consul|ipv4)(?::\/\/[^/]*\/|:(?!\/\/))/i, '').replace(/^(?:static|direct|kubernetes|k8s|consul|discovery):\/\//i, '');
+/** Services that implement a gRPC method. The package has to agree, unless one side was read without its .proto file. */
+export function matchRpc(m: Model, c: any, callPath: string, service: string | null = null): Match {
+  const parts = (p: string) => { const [full = '', method = ''] = segs(p); return { full, method, name: full.split('.').pop()!, pkg: full.includes('.') }; };
+  const want = parts(callPath);
+  if (!want.method) return null;
+  const hits = [...m.endpoints.values()].flatMap((ep) => {
+    if (!isRpc(ep.data.protocol) || (service ? ep.service !== service : ep.service === c.service)) return [];
+    const have = parts(ep.data.path);
+    if (have.method !== want.method || have.name !== want.name || (have.full !== want.full && have.pkg && want.pkg)) return [];
+    return [{ key: ep.key, service: ep.service, exact: have.full === want.full }];
+  });
+  const top = hits.some((h) => h.exact) ? hits.filter((h) => h.exact) : hits;
+  if (!top.length) return null;
+  const services = [...new Set(top.map((h) => h.service))];
+  if (services.length > 1) return { tied: services };
+  return { key: top[0].key, service: top[0].service, how: `implements ${callPath.slice(1)}${top[0].exact ? '' : ' (package name not known on both sides)'}`, exact: top[0].exact, ties: top.length - 1 };
+}
+
 /** Paths every other service has: a match on one says nothing about who answers. */
 const genericPath = (p: string) => /^\/(api\/)?(v\d+\/)?(actuator\/)?(health\w*|healthz|livez?|liveness|readyz?|readiness|alive|ping|pong|status|heartbeat|metrics|info|version|favicon\.ico|robots\.txt)?(\/(live|ready|liveness|readiness))?\/?$/i.test(p.split('?')[0]);
 
@@ -407,6 +431,13 @@ export function link(m: Model): Edge[] {
     let url = c.url_template ?? '';
     if (!url && c.host?.value) url = (c.host.kind === 'env' ? `\${env:${c.host.value}${c.host.default ? ':' + c.host.default : ''}}` : c.host.value) + (c.path ?? '');
     url = resolveStr(url, c.service, env, cfg, trace);
+    const rpc = isRpc(c.protocol);
+    if (rpc) {
+      // The address may come from the environment, in any form a channel accepts.
+      const at = bareTarget(url.replace(/^grpcs?:\/\//i, ''));
+      const web = /^(https?):\/\//i.exec(at)?.[1].toLowerCase();
+      url = `${web === 'https' || (!web && /^grpcs:/i.test(url)) ? 'grpcs' : 'grpc'}://${at.replace(/^https?:\/\//i, '').replace(/([^/])\/{2,}/g, '$1/')}`;
+    }
     const { scheme, host: rawHost, path } = splitUrl(url);
     // user:password@host: the credentials are not part of the host, and must not reach target names or traces.
     const host = scheme && rawHost ? rawHost.replace(/^.*@/, '') : rawHost;
@@ -424,6 +455,15 @@ export function link(m: Model): Edge[] {
       edges.push(base('linked', { tls: (scheme === 'https' || scheme === 'wss') && host && classifyHost(host, [], new Set()).kind !== 'unknown' ? true : null, path, to_service: r.service, to_endpoint: r.key, confidence: r.exact && !r.ties ? 'Medium' : 'Low', resolution: trace }));
       return true;
     };
+    /** Strategy 8. Returns true when it settled the call. */
+    const byMethod = (why: string): boolean => {
+      const r = rpc ? matchRpc(m, c, path) : null;
+      if (!r) return false;
+      if ('tied' in r) edges.push(base('unresolved', { tls, path, resolution: [...trace, why, `${path.slice(1)} is implemented by ${r.tied.join(', ')}; the address, or a manual fact, would settle it`] }));
+      else edges.push(base('linked', { tls, path, to_service: r.service, to_endpoint: r.key, confidence: r.exact ? 'Medium' : 'Low', resolution: [...trace, why, `${r.service} is the only service that ${r.how}`] }));
+      return true;
+    };
+    if (rpc && (!host || /[{}]/.test(host)) && byMethod(`address could not be resolved from "${c.url_template ?? ''}"`)) continue;
     if (!host || host.includes('${')) {
       if (pathOnly(host ? `base URL could not be resolved from "${c.url_template ?? ''}"` : `"${path}" has no host: a same-origin call from ${from.data.runtime?.platform === 'Mobile' ? 'a mobile' : 'a browser'} app`, !host)) continue;
       edges.push(base('unresolved', { tls, resolution: [...trace, clientApp(from) && !host ? `no endpoint in the map matches ${c.method ?? ''} ${path}` : `host could not be resolved from "${c.url_template ?? ''}"`] }));
@@ -435,6 +475,7 @@ export function link(m: Model): Edge[] {
     const hit = below ? { svc: below.svc, how: `manual fact for ${below.name}` } : hostIdx.get(h) ?? hostIdx.get(h.split('.')[0]);
     if (!hit) {
       const t = classifyHost(host, internalDomains, knownInternal);
+      if (t.kind !== 'external' && byMethod(t.why)) continue;
       if (t.kind === 'unknown' && pathOnly(t.why, !host.includes('{'))) continue;
       // The organisation's own domain, but which service answers there is only in its gateway or DNS. A path every service has proves nothing.
       if (t.domain && !genericPath(path) && pathOnly(`"${h}" is in internal domain ${t.domain}`, true)) continue;
@@ -449,6 +490,12 @@ export function link(m: Model): Edge[] {
       const r = matchSocket(m, c, path, hit.svc, true, host);
       if (r && 'key' in r) edges.push(base('linked', { tls, path, to_service: hit.svc, to_endpoint: r.key, confidence: r.exact && !r.ties ? 'High' : 'Medium', resolution: [...trace, `${path} ${r.how}`] }));
       else edges.push(base('service_only', { tls, path, to_service: hit.svc, confidence: 'Medium', resolution: [...trace, `no WebSocket endpoint of ${hit.svc} matches ${path}`] }));
+      continue;
+    }
+    if (rpc) {
+      const r = matchRpc(m, c, path, hit.svc);
+      if (r && 'key' in r) edges.push(base('linked', { tls, path, to_service: hit.svc, to_endpoint: r.key, confidence: r.exact ? 'High' : 'Medium', resolution: [...trace, `${hit.svc} ${r.how}`] }));
+      else edges.push(base('service_only', { tls, path, to_service: hit.svc, confidence: 'Medium', resolution: [...trace, `no gRPC method of ${hit.svc} in the map is ${path.slice(1)}`] }));
       continue;
     }
     let best: { k: string; s: number } | null = null;

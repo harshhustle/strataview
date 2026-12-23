@@ -28,6 +28,7 @@
 import path from 'node:path';
 import { Ctx, underCall, parserFor, read, walkFiles, exists, joinPath, normPath, type Node } from './common.ts';
 import { socketAt } from './node.ts';
+import { grpcClients, looseCalls, type GrpcClients } from './grpc.ts';
 import { caseLabels, judge, pathTest, protoFiles, socketAuth, CRED, NO_VERDICT, type FlowLang, type Proof, type Style } from './python.ts';
 import { Stores, Reacher, emitSteps, constantFacts, unresolvedTopic, authOf, validationOf, engineOf, routePath, newSignals, SQL_RE, type Step, type AuthSignals } from './pack.ts';
 
@@ -135,6 +136,9 @@ export async function scanCSharp(ctx: Ctx, taken: Set<string>) {
     out.services.push(service);
     out.stats.csharp_services++;
     const stores = new Stores(svc);
+    let rpcs: GrpcClients | null = null;
+    // appsettings.json is the default; ASP.NET lets the environment set Grpc__Quotes over Grpc:Quotes.
+    const grpcOut = () => (rpcs ??= grpcClients({ ctx, lang: 'csharp', files, str: (n) => csStr(n).replace(/\$\{cfg:([^}]+)\}/g, (_all, k: string) => `\${env:${k.replace(/:/g, '__')}${config.has(k) ? `:${config.get(k)!.value}` : ''}}`) }));
 
     // ---- index classes
     const classes = new Map<string, CsClass[]>();
@@ -957,6 +961,8 @@ export async function scanCSharp(ctx: Ctx, taken: Set<string>) {
             continue;
           }
         }
+        const rpc = grpcOut().step(inv, cls?.file.file ?? lambdaFile);
+        if (rpc) { steps.push(...rpc); continue; }
         // HttpClient
         const hm = /^(Get|Post|Put|Delete|Patch)(Async|AsJsonAsync|FromJsonAsync|StringAsync|ByteArrayAsync|StreamAsync)$/.exec(name);
         if (hm && recv && (/http|client|_api|api$/i.test(recvText) || /HttpClient/.test(typeOf(recv) ?? '')) && a[0]) {
@@ -1236,6 +1242,7 @@ export async function scanCSharp(ctx: Ctx, taken: Set<string>) {
       out.stats.csharp_services--;
       continue;
     }
+    out.outbound_calls.push(...looseCalls(svc, grpcOut().rest()));
     out.datastores.push(...stores.list());
   }
   out.reach = reacher.reach();

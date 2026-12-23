@@ -21,6 +21,7 @@
  */
 import path from 'node:path';
 import { declaredFor, nearest, socketAt } from './node.ts';
+import { grpcClients, looseCalls, parseProto, type GrpcClients } from './grpc.ts';
 import { Ctx, underCall, parserFor, read, walkFiles, exists, joinPath, normPath, HTTP_VERBS, type Node } from './common.ts';
 import { Stores, Reacher, emitSteps, constantFacts, unresolvedTopic, authOf, validationOf, engineOf, routePath, newSignals, SQL_RE, AUTH_NAME, type Step, type AuthSignals } from './pack.ts';
 
@@ -156,6 +157,8 @@ export async function scanPython(ctx: Ctx, taken: Set<string>) {
     out.dirs.push(dir);
     out.stats.python_services++;
     const stores = new Stores(svc);
+    let rpcs: GrpcClients | null = null;
+    const grpcOut = () => (rpcs ??= grpcClients({ ctx, lang: 'python', files: [...mods.values()], str: (n, f) => { let fn = n.parent; while (fn && fn.type !== 'function_definition') fn = fn.parent; return pyStr(n, mods.get(f)!, 0, fn ?? undefined); } }));
     const sqlEngine = engineOf(deps.match(/psycopg2?|asyncpg|pymysql|mysqlclient|mysql-connector|aiomysql|pyodbc|cx_oracle|sqlite/)?.[0] ?? '') ?? (/sqlalchemy|django/.test(deps) ? 'SQL' : 'SQL');
     let ormEngine = sqlEngine;
 
@@ -1429,6 +1432,7 @@ export async function scanPython(ctx: Ctx, taken: Set<string>) {
     }
     if (info.fw === 'worker' && !WORKER_DEPS.test(info.deps)) service.framework = because;
     service.coverage = { expected_endpoints: expected, extracted_endpoints: seen.size, estimated: false };
+    out.outbound_calls.push(...looseCalls(svc, grpcOut().rest()));
     out.datastores.push(...stores.list());
 
     /** Celery's name for a task: the decorator's name=, else "<module>.<function>". */
@@ -1655,6 +1659,8 @@ export async function scanPython(ctx: Ctx, taken: Set<string>) {
           steps.push({ kind: 'publish', protocol: 'WebSocket_Publish', topic, summary: `Push ${topic} to connected clients`, citation: cite, fields: sent?.type === 'dictionary' ? sent.namedChildren.filter((p) => p.type === 'pair').map((p) => ({ name: pyLit(p.childForFieldName('key')) ?? p.childForFieldName('key')!.text })) : [] });
           continue;
         }
+        const rpc = grpcOut().step(call, m.file);
+        if (rpc) { steps.push(...rpc); continue; }
         // HTTP clients
         const recvLib = recv ? qualName(m, recv) : '';
         const recvVal = recv?.type === 'identifier' ? localAssign(fn, recv.text, call) ?? (resolveIdent(m, recv.text) as any)?.node ?? null : null;
@@ -2176,11 +2182,10 @@ export function protoFiles(files: string[]): { services: Map<string, ProtoServic
   const services = new Map<string, ProtoService>(), fields = new Map<string, string[]>();
   for (const f of files) {
     let t: string;
-    try { t = read(f).replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, ''); } catch { continue; }
-    const pkg = /^\s*package\s+([\w.]+)\s*;/m.exec(t)?.[1];
-    for (const s of t.matchAll(/\bservice\s+(\w+)\s*\{((?:[^{}]|\{[^{}]*\})*)\}/g))
-      services.set(s[1], { full: `${pkg ? `${pkg}.` : ''}${s[1]}`, methods: new Map([...s[2].matchAll(/\brpc\s+(\w+)\s*\(\s*(stream\s+)?([\w.]+)\s*\)\s*returns\s*\(\s*(stream\s+)?/g)].map((r) => [r[1], { request: r[3].split('.').pop()!, streams: !!(r[2] || r[4]) }])) });
-    for (const s of t.matchAll(/\bmessage\s+(\w+)\s*\{((?:[^{}]|\{[^{}]*\})*)\}/g)) fields.set(s[1], [...s[2].matchAll(/^\s*(?:repeated\s+|optional\s+)?(?:map\s*<[^>]*>|[\w.]+)\s+(\w+)\s*=\s*\d+/gm)].map((x) => x[1]));
+    try { t = read(f); } catch { continue; }
+    const p = parseProto(f, t);
+    for (const s of p.services) services.set(s.name, { full: s.full, methods: new Map([...s.methods].map(([m, d]) => [m, { request: d.request!, streams: d.streams }])) });
+    for (const [k, v] of p.fields) fields.set(k, v);
   }
   return { services, fields };
 }
